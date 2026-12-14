@@ -1,0 +1,169 @@
+#pragma once
+
+#include "soa_abi.h"
+#include <stdint.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern void     soa_init(void);
+extern void     soa_final(void);
+extern uint8_t  soa_core_get_lang(void);
+extern uint8_t  soa_core_get_ruleset(void);
+extern uint16_t soa_core_get_hud_dirty_gen(void);
+extern bool     soa_core_is_paused(void);
+extern uint8_t  soa_core_get_doctrine(void);
+extern void     soa_core_load_map(uint32_t map_idx);
+extern uint32_t soa_core_get_hud_banner(uint8_t lang, char *out_buf, uint32_t cap);
+extern void     soa_core_get_breakpoints(int32_t *out_atk_rec, int32_t *out_hit_rec, int32_t *out_cast_rec, int32_t *out_restr);
+extern bool     soa_core_run_phase2_selftest(void);
+extern bool     soa_core_run_phase3_selftest(void);
+extern bool     soa_core_run_phase5_selftest(void);
+
+typedef enum SoaUiScreen : uint8_t {
+    SOA_SCREEN_MAIN_MENU   = 0,
+    SOA_SCREEN_CHAR_CREATE = 1,
+    SOA_SCREEN_IN_GAME     = 2
+} SoaUiScreen;
+
+typedef struct SoaCoreState {
+    int32_t  player_x;
+    int32_t  player_y;
+    int32_t  target_x;
+    int32_t  target_y;
+    int32_t  hp;
+    int32_t  max_hp;
+    int32_t  mana;
+    int32_t  max_mana;
+    uint32_t crowns;
+    uint32_t training_pts;
+    int32_t  atk_rec;
+    int32_t  hit_rec;
+    int32_t  cast_rec;
+    int32_t  restr;
+    int32_t  atk_next;
+    int32_t  hit_next;
+    int32_t  cast_next;
+    int32_t  attack_bonus;
+    int32_t  defense;
+    int32_t  str_val;
+    int32_t  coord_val;
+    int32_t  const_val;
+    int32_t  perc_val;
+    int32_t  charm_val;
+    int32_t  myst_val;
+    int32_t  combat_val;
+    int32_t  stealth_val;
+    uint32_t cur_map_idx;
+    uint32_t lvl_asset_id;
+    uint32_t cur_map_name_str_id;
+    uint16_t map_width;
+    uint16_t map_height;
+    uint16_t chapter_id;
+    uint16_t queued_order_x;
+    uint16_t queued_order_y;
+    uint16_t player_frame;
+    uint16_t player_tint;
+    uint16_t overrun_map_idx;
+    uint16_t recovery_count;
+    uint16_t backpack_count;
+    uint16_t reliquary_count;
+    uint16_t vault_used_count;
+    uint8_t  screen_mode;
+    uint8_t  lang;
+    uint8_t  ruleset;
+    uint8_t  difficulty;
+    uint8_t  hero_class;
+    uint8_t  rig_kind;
+    uint8_t  paused;
+    uint8_t  queued_order_valid;
+    uint8_t  weapon_swapped;
+    uint8_t  doctrine;
+    uint8_t  stealth_sync;
+    uint8_t  combat_on;
+    uint8_t  stun_ticks;
+    uint8_t  buffered_action;
+    uint8_t  player_facing;
+    uint8_t  cnv_active;
+    uint8_t  cnv_choices;
+    uint8_t  ward_sigils;
+    uint8_t  active_uber;
+    uint8_t  in_chronicle;
+    uint8_t  imprison_trauma;
+    uint8_t  oathword_id;
+    uint8_t  oath_sockets;
+    uint8_t  trophies;
+    uint8_t  runes_total;
+    uint8_t  shadow_active;
+    uint8_t  flame_thorns;
+    uint8_t  pad0;
+} SoaCoreState;
+static_assert(sizeof(SoaCoreState) == 172, "SoaCoreState must be 172 bytes");
+
+typedef struct SoaEntitySnap {
+    int32_t  x;
+    int32_t  y;
+    int32_t  hp;
+    int32_t  max_hp;
+    uint32_t asset_id;
+    uint16_t frame_idx;
+    uint16_t tint_rgb565;
+    uint16_t cnv_id;
+    uint8_t  kind;
+    uint8_t  facing;
+    uint8_t  is_champion;
+    uint8_t  champ_trait;
+    uint8_t  doctrine;
+    uint8_t  alert_ticks;
+} SoaEntitySnap;
+static_assert(sizeof(SoaEntitySnap) == 32, "SoaEntitySnap must be 32 bytes");
+
+typedef struct SoaCombatFx {
+    int32_t x;
+    int32_t y;
+    int16_t value;
+    uint8_t kind; /* 0=hit, 1=crit, 2=player_hit, 3=heal, 4=loot */
+    uint8_t pad;
+} SoaCombatFx;
+static_assert(sizeof(SoaCombatFx) == 12, "SoaCombatFx must be 12 bytes");
+
+extern void     soa_core_move_dir(int8_t dx, int8_t dy);
+extern void     soa_core_set_auto_pickup(bool enabled);
+extern bool     soa_core_get_auto_pickup(void);
+extern uint32_t soa_core_pop_fx(SoaCombatFx *out_arr, uint32_t cap);
+
+extern void     soa_core_get_state(SoaCoreState *out_st);
+extern uint32_t soa_core_get_entities(SoaEntitySnap *out_arr, uint32_t cap);
+extern uint32_t soa_core_get_entities_with_ids(SoaEntitySnap *out_arr, uint32_t *out_ids, uint32_t cap);
+extern uint32_t soa_core_get_cnv_texts(uint8_t lang, char *say_buf, uint32_t say_cap, char *choices_buf, uint32_t c_stride, uint32_t *out_cnt);
+extern void     soa_core_set_screen(uint8_t screen);
+extern void     soa_core_start_new_game(uint8_t hero_class, uint8_t ruleset, uint8_t difficulty, uint8_t lang);
+extern void     soa_core_set_lang(uint8_t lang);
+extern void     soa_core_set_ruleset(uint8_t ruleset);
+extern void     soa_core_set_difficulty(uint8_t diff);
+extern void     soa_core_move_to(int32_t world_x, int32_t world_y);
+extern bool     soa_core_interact_nearest(void);
+extern bool     soa_core_cnv_choose(uint8_t idx);
+extern void     soa_core_cnv_close(void);
+extern uint32_t soa_core_get_journal(uint8_t lang, char *out_buf, uint32_t cap);
+extern uint32_t soa_core_get_merchant_text(uint8_t lang, char *out_buf, uint32_t cap);
+extern bool     soa_core_buy_merchant_item(uint8_t slot_idx);
+extern uint8_t  soa_core_is_merchant_open(void);
+extern void     soa_core_close_merchant(void);
+extern uint64_t soa_core_get_door_mask(void);
+extern bool     soa_core_spend_tp(uint8_t stat_idx);
+extern bool     soa_core_socket_oathword(uint8_t which_oath);
+extern bool     soa_core_crucible_craft(uint8_t recipe_id);
+extern bool     soa_core_toggle_reliquary_charm(uint8_t charm_idx);
+extern bool     soa_core_vault_deposit_first(void);
+extern bool     soa_core_vault_withdraw_last(void);
+extern bool     soa_core_gamble_once(uint16_t *out_base_id, uint8_t *out_rarity, uint16_t *out_tint);
+extern bool     soa_core_trigger_campaign_action(uint8_t act_id, uint32_t arg);
+extern uint32_t soa_core_get_status_msg(uint8_t lang, char *out_buf, uint32_t cap);
+extern void     soa_core_get_vault_span(void **out_ptr, uint32_t *out_bytes);
+extern void     soa_core_get_save_span(void **out_ptr, uint32_t *out_bytes);
+extern void     soa_core_post_load_refresh(void);
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,2319 @@
+#define _POSIX_C_SOURCE 200809L
+#include "soa_pack_common.h"
+#include <ctype.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+
+void soa_mod_config_init(SoaModConfig *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+}
+
+void soa_mod_config_free(SoaModConfig *cfg) {
+    if (!cfg) return;
+    free(cfg->mods);
+    free(cfg->bridges);
+    free(cfg->mounted_mod_ids);
+    memset(cfg, 0, sizeof(*cfg));
+}
+
+static char *mod_trim(char *s) {
+    if (!s) return s;
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static bool buf_has_high_bytes(const uint8_t *p, size_t n) {
+    if (!p) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] >= 0x80u) return true;
+    }
+    return false;
+}
+
+static char *to_utf8_auto(const char *s, bool file_is_utf8) {
+    if (!s || !s[0]) return strdup("");
+    size_t len = strlen(s);
+    if (file_is_utf8 && soa_utf8_valid((const uint8_t *)s, len)) {
+        return strdup(s);
+    }
+    return soa_cp1252_to_utf8((const uint8_t *)s, len, NULL);
+}
+
+static uint32_t intern_bilingual_auto(SoaStrPool *sp, const char *en, bool en_u8, const char *de, bool de_u8) {
+    char *eu = to_utf8_auto(en, en_u8);
+    char *du = to_utf8_auto(de, de_u8);
+    uint32_t id = soa_strpool_intern(sp, eu ? eu : "", du ? du : "");
+    free(eu);
+    free(du);
+    return id;
+}
+
+static size_t split_pipes(char *line, char **cols, size_t max_cols) {
+    if (!line || max_cols == 0) return 0;
+    size_t count = 0;
+    cols[count++] = line;
+    for (char *p = line; *p != '\0'; p++) {
+        if (*p == '|') {
+            *p = '\0';
+            if (count < max_cols) cols[count++] = p + 1;
+        }
+    }
+    return count;
+}
+
+static uint32_t mod_id_for_index(const SoaModConfig *cfg, size_t m) {
+    if (cfg && cfg->mounted_mod_ids && m < cfg->mounted_count && cfg->mounted_mod_ids[m] != 0) {
+        return cfg->mounted_mod_ids[m];
+    }
+    return (uint32_t)(m + 1u);
+}
+
+static const SoaModCfgEntry *find_mod_cfg_by_id(const SoaModConfig *cfg, uint32_t mod_id) {
+    if (!cfg || mod_id == 0) return NULL;
+    for (uint32_t i = 0; i < cfg->mod_count; i++) {
+        if (cfg->mods[i].id == mod_id) return &cfg->mods[i];
+    }
+    return NULL;
+}
+
+const SoaModCfgEntry *soa_pack_mod_cfg_for_slot(const SoaPackCtx *ctx, size_t slot) {
+    if (!ctx || !ctx->mod_cfg || !ctx->mod_cfg->mounted_mod_ids ||
+        slot >= ctx->mod_cfg->mounted_count) return NULL;
+    return find_mod_cfg_by_id(ctx->mod_cfg, ctx->mod_cfg->mounted_mod_ids[slot]);
+}
+
+static bool parse_toml_value(const char *raw, char *out, size_t out_cap) {
+    if (!raw || !out || out_cap == 0) return false;
+    while (*raw && isspace((unsigned char)*raw)) raw++;
+    if (*raw == '"') {
+        raw++;
+        size_t o = 0;
+        while (*raw && *raw != '"') {
+            if (*raw == '\\' && raw[1] != '\0') {
+                raw++;
+                char c = *raw;
+                if (c == 'n') c = '\n';
+                else if (c == 't') c = '\t';
+                else if (c == 'r') c = '\r';
+                if (o + 1 < out_cap) out[o++] = c;
+            } else {
+                if (o + 1 < out_cap) out[o++] = *raw;
+            }
+            raw++;
+        }
+        if (*raw != '"') return false;
+        out[o] = '\0';
+        return true;
+    }
+    size_t o = 0;
+    while (*raw && *raw != '#' && *raw != '\r' && *raw != '\n') {
+        if (o + 1 < out_cap) out[o++] = *raw;
+        raw++;
+    }
+    out[o] = '\0';
+    mod_trim(out);
+    return true;
+}
+
+static const SoaModConfig *g_sort_cfg = NULL;
+static int cmp_mod_idx_priority(const void *a, const void *b) {
+    uint32_t ia = *(const uint32_t *)a;
+    uint32_t ib = *(const uint32_t *)b;
+    const SoaModCfgEntry *ma = &g_sort_cfg->mods[ia];
+    const SoaModCfgEntry *mb = &g_sort_cfg->mods[ib];
+    if (ma->priority != mb->priority) return (ma->priority < mb->priority) ? -1 : 1;
+    if (ma->id != mb->id) return (ma->id < mb->id) ? -1 : 1;
+    return 0;
+}
+
+static int cmp_mod_idx_id(const void *a, const void *b) {
+    uint32_t ia = *(const uint32_t *)a;
+    uint32_t ib = *(const uint32_t *)b;
+    const SoaModCfgEntry *ma = &g_sort_cfg->mods[ia];
+    const SoaModCfgEntry *mb = &g_sort_cfg->mods[ib];
+    if (ma->id != mb->id) return (ma->id < mb->id) ? -1 : 1;
+    return 0;
+}
+
+bool soa_mods_load_toml(SoaPackCtx *ctx, SoaModConfig *cfg, const char *toml_path, const char *mods_dir) {
+    if (!ctx || !cfg || !toml_path || !toml_path[0]) return false;
+    ctx->mod_cfg = NULL;
+    soa_mod_config_free(cfg);
+
+    size_t sz = 0;
+    uint8_t *bytes = soa_read_file_bytes(toml_path, &sz);
+    if (!bytes) {
+        fprintf(stderr, "Failed to read mods config: %s\n", toml_path);
+        return false;
+    }
+    if (!soa_utf8_valid(bytes, sz)) {
+        fprintf(stderr, "mods config is not valid UTF-8: %s\n", toml_path);
+        free(bytes);
+        return false;
+    }
+
+    enum { SEC_NONE = 0, SEC_CAMPAIGN = 1, SEC_MODS = 2, SEC_BRIDGES = 3 } sec = SEC_NONE;
+    char *cur = (char *)bytes;
+    while (*cur) {
+        char *nl = strchr(cur, '\n');
+        if (nl) *nl = '\0';
+        size_t clen = strlen(cur);
+        if (clen > 0 && cur[clen - 1] == '\r') cur[--clen] = '\0';
+        char *line = mod_trim(cur);
+        if (line[0] != '\0' && line[0] != '#') {
+            if (strncmp(line, "[[mods]]", 8) == 0) {
+                if (cfg->mod_count >= cfg->mod_cap) {
+                    uint32_t ncap = cfg->mod_cap ? cfg->mod_cap * 2u : 32u;
+                    SoaModCfgEntry *nm = realloc(cfg->mods, (size_t)ncap * sizeof(SoaModCfgEntry));
+                    if (!nm) { free(bytes); return false; }
+                    cfg->mods = nm;
+                    cfg->mod_cap = ncap;
+                }
+                memset(&cfg->mods[cfg->mod_count], 0, sizeof(SoaModCfgEntry));
+                cfg->mods[cfg->mod_count].version = 1;
+                cfg->mod_count++;
+                sec = SEC_MODS;
+            } else if (strncmp(line, "[[bridges]]", 11) == 0) {
+                if (cfg->bridge_count >= cfg->bridge_cap) {
+                    uint32_t ncap = cfg->bridge_cap ? cfg->bridge_cap * 2u : 16u;
+                    SoaModCfgBridge *nb = realloc(cfg->bridges, (size_t)ncap * sizeof(SoaModCfgBridge));
+                    if (!nb) { free(bytes); return false; }
+                    cfg->bridges = nb;
+                    cfg->bridge_cap = ncap;
+                }
+                memset(&cfg->bridges[cfg->bridge_count], 0, sizeof(SoaModCfgBridge));
+                cfg->bridge_count++;
+                sec = SEC_BRIDGES;
+            } else if (line[0] == '[') {
+                if (strncmp(line, "[campaign]", 10) == 0) sec = SEC_CAMPAIGN;
+                else sec = SEC_NONE;
+            } else {
+                char *eq = strchr(line, '=');
+                if (eq) {
+                    *eq = '\0';
+                    char *k = mod_trim(line);
+                    char val[512];
+                    if (!parse_toml_value(eq + 1, val, sizeof(val))) {
+                        fprintf(stderr, "Malformed TOML value for key %s\n", k);
+                        free(bytes);
+                        return false;
+                    }
+                    if (sec == SEC_CAMPAIGN) {
+                        if (strcmp(k, "chapter_count") == 0) cfg->chapter_count = (uint32_t)strtoul(val, NULL, 10);
+                    } else if (sec == SEC_MODS && cfg->mod_count > 0) {
+                        SoaModCfgEntry *m = &cfg->mods[cfg->mod_count - 1];
+                        if (strcmp(k, "id") == 0) m->id = (uint32_t)strtoul(val, NULL, 10);
+                        else if (strcmp(k, "tier") == 0) m->tier = (uint32_t)strtoul(val, NULL, 10);
+                        else if (strcmp(k, "chapter_start") == 0) m->chapter_start = (uint32_t)strtoul(val, NULL, 10);
+                        else if (strcmp(k, "priority") == 0) m->priority = (uint32_t)strtoul(val, NULL, 10);
+                        else if (strcmp(k, "version") == 0) m->version = (uint32_t)strtoul(val, NULL, 10);
+                        else if (strcmp(k, "story_prefix") == 0) soa_norm_path_buf(val, m->story_prefix, sizeof(m->story_prefix));
+                        else if (strcmp(k, "maps_dir") == 0) soa_norm_path_buf(val, m->maps_dir, sizeof(m->maps_dir));
+                        else if (strcmp(k, "res_dir") == 0) soa_norm_path_buf(val, m->res_dir, sizeof(m->res_dir));
+                        else if (strcmp(k, "iface_dir") == 0) soa_norm_path_buf(val, m->iface_dir, sizeof(m->iface_dir));
+                        else if (strcmp(k, "dir_name") == 0) { size_t vl = strlen(val); if (vl >= sizeof(m->dir_name)) vl = sizeof(m->dir_name) - 1; memcpy(m->dir_name, val, vl); m->dir_name[vl] = '\0'; }
+                        else if (strcmp(k, "title_en") == 0) { size_t vl = strlen(val); if (vl >= sizeof(m->title_en)) vl = sizeof(m->title_en) - 1; memcpy(m->title_en, val, vl); m->title_en[vl] = '\0'; }
+                        else if (strcmp(k, "title_de") == 0) { size_t vl = strlen(val); if (vl >= sizeof(m->title_de)) vl = sizeof(m->title_de) - 1; memcpy(m->title_de, val, vl); m->title_de[vl] = '\0'; }
+                    } else if (sec == SEC_BRIDGES && cfg->bridge_count > 0) {
+                        SoaModCfgBridge *b = &cfg->bridges[cfg->bridge_count - 1];
+                        if (strcmp(k, "id") == 0) b->id = (uint32_t)strtoul(val, NULL, 10);
+                        else if (strcmp(k, "flags") == 0) b->flags = (uint32_t)strtoul(val, NULL, 10);
+                        else if (strcmp(k, "name") == 0) { size_t vl = strlen(val); if (vl >= sizeof(b->name)) vl = sizeof(b->name) - 1; memcpy(b->name, val, vl); b->name[vl] = '\0'; }
+                        else if (strcmp(k, "source_map") == 0) { size_t vl = strlen(val); if (vl >= sizeof(b->source_map)) vl = sizeof(b->source_map) - 1; memcpy(b->source_map, val, vl); b->source_map[vl] = '\0'; }
+                        else if (strcmp(k, "target_map") == 0) { size_t vl = strlen(val); if (vl >= sizeof(b->target_map)) vl = sizeof(b->target_map) - 1; memcpy(b->target_map, val, vl); b->target_map[vl] = '\0'; }
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        cur = nl + 1;
+    }
+    free(bytes);
+
+    if (cfg->chapter_count == 0) cfg->chapter_count = 28u;
+    if (cfg->mod_count == 0) {
+        fprintf(stderr, "No [[mods]] entries parsed from %s\n", toml_path);
+        return false;
+    }
+
+    for (uint32_t i = 0; i < cfg->mod_count; i++) {
+        const SoaModCfgEntry *m = &cfg->mods[i];
+        if (m->id == 0 || m->tier < 1 || m->tier > 3 || m->dir_name[0] == '\0' ||
+            m->title_en[0] == '\0' || m->title_de[0] == '\0' ||
+            !soa_utf8_valid((const uint8_t *)m->title_en, strlen(m->title_en)) ||
+            !soa_utf8_valid((const uint8_t *)m->title_de, strlen(m->title_de))) {
+            fprintf(stderr, "Invalid mod entry #%u in %s\n", i, toml_path);
+            return false;
+        }
+        for (uint32_t j = i + 1; j < cfg->mod_count; j++) {
+            if (cfg->mods[j].id == m->id) {
+                fprintf(stderr, "Duplicate mod id %u in %s\n", m->id, toml_path);
+                return false;
+            }
+        }
+    }
+
+    uint32_t *order_id = malloc((size_t)cfg->mod_count * sizeof(uint32_t));
+    uint32_t *order_prio = malloc((size_t)cfg->mod_count * sizeof(uint32_t));
+    if (!order_id || !order_prio) { free(order_id); free(order_prio); return false; }
+    for (uint32_t i = 0; i < cfg->mod_count; i++) {
+        order_id[i] = i;
+        order_prio[i] = i;
+    }
+    g_sort_cfg = cfg;
+    qsort(order_id, cfg->mod_count, sizeof(uint32_t), cmp_mod_idx_id);
+    qsort(order_prio, cfg->mod_count, sizeof(uint32_t), cmp_mod_idx_priority);
+    g_sort_cfg = NULL;
+
+    for (uint32_t i = 0; i < cfg->mod_count; i++) {
+        const SoaModCfgEntry *m = &cfg->mods[order_id[i]];
+        SoaPakModEntry ent = {
+            .mod_id = m->id,
+            .name_str_id = intern_bilingual_auto(&ctx->strs, m->title_en, true, m->title_de, true),
+            .mod_hash = soa_fnv1a64_ci(m->dir_name),
+            .version = m->version ? m->version : 1u,
+            .flags = (m->tier & 0xFFu) | ((m->chapter_start & 0xFFu) << 8) | ((m->priority & 0xFFFFu) << 16)
+        };
+        if (!soa_ctx_push_mod(ctx, &ent, NULL)) {
+            free(order_id); free(order_prio);
+            return false;
+        }
+    }
+
+    if (mods_dir && mods_dir[0] != '\0') {
+        cfg->mounted_mod_ids = calloc(cfg->mod_count, sizeof(uint32_t));
+        if (!cfg->mounted_mod_ids) { free(order_id); free(order_prio); return false; }
+        for (uint32_t i = 0; i < cfg->mod_count; i++) {
+            const SoaModCfgEntry *m = &cfg->mods[order_prio[i]];
+            char full[2048];
+            int n = snprintf(full, sizeof(full), "%s/%s", mods_dir, m->dir_name);
+            if (n < 0 || (size_t)n >= sizeof(full)) {
+                free(order_id); free(order_prio);
+                return false;
+            }
+            if (ctx->mod_files_count >= ctx->mod_files_cap) {
+                size_t ncap = ctx->mod_files_cap ? ctx->mod_files_cap * 2 : 32;
+                SoaFileIndex *nm = realloc(ctx->mod_files, ncap * sizeof(SoaFileIndex));
+                if (!nm) { free(order_id); free(order_prio); return false; }
+                ctx->mod_files = nm;
+                ctx->mod_files_cap = ncap;
+            }
+            size_t slot = ctx->mod_files_count;
+            soa_findex_init(&ctx->mod_files[slot]);
+            if (!soa_findex_build(&ctx->mod_files[slot], full)) {
+                fprintf(stderr, "Failed to scan mod directory: %s\n", full);
+                soa_findex_free(&ctx->mod_files[slot]);
+                free(order_id); free(order_prio);
+                return false;
+            }
+            ctx->mod_files_count++;
+            cfg->mounted_mod_ids[slot] = m->id;
+            cfg->mounted_count = ctx->mod_files_count;
+        }
+    }
+
+    free(order_id);
+    free(order_prio);
+    ctx->chapter_count = cfg->chapter_count;
+    ctx->has_mod_overlay = true;
+    cfg->loaded = true;
+    ctx->mod_cfg = cfg;
+    return true;
+}
+
+/* =========================================================================
+ * Part 2: Bilingual Mod DB Ingestion & Collision-Free ID Remapping
+ * ========================================================================= */
+
+typedef struct ModDbRow {
+    char *line_buf;
+    char *cols[96];
+    size_t ncols;
+} ModDbRow;
+
+static ModDbRow *parse_mod_db_file(const char *abs_path, size_t *out_count, bool *out_is_utf8) {
+    *out_count = 0;
+    *out_is_utf8 = true;
+    if (!abs_path) return NULL;
+    size_t fsize = 0;
+    uint8_t *bytes = soa_read_file_bytes(abs_path, &fsize);
+    if (!bytes) return NULL;
+    *out_is_utf8 = soa_utf8_valid(bytes, fsize);
+
+    size_t line_cap = 1;
+    for (size_t i = 0; i < fsize; i++) {
+        if (bytes[i] == '\n') line_cap++;
+    }
+    ModDbRow *rows = calloc(line_cap, sizeof(ModDbRow));
+    if (!rows) { free(bytes); return NULL; }
+
+    char *line = (char *)bytes;
+    size_t count = 0;
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
+        if (line[0] && line[0] != '#') {
+            rows[count].line_buf = strdup(line);
+            if (rows[count].line_buf) {
+                rows[count].ncols = split_pipes(rows[count].line_buf, rows[count].cols, 96);
+                count++;
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    free(bytes);
+    *out_count = count;
+    return rows;
+}
+
+static void free_mod_db_rows(ModDbRow *rows, size_t count) {
+    if (!rows) return;
+    for (size_t i = 0; i < count; i++) free(rows[i].line_buf);
+    free(rows);
+}
+
+static uint32_t mod_resolve_audio(const SoaPackCtx *ctx, const char *col_val) {
+    if (!col_val || !col_val[0]) return SOA_INVALID_ASSET_ID;
+    char stem[256];
+    const char *comma = strchr(col_val, ',');
+    size_t len = comma ? (size_t)(comma - col_val) : strlen(col_val);
+    if (len >= sizeof(stem)) len = sizeof(stem) - 1;
+    memcpy(stem, col_val, len);
+    stem[len] = '\0';
+    char *p = mod_trim(stem);
+    if (!p[0]) return SOA_INVALID_ASSET_ID;
+    char path_buf[512];
+    snprintf(path_buf, sizeof(path_buf), "artlib/resources/audio/sfx/%s.wav", p);
+    const SoaFileEntry *fe = soa_ctx_resolve_file(ctx, path_buf);
+    if (!fe) {
+        snprintf(path_buf, sizeof(path_buf), "artlib/resources/audio/sfx/%s", p);
+        fe = soa_ctx_resolve_file(ctx, path_buf);
+    }
+    return fe ? soa_ctx_find_asset(ctx, fe->rel_norm) : SOA_INVALID_ASSET_ID;
+}
+
+static uint32_t mod_resolve_inv_pox(const SoaPackCtx *ctx, const char *res_dir, const char *col_val) {
+    if (!col_val || !col_val[0]) return SOA_INVALID_ASSET_ID;
+    char path_buf[512];
+    const SoaFileEntry *fe = NULL;
+    if (res_dir && res_dir[0]) {
+        snprintf(path_buf, sizeof(path_buf), "%s/engine/inventoryimages/%s", res_dir, col_val);
+        fe = soa_ctx_resolve_pox_file(ctx, path_buf);
+    }
+    if (!fe) {
+        snprintf(path_buf, sizeof(path_buf), "artlib/resources/engine/inventoryimages/%s", col_val);
+        fe = soa_ctx_resolve_pox_file(ctx, path_buf);
+    }
+    if (!fe) fe = soa_ctx_resolve_pox_file(ctx, col_val);
+    return fe ? soa_ctx_find_asset(ctx, fe->rel_norm) : SOA_INVALID_ASSET_ID;
+}
+
+static uint32_t mod_parse_slots_mask(const char *s) {
+    if (!s || !s[0]) return 0;
+    char buf[512];
+    size_t i = 0;
+    while (s[i] && i < sizeof(buf) - 1) {
+        buf[i] = (char)tolower((unsigned char)s[i]);
+        i++;
+    }
+    buf[i] = '\0';
+    static const char *const tags[17] = {
+        "[chest1]", "[chest2]", "[chest3]", "[misc1]", "[misc2]", "[misc3]",
+        "[leg1]", "[leg2]", "[boot]", "[arm]", "[belt]", "[gauntlet]",
+        "[outer]", "[head]", "[helmet]", "[weapon]", "[shield]"
+    };
+    uint32_t mask = 0;
+    for (uint32_t b = 0; b < 17; b++) {
+        if (strstr(buf, tags[b])) mask |= (1u << b);
+    }
+    return mask;
+}
+
+static bool ingest_mod_xref(SoaPackCtx *ctx, const SoaFileIndex *mf, const char *res_dir, bool story_add_only) {
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/database/%s", res_dir && res_dir[0] ? res_dir : "artlib/resources",
+             story_add_only ? "xref.db" : "xref_mod.db");
+    const SoaFileEntry *fe = soa_findex_find(mf, db_path);
+    if (!fe) return true;
+    size_t cnt = 0;
+    bool is_u8 = true;
+    ModDbRow *rows = parse_mod_db_file(fe->abs_path, &cnt, &is_u8);
+    if (!rows) return true;
+    for (size_t i = 0; i < cnt; i++) {
+        ModDbRow *r = &rows[i];
+        if (r->ncols == 0 || !r->cols[0][0]) continue;
+        uint64_t ph = soa_fnv1a64_ci(r->cols[0]);
+        int existing = -1;
+        for (uint32_t x = 0; x < ctx->xrefs_count; x++) {
+            if (ctx->xrefs[x].part_hash == ph) { existing = (int)x; break; }
+        }
+        if (story_add_only && existing >= 0) continue;
+        SoaXrefEntry e = {0};
+        e.part_name_str_id = intern_bilingual_auto(&ctx->strs, r->cols[0], is_u8, r->cols[0], is_u8);
+        e.part_hash = ph;
+        for (int k = 0; k < 8; k++) e.rig_pox_asset_ids[k] = SOA_INVALID_ASSET_ID;
+        size_t rcnt = r->ncols - 1;
+        if (rcnt > 8) rcnt = 8;
+        for (size_t k = 0; k < rcnt; k++) {
+            char *val = r->cols[k + 1];
+            if (val && val[0]) {
+                char tmp[256];
+                char *comma = strchr(val, ',');
+                size_t len = comma ? (size_t)(comma - val) : strlen(val);
+                if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+                memcpy(tmp, val, len);
+                tmp[len] = '\0';
+                char *tp = mod_trim(tmp);
+                const SoaFileEntry *rfe = NULL;
+                if (res_dir && res_dir[0]) {
+                    char path[1024];
+                    snprintf(path, sizeof(path), "%s/%s", res_dir, tp);
+                    rfe = soa_ctx_resolve_pox_file(ctx, path);
+                }
+                if (!rfe) rfe = soa_ctx_resolve_pox_file(ctx, tp);
+                if (rfe) e.rig_pox_asset_ids[k] = soa_ctx_find_asset(ctx, rfe->rel_norm);
+            }
+        }
+        bool updated = false;
+        for (uint32_t x = 0; x < ctx->xrefs_count; x++) {
+            if (ctx->xrefs[x].part_hash == ph) {
+                ctx->xrefs[x] = e;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated && !soa_ctx_push_xref(ctx, &e, NULL)) {
+            free_mod_db_rows(rows, cnt);
+            return false;
+        }
+    }
+    free_mod_db_rows(rows, cnt);
+    return true;
+}
+
+static bool ingest_mod_items_pair(SoaPackCtx *ctx, const SoaFileIndex *mf, uint32_t mod_id,
+                                  const char *en_rel, const char *de_rel, bool is_patch,
+                                  const char *res_dir, bool story_add_only) {
+    const SoaFileEntry *en_fe = soa_findex_find(mf, en_rel);
+    const SoaFileEntry *de_fe = soa_findex_find(mf, de_rel);
+    if (!en_fe && !de_fe) return true;
+    if (!en_fe) en_fe = de_fe;
+
+    size_t en_cnt = 0, de_cnt = 0;
+    bool en_u8 = true, de_u8 = true;
+    ModDbRow *en_rows = parse_mod_db_file(en_fe->abs_path, &en_cnt, &en_u8);
+    ModDbRow *de_rows = de_fe ? parse_mod_db_file(de_fe->abs_path, &de_cnt, &de_u8) : NULL;
+    if (!en_rows) { free_mod_db_rows(de_rows, de_cnt); return true; }
+
+    bool *de_matched = calloc(de_cnt > 0 ? de_cnt : 1u, sizeof(bool));
+    if (!de_matched) {
+        free_mod_db_rows(en_rows, en_cnt);
+        free_mod_db_rows(de_rows, de_cnt);
+        return false;
+    }
+
+    for (size_t i = 0; i < en_cnt; i++) {
+        ModDbRow *en = &en_rows[i];
+        if (en->ncols == 0 || !en->cols[0][0]) continue;
+        ModDbRow *de = NULL;
+        for (size_t j = 0; j < de_cnt; j++) {
+            if (!de_matched[j] && de_rows[j].ncols > 0 && strcasecmp(en->cols[0], de_rows[j].cols[0]) == 0) {
+                de = &de_rows[j];
+                de_matched[j] = true;
+                break;
+            }
+        }
+
+        const char *key0 = en->cols[0];
+        uint64_t khash = soa_fnv1a64_ci(key0);
+        int existing = -1;
+        for (uint32_t idx = 0; idx < ctx->items_count; idx++) {
+            if (ctx->items[idx].key_hash == khash) { existing = (int)idx; break; }
+        }
+
+        if (existing >= 0) {
+            if (story_add_only) continue;
+            SoaItemRecord *dst = &ctx->items[existing];
+            if (61 < en->ncols && en->cols[61][0]) {
+                const char *ed = en->cols[61];
+                const char *dd = (de && 61 < de->ncols && de->cols[61][0]) ? de->cols[61] : ed;
+                dst->desc_str_id = intern_bilingual_auto(&ctx->strs, ed, en_u8, dd, de ? de_u8 : en_u8);
+            }
+            if (71 < en->ncols && en->cols[71][0]) {
+                const char *enm = en->cols[71];
+                const char *dnm = (de && 71 < de->ncols && de->cols[71][0]) ? de->cols[71] : enm;
+                dst->name_str_id = intern_bilingual_auto(&ctx->strs, enm, en_u8, dnm, de ? de_u8 : en_u8);
+            }
+            if (62 < en->ncols && en->cols[62][0]) dst->value = (uint16_t)atoi(en->cols[62]);
+            if (63 < en->ncols && en->cols[63][0]) dst->weight = (uint16_t)atoi(en->cols[63]);
+            for (int c = 0; c < 17; c++) {
+                if ((size_t)(43 + c) < en->ncols && en->cols[43 + c][0]) {
+                    dst->stat_mods[c] = (int16_t)atoi(en->cols[43 + c]);
+                }
+            }
+            dst->origin_mod_id = (uint16_t)mod_id;
+            continue;
+        }
+        if (is_patch && existing < 0) {
+            /* Patch rows with unknown key also register cleanly as new items */
+        }
+
+        if (ctx->items_count >= 0xFFFEu) {
+            fprintf(stderr, "Item table limit exceeded\n");
+            free(de_matched);
+            free_mod_db_rows(en_rows, en_cnt);
+            free_mod_db_rows(de_rows, de_cnt);
+            return false;
+        }
+
+        SoaItemRecord item = {0};
+        for (int c = 0; c < 11; c++) {
+            if ((size_t)(1 + c) < en->ncols && en->cols[1 + c][0]) item.dmg_min[c] = (int16_t)atoi(en->cols[1 + c]);
+            if ((size_t)(12 + c) < en->ncols && en->cols[12 + c][0]) item.dmg_max[c] = (int16_t)atoi(en->cols[12 + c]);
+        }
+        for (int c = 0; c < 10; c++) {
+            if ((size_t)(23 + c) < en->ncols && en->cols[23 + c][0]) item.res_inv[c] = (int16_t)atoi(en->cols[23 + c]);
+            if ((size_t)(33 + c) < en->ncols && en->cols[33 + c][0]) item.res_pct[c] = (int16_t)atoi(en->cols[33 + c]);
+        }
+        for (int c = 0; c < 17; c++) {
+            if ((size_t)(43 + c) < en->ncols && en->cols[43 + c][0]) item.stat_mods[c] = (int16_t)atoi(en->cols[43 + c]);
+        }
+        if (60 < en->ncols) item.slots_mask = mod_parse_slots_mask(en->cols[60]);
+        const char *en_desc = (61 < en->ncols) ? en->cols[61] : "";
+        const char *de_desc = (de && 61 < de->ncols) ? de->cols[61] : en_desc;
+        item.desc_str_id = intern_bilingual_auto(&ctx->strs, en_desc, en_u8, de_desc, de ? de_u8 : en_u8);
+        if (62 < en->ncols && en->cols[62][0]) item.value = (uint16_t)atoi(en->cols[62]);
+        if (63 < en->ncols && en->cols[63][0]) item.weight = (uint16_t)atoi(en->cols[63]);
+        if (64 < en->ncols && strcasecmp(en->cols[64], "true") == 0) item.flags |= 1u;
+        if (65 < en->ncols) {
+            const char *t = en->cols[65];
+            if (strcasecmp(t, "Weapon") == 0) item.item_type = 1;
+            else if (strcasecmp(t, "Armor") == 0) item.item_type = 2;
+            else if (strcasecmp(t, "Clothing") == 0) item.item_type = 3;
+            else if (strcasecmp(t, "Bow") == 0) item.item_type = 4;
+            else if (strcasecmp(t, "Quiver") == 0) item.item_type = 5;
+            else if (strcasecmp(t, "Shield") == 0) item.item_type = 6;
+        }
+        item.inv_pox_asset_id = (69 < en->ncols && en->cols[69][0]) ? mod_resolve_inv_pox(ctx, res_dir, en->cols[69]) : SOA_INVALID_ASSET_ID;
+        item.part_xref_id = 0xFFFFu;
+        if (70 < en->ncols && en->cols[70][0]) {
+            uint64_t ph = soa_fnv1a64_ci(en->cols[70]);
+            for (uint32_t x = 0; x < ctx->xrefs_count; x++) {
+                if (ctx->xrefs[x].part_hash == ph) { item.part_xref_id = (uint16_t)x; break; }
+            }
+        }
+        const char *en_name = (71 < en->ncols && en->cols[71][0]) ? en->cols[71] : key0;
+        const char *de_name = (de && 71 < de->ncols && de->cols[71][0]) ? de->cols[71] : en_name;
+        item.name_str_id = intern_bilingual_auto(&ctx->strs, en_name, en_u8, de_name, de ? de_u8 : en_u8);
+        int ih = (72 < en->ncols && en->cols[72][0]) ? atoi(en->cols[72]) : 26;
+        int iw = (73 < en->ncols && en->cols[73][0]) ? atoi(en->cols[73]) : 18;
+        item.inv_h = (ih >= 26) ? (uint16_t)((ih + 25) / 26) : 1;
+        item.inv_w = (iw >= 18) ? (uint16_t)((iw + 17) / 18) : 1;
+        if (74 < en->ncols && strcasecmp(en->cols[74], "true") == 0) item.two_handed = 1;
+        if (75 < en->ncols && en->cols[75][0]) item.range = (uint16_t)atoi(en->cols[75]);
+        if (76 < en->ncols && en->cols[76][0]) item.min_str = (uint16_t)atoi(en->cols[76]);
+        if (77 < en->ncols && en->cols[77][0]) item.min_coord = (uint16_t)atoi(en->cols[77]);
+        if (78 < en->ncols && en->cols[78][0]) item.max_restr = (uint16_t)atoi(en->cols[78]);
+        item.snd_attack_id = (79 < en->ncols) ? mod_resolve_audio(ctx, en->cols[79]) : SOA_INVALID_ASSET_ID;
+        item.snd_other_id  = (80 < en->ncols) ? mod_resolve_audio(ctx, en->cols[80]) : SOA_INVALID_ASSET_ID;
+        item.snd_metal_id  = (81 < en->ncols) ? mod_resolve_audio(ctx, en->cols[81]) : SOA_INVALID_ASSET_ID;
+
+        uint16_t orig_id = (82 < en->ncols && en->cols[82][0])
+            ? (uint16_t)strtoul(en->cols[82], NULL, 10)
+            : (uint16_t)(100u + i);
+        item.item_id = (uint16_t)ctx->items_count;
+        item.orig_item_id = orig_id;
+        item.origin_mod_id = (uint16_t)mod_id;
+        item.key_hash = khash;
+
+        if (!soa_ctx_push_item(ctx, &item, NULL)) {
+            free(de_matched);
+            free_mod_db_rows(en_rows, en_cnt);
+            free_mod_db_rows(de_rows, de_cnt);
+            return false;
+        }
+    }
+
+    free(de_matched);
+    free_mod_db_rows(en_rows, en_cnt);
+    free_mod_db_rows(de_rows, de_cnt);
+    return true;
+}
+
+static bool ingest_mod_titles_pair(SoaPackCtx *ctx, const SoaFileIndex *mf, uint32_t mod_id,
+                                   const char *en_rel, const char *de_rel, bool is_patch,
+                                   const char *res_dir, bool story_add_only) {
+    (void)res_dir;
+    const SoaFileEntry *en_fe = soa_findex_find(mf, en_rel);
+    const SoaFileEntry *de_fe = soa_findex_find(mf, de_rel);
+    if (!en_fe && !de_fe) return true;
+    if (!en_fe) en_fe = de_fe;
+
+    size_t en_cnt = 0, de_cnt = 0;
+    bool en_u8 = true, de_u8 = true;
+    ModDbRow *en_rows = parse_mod_db_file(en_fe->abs_path, &en_cnt, &en_u8);
+    ModDbRow *de_rows = de_fe ? parse_mod_db_file(de_fe->abs_path, &de_cnt, &de_u8) : NULL;
+    if (!en_rows) { free_mod_db_rows(de_rows, de_cnt); return true; }
+
+    bool *de_matched = calloc(de_cnt > 0 ? de_cnt : 1u, sizeof(bool));
+    if (!de_matched) {
+        free_mod_db_rows(en_rows, en_cnt);
+        free_mod_db_rows(de_rows, de_cnt);
+        return false;
+    }
+
+    for (size_t i = 0; i < en_cnt; i++) {
+        ModDbRow *en = &en_rows[i];
+        if (en->ncols == 0 || !en->cols[0][0]) continue;
+        ModDbRow *de = NULL;
+        for (size_t j = 0; j < de_cnt; j++) {
+            if (!de_matched[j] && de_rows[j].ncols > 0 && strcasecmp(en->cols[0], de_rows[j].cols[0]) == 0) {
+                de = &de_rows[j];
+                de_matched[j] = true;
+                break;
+            }
+        }
+        const char *key0 = en->cols[0];
+        uint64_t khash = soa_fnv1a64_ci(key0);
+        int existing = -1;
+        for (uint32_t idx = 0; idx < ctx->titles_count; idx++) {
+            if (ctx->titles[idx].key_hash == khash) { existing = (int)idx; break; }
+        }
+        if (existing >= 0) {
+            if (story_add_only) continue;
+            SoaTitleRecord *dst = &ctx->titles[existing];
+            if (1 < en->ncols && en->cols[1][0]) dst->visible = (strcasecmp(en->cols[1], "true") == 0) ? 1 : 0;
+            for (int c = 0; c < 17; c++) {
+                if ((size_t)(2 + c) < en->ncols && en->cols[2 + c][0]) {
+                    dst->stat_mods[c] = (int16_t)atoi(en->cols[2 + c]);
+                }
+            }
+            if (19 < en->ncols && en->cols[19][0]) {
+                const char *enm = en->cols[19];
+                const char *dnm = (de && 19 < de->ncols && de->cols[19][0]) ? de->cols[19] : enm;
+                dst->name_str_id = intern_bilingual_auto(&ctx->strs, enm, en_u8, dnm, de ? de_u8 : en_u8);
+            }
+            dst->origin_mod_id = (uint16_t)mod_id;
+            continue;
+        }
+        (void)is_patch;
+        if (ctx->titles_count >= 0xFFFEu) {
+            free(de_matched);
+            free_mod_db_rows(en_rows, en_cnt);
+            free_mod_db_rows(de_rows, de_cnt);
+            return false;
+        }
+        SoaTitleRecord title = {0};
+        if (1 < en->ncols) title.visible = (strcasecmp(en->cols[1], "true") == 0) ? 1 : 0;
+        for (int c = 0; c < 17; c++) {
+            if ((size_t)(2 + c) < en->ncols && en->cols[2 + c][0]) {
+                title.stat_mods[c] = (int16_t)atoi(en->cols[2 + c]);
+            }
+        }
+        const char *en_name = (19 < en->ncols && en->cols[19][0]) ? en->cols[19] : key0;
+        const char *de_name = (de && 19 < de->ncols && de->cols[19][0]) ? de->cols[19] : en_name;
+        title.name_str_id = intern_bilingual_auto(&ctx->strs, en_name, en_u8, de_name, de ? de_u8 : en_u8);
+        title.title_id = (uint16_t)ctx->titles_count;
+        title.orig_title_id = (20 < en->ncols && en->cols[20][0])
+            ? (uint16_t)strtoul(en->cols[20], NULL, 10)
+            : (uint16_t)(100u + i);
+        title.origin_mod_id = (uint16_t)mod_id;
+        title.key_hash = khash;
+        if (!soa_ctx_push_title(ctx, &title, NULL)) {
+            free(de_matched);
+            free_mod_db_rows(en_rows, en_cnt);
+            free_mod_db_rows(de_rows, de_cnt);
+            return false;
+        }
+    }
+
+    free(de_matched);
+    free_mod_db_rows(en_rows, en_cnt);
+    free_mod_db_rows(de_rows, de_cnt);
+    return true;
+}
+
+typedef struct ModIniKV {
+    char *sec_key;
+    char *key_only;
+    char *val;
+    bool matched;
+} ModIniKV;
+
+static ModIniKV *parse_mod_ini_kv(const SoaFileEntry *fe, size_t *out_count, bool *out_u8) {
+    *out_count = 0;
+    *out_u8 = true;
+    if (!fe) return NULL;
+    size_t sz = 0;
+    uint8_t *bytes = soa_read_file_bytes(fe->abs_path, &sz);
+    if (!bytes) return NULL;
+    *out_u8 = soa_utf8_valid(bytes, sz);
+
+    size_t cap = 64, cnt = 0;
+    ModIniKV *arr = malloc(cap * sizeof(ModIniKV));
+    if (!arr) { free(bytes); return NULL; }
+
+    char section[256] = "";
+    char *line = (char *)bytes;
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        size_t llen = strlen(line);
+        if (llen > 0 && line[llen - 1] == '\r') line[--llen] = '\0';
+        char *p = mod_trim(line);
+        if (p[0] == '[') {
+            char *eb = strchr(p, ']');
+            if (eb) {
+                *eb = '\0';
+                snprintf(section, sizeof(section), "%s", mod_trim(p + 1));
+            }
+        } else if (p[0] && p[0] != ';' && p[0] != '#') {
+            char *eq = strchr(p, '=');
+            if (eq) {
+                *eq = '\0';
+                char *k = mod_trim(p);
+                char *v = mod_trim(eq + 1);
+                if (k[0]) {
+                    if (cnt >= cap) {
+                        cap *= 2;
+                        ModIniKV *narr = realloc(arr, cap * sizeof(ModIniKV));
+                        if (!narr) break;
+                        arr = narr;
+                    }
+                    size_t sl = strlen(section), kl = strlen(k);
+                    char *sk = malloc(sl + 1 + kl + 1);
+                    if (sk) {
+                        if (sl > 0) {
+                            memcpy(sk, section, sl);
+                            sk[sl] = ':';
+                            memcpy(sk + sl + 1, k, kl + 1);
+                        } else {
+                            memcpy(sk, k, kl + 1);
+                        }
+                        arr[cnt].sec_key = sk;
+                        arr[cnt].key_only = strdup(k);
+                        arr[cnt].val = strdup(v);
+                        arr[cnt].matched = false;
+                        cnt++;
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    free(bytes);
+    *out_count = cnt;
+    return arr;
+}
+
+static void free_mod_ini_kv(ModIniKV *arr, size_t cnt) {
+    if (!arr) return;
+    for (size_t i = 0; i < cnt; i++) {
+        free(arr[i].sec_key);
+        free(arr[i].key_only);
+        free(arr[i].val);
+    }
+    free(arr);
+}
+
+static bool ingest_mod_quests_and_symbols(SoaPackCtx *ctx, const SoaFileIndex *mf,
+                                          const char *res_dir, const char *maps_dir, bool story_add_only) {
+    char q_pairs[2][2][512];
+    const char *root = res_dir && res_dir[0] ? res_dir : "artlib/resources";
+    const char *suffix = story_add_only ? "" : "_mod";
+    for (unsigned q = 0; q < 2; q++) {
+        for (unsigned lang = 0; lang < 2; lang++) {
+            snprintf(q_pairs[q][lang], sizeof(q_pairs[q][lang]), "%s/conversations/%s/%s%s.lst",
+                     root, lang == 0 ? "english" : "german", q == 0 ? "quests" : "adventures", suffix);
+        }
+    }
+    for (int qf = 0; qf < 2; qf++) {
+        size_t en_cnt = 0, de_cnt = 0;
+        bool en_u8 = true, de_u8 = true;
+        ModIniKV *en_kv = parse_mod_ini_kv(soa_findex_find(mf, q_pairs[qf][0]), &en_cnt, &en_u8);
+        ModIniKV *de_kv = parse_mod_ini_kv(soa_findex_find(mf, q_pairs[qf][1]), &de_cnt, &de_u8);
+        for (size_t i = 0; i < en_cnt; i++) {
+            const char *dv = en_kv[i].val;
+            bool du = en_u8;
+            for (size_t j = 0; j < de_cnt; j++) {
+                if (!de_kv[j].matched && strcasecmp(en_kv[i].key_only, de_kv[j].key_only) == 0) {
+                    de_kv[j].matched = true;
+                    dv = de_kv[j].val;
+                    du = de_u8;
+                    break;
+                }
+            }
+            SoaPakQuestEntry q = {
+                .quest_id = ctx->quests_count,
+                .name_str_id = intern_bilingual_auto(&ctx->strs, en_kv[i].key_only, en_u8, en_kv[i].key_only, en_u8),
+                .desc_str_id = intern_bilingual_auto(&ctx->strs, en_kv[i].val, en_u8, dv, du),
+                .flags = (qf == 1) ? 1u : 0u
+            };
+            if (!soa_ctx_push_quest(ctx, &q, NULL)) {
+                free_mod_ini_kv(en_kv, en_cnt);
+                free_mod_ini_kv(de_kv, de_cnt);
+                return false;
+            }
+        }
+        free_mod_ini_kv(en_kv, en_cnt);
+        free_mod_ini_kv(de_kv, de_cnt);
+    }
+
+    size_t en_cnt = 0, de_cnt = 0;
+    bool en_u8 = true, de_u8 = true;
+    char en_symbols[512], de_symbols[512];
+    const char *maps = maps_dir && maps_dir[0] ? maps_dir : "maps";
+    snprintf(en_symbols, sizeof(en_symbols), "%s/symbols%s.english.ini", maps, suffix);
+    snprintf(de_symbols, sizeof(de_symbols), "%s/symbols%s.german.ini", maps, suffix);
+    ModIniKV *en_kv = parse_mod_ini_kv(soa_findex_find(mf, en_symbols), &en_cnt, &en_u8);
+    ModIniKV *de_kv = parse_mod_ini_kv(soa_findex_find(mf, de_symbols), &de_cnt, &de_u8);
+    for (size_t i = 0; i < en_cnt; i++) {
+        const char *dv = en_kv[i].val;
+        bool du = en_u8;
+        for (size_t j = 0; j < de_cnt; j++) {
+            if (!de_kv[j].matched && strcasecmp(en_kv[i].sec_key, de_kv[j].sec_key) == 0) {
+                de_kv[j].matched = true;
+                dv = de_kv[j].val;
+                du = de_u8;
+                break;
+            }
+        }
+        size_t kl = strlen(en_kv[i].sec_key);
+        char *hkey = malloc(4 + kl + 1);
+        if (hkey) {
+            memcpy(hkey, "sym:", 4);
+            memcpy(hkey + 4, en_kv[i].sec_key, kl + 1);
+            SoaPakSymbolEntry sym = {
+                .symbol_id = ctx->symbols_count,
+                .name_str_id = intern_bilingual_auto(&ctx->strs, en_kv[i].val, en_u8, dv, du),
+                .hash = soa_fnv1a64_ci(hkey)
+            };
+            free(hkey);
+            if (!soa_ctx_push_symbol(ctx, &sym, NULL)) {
+                free_mod_ini_kv(en_kv, en_cnt);
+                free_mod_ini_kv(de_kv, de_cnt);
+                return false;
+            }
+        }
+    }
+    free_mod_ini_kv(en_kv, en_cnt);
+    free_mod_ini_kv(de_kv, de_cnt);
+    return true;
+}
+
+bool soa_mods_ingest_db(SoaPackCtx *ctx, const SoaModConfig *cfg) {
+    if (!ctx) return false;
+    for (size_t m = 0; m < ctx->mod_files_count; m++) {
+        uint32_t mod_id = mod_id_for_index(cfg, m);
+        const SoaFileIndex *mf = &ctx->mod_files[m];
+        const SoaModCfgEntry *mc = soa_pack_mod_cfg_for_slot(ctx, m);
+        if (!mc || !mc->story_prefix[0]) {
+            if (!ingest_mod_xref(ctx, mf, NULL, false)) return false;
+            if (!ingest_mod_items_pair(ctx, mf, mod_id,
+                                       "artlib/resources/database/english/items_mod.db",
+                                       "artlib/resources/database/german/items_mod.db", false, NULL, false)) return false;
+            if (!ingest_mod_items_pair(ctx, mf, mod_id,
+                                       "artlib/resources/database/english/items_patch.db",
+                                       "artlib/resources/database/german/items_patch.db", true, NULL, false)) return false;
+            if (!ingest_mod_titles_pair(ctx, mf, mod_id,
+                                        "artlib/resources/database/english/title_mod.db",
+                                        "artlib/resources/database/german/title_mod.db", false, NULL, false)) return false;
+            if (!ingest_mod_titles_pair(ctx, mf, mod_id,
+                                        "artlib/resources/database/english/title_patch.db",
+                                        "artlib/resources/database/german/title_patch.db", true, NULL, false)) return false;
+            if (!ingest_mod_quests_and_symbols(ctx, mf, NULL, NULL, false)) return false;
+        }
+        if (mc && mc->story_prefix[0] && mc->res_dir[0]) {
+            char en_path[512], de_path[512];
+            if (!ingest_mod_xref(ctx, mf, mc->res_dir, true)) return false;
+            snprintf(en_path, sizeof(en_path), "%s/database/english/items.db", mc->res_dir);
+            snprintf(de_path, sizeof(de_path), "%s/database/german/items.db", mc->res_dir);
+            if (!ingest_mod_items_pair(ctx, mf, mod_id, en_path, de_path, false, mc->res_dir, true)) return false;
+            snprintf(en_path, sizeof(en_path), "%s/database/english/title.db", mc->res_dir);
+            snprintf(de_path, sizeof(de_path), "%s/database/german/title.db", mc->res_dir);
+            if (!ingest_mod_titles_pair(ctx, mf, mod_id, en_path, de_path, false, mc->res_dir, true)) return false;
+            if (!ingest_mod_quests_and_symbols(ctx, mf, mc->res_dir, mc->maps_dir, true)) return false;
+        }
+    }
+
+    uint8_t *seen_items = calloc(65536u, 1);
+    uint8_t *seen_titles = calloc(65536u, 1);
+    if (!seen_items || !seen_titles) {
+        free(seen_items);
+        free(seen_titles);
+        return false;
+    }
+    for (uint32_t i = 0; i < ctx->items_count; i++) {
+        uint16_t id = ctx->items[i].item_id;
+        if (id == 0xFFFFu || seen_items[id]) {
+            fprintf(stderr, "Duplicate or invalid item_id %u at index %u\n", id, i);
+            free(seen_items);
+            free(seen_titles);
+            return false;
+        }
+        seen_items[id] = 1;
+    }
+    for (uint32_t i = 0; i < ctx->titles_count; i++) {
+        uint16_t id = ctx->titles[i].title_id;
+        if (id == 0xFFFFu || seen_titles[id]) {
+            fprintf(stderr, "Duplicate or invalid title_id %u at index %u\n", id, i);
+            free(seen_items);
+            free(seen_titles);
+            return false;
+        }
+        seen_titles[id] = 1;
+    }
+    free(seen_items);
+    free(seen_titles);
+    return true;
+}
+
+/* =========================================================================
+ * Part 3: Bilingual UTF-8 + CP1252 Mod CNV Recompiler
+ * ========================================================================= */
+
+typedef struct ModCnvKV {
+    char *k;
+    char *v;
+} ModCnvKV;
+
+typedef struct ModCnvSec {
+    char *name;
+    ModCnvKV *kvs;
+    size_t count;
+    size_t cap;
+} ModCnvSec;
+
+typedef struct ModCnvDoc {
+    ModCnvSec *secs;
+    size_t count;
+    size_t cap;
+} ModCnvDoc;
+
+static void free_mod_cnv_doc(ModCnvDoc *doc) {
+    if (!doc) return;
+    for (size_t i = 0; i < doc->count; i++) {
+        free(doc->secs[i].name);
+        for (size_t j = 0; j < doc->secs[i].count; j++) {
+            free(doc->secs[i].kvs[j].k);
+            free(doc->secs[i].kvs[j].v);
+        }
+        free(doc->secs[i].kvs);
+    }
+    free(doc->secs);
+    memset(doc, 0, sizeof(*doc));
+}
+
+static char *mod_strdup_trim(const char *s) {
+    if (!s) return strdup("");
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) len--;
+    char *res = malloc(len + 1);
+    if (!res) return NULL;
+    memcpy(res, s, len);
+    res[len] = '\0';
+    return res;
+}
+
+static ModCnvDoc parse_mod_cnv_doc(const char *content) {
+    ModCnvDoc doc = {0};
+    if (!content) return doc;
+    ModCnvSec *cur_sec = NULL;
+    const char *p = content;
+    while (*p) {
+        while (*p && (*p == '\r' || *p == '\n' || isspace((unsigned char)*p))) p++;
+        if (!*p) break;
+        if (*p == ';') {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        if (*p == '[') {
+            const char *end = strchr(p, ']');
+            if (!end) break;
+            size_t len = (size_t)(end - p - 1);
+            char *sec_name = malloc(len + 1);
+            if (!sec_name) break;
+            memcpy(sec_name, p + 1, len);
+            sec_name[len] = '\0';
+            p = end + 1;
+            while (*p && *p != '\n' && *p != '\r') p++;
+            if (doc.count >= doc.cap) {
+                size_t ncap = doc.cap ? doc.cap * 2 : 16;
+                ModCnvSec *ns = realloc(doc.secs, ncap * sizeof(ModCnvSec));
+                if (!ns) { free(sec_name); break; }
+                doc.secs = ns;
+                doc.cap = ncap;
+            }
+            doc.secs[doc.count] = (ModCnvSec){ .name = sec_name };
+            cur_sec = &doc.secs[doc.count++];
+            continue;
+        }
+        const char *ls = p;
+        while (*p && *p != '\n' && *p != '\r') p++;
+        size_t ll = (size_t)(p - ls);
+        char *line = malloc(ll + 1);
+        if (!line) break;
+        memcpy(line, ls, ll);
+        line[ll] = '\0';
+        char *eq = strchr(line, '=');
+        if (eq && cur_sec) {
+            *eq = '\0';
+            char *k = mod_strdup_trim(line);
+            char *v = mod_strdup_trim(eq + 1);
+            if (k && v) {
+                if (cur_sec->count >= cur_sec->cap) {
+                    size_t ncap = cur_sec->cap ? cur_sec->cap * 2 : 8;
+                    ModCnvKV *nk = realloc(cur_sec->kvs, ncap * sizeof(ModCnvKV));
+                    if (nk) { cur_sec->kvs = nk; cur_sec->cap = ncap; }
+                }
+                if (cur_sec->count < cur_sec->cap) {
+                    cur_sec->kvs[cur_sec->count++] = (ModCnvKV){k, v};
+                } else {
+                    free(k); free(v);
+                }
+            } else {
+                free(k); free(v);
+            }
+        }
+        free(line);
+    }
+    return doc;
+}
+
+static ModCnvSec *mod_cnv_sec_find(ModCnvDoc *doc, const char *name) {
+    if (!doc || !name) return NULL;
+    for (size_t i = 0; i < doc->count; i++) {
+        if (doc->secs[i].name && strcasecmp(doc->secs[i].name, name) == 0) return &doc->secs[i];
+    }
+    return NULL;
+}
+
+static const char *mod_cnv_kv_find(const ModCnvSec *sec, const char *key) {
+    if (!sec || !key) return NULL;
+    for (size_t i = 0; i < sec->count; i++) {
+        if (sec->kvs[i].k && strcasecmp(sec->kvs[i].k, key) == 0) return sec->kvs[i].v;
+    }
+    return NULL;
+}
+
+static void mod_emit_i(SoaPackCtx *ctx, uint8_t op, uint8_t arg_type, uint16_t arg_val) {
+    SoaCnvInstr instr = { .op = op, .arg_type = arg_type, .arg_val = arg_val };
+    soa_buf_append(&ctx->cnv_bytecode_blob, &instr, sizeof(instr));
+}
+
+static void mod_emit_i24(SoaPackCtx *ctx, uint8_t op, uint32_t id) {
+    mod_emit_i(ctx, op, (uint8_t)((id >> 16) & 0xFFu), (uint16_t)(id & 0xFFFFu));
+}
+
+static uint32_t mod_resolve_or_add_title(SoaPackCtx *ctx, const char *name, bool is_u8) {
+    if (!name || !*name) return 0xFFFFu;
+    uint64_t h = soa_fnv1a64_ci(name);
+    for (uint32_t i = 0; i < ctx->titles_count; i++) {
+        if (ctx->titles[i].key_hash == h) return ctx->titles[i].title_id;
+    }
+    if (ctx->titles_count >= 0xFFFEu) return 0xFFFFu;
+    uint32_t tid = ctx->titles_count;
+    SoaTitleRecord rec = {
+        .title_id = (uint16_t)tid,
+        .orig_title_id = (uint16_t)tid,
+        .visible = 0,
+        .name_str_id = intern_bilingual_auto(&ctx->strs, name, is_u8, name, is_u8),
+        .key_hash = h
+    };
+    if (!soa_ctx_push_title(ctx, &rec, NULL)) return 0xFFFFu;
+    return tid;
+}
+
+static uint32_t mod_resolve_item_by_key(const SoaPackCtx *ctx, const char *name) {
+    if (!name || !*name) return 0xFFFFu;
+    uint64_t h = soa_fnv1a64_ci(name);
+    for (uint32_t i = 0; i < ctx->items_count; i++) {
+        if (ctx->items[i].key_hash == h) return ctx->items[i].item_id;
+    }
+    return 0xFFFFu;
+}
+
+static int mod_stat_index(const char *name) {
+    if (!name) return -1;
+    static const char *const names[17] = {
+        "strength", "coordination", "constitution", "mysticism", "combat",
+        "stealth", "restriction", "attackrecovery", "hitrecovery", "perception",
+        "charm", "healingrate", "rechargerate", "hitpoints", "mana", "attack", "defense"
+    };
+    for (int i = 0; i < 17; i++) {
+        if (strcasecmp(name, names[i]) == 0) return i;
+    }
+    return -1;
+}
+
+static void mod_compile_cond_fn(SoaPackCtx *ctx, int is_one, const char *fn_name, char *args, bool is_u8) {
+    char *tok = args;
+    while (tok && *tok) {
+        char *comma = strchr(tok, ',');
+        if (comma) *comma = '\0';
+        tok = mod_trim(tok);
+        if (*tok) {
+            int neg = 0;
+            if (*tok == '!') { neg = 1; tok = mod_trim(tok + 1); }
+            if (strncasecmp(fn_name, "ttl", 3) == 0 || strncasecmp(fn_name, "title", 5) == 0) {
+                if (neg) mod_emit_i(ctx, CNV_OP_RSP_COND_NEG, 0, 0);
+                uint32_t tid = mod_resolve_or_add_title(ctx, tok, is_u8);
+                mod_emit_i(ctx, is_one ? CNV_OP_RSP_COND_ONE_TITLE : CNV_OP_RSP_COND_ALL_TITLE,
+                           (uint8_t)((tid >> 16) & 0xFFu), (uint16_t)(tid & 0xFFFFu));
+            } else if (strncasecmp(fn_name, "obj", 3) == 0 || strncasecmp(fn_name, "item", 4) == 0) {
+                if (neg) mod_emit_i(ctx, CNV_OP_RSP_COND_NEG, 0, 0);
+                mod_emit_i(ctx, CNV_OP_RSP_COND_ITEM, (uint8_t)is_one, (uint16_t)mod_resolve_item_by_key(ctx, tok));
+            } else if (strncasecmp(fn_name, "wrn", 3) == 0 || strncasecmp(fn_name, "worn", 4) == 0) {
+                if (neg) mod_emit_i(ctx, CNV_OP_RSP_COND_NEG, 0, 0);
+                mod_emit_i(ctx, CNV_OP_RSP_COND_WORN, (uint8_t)is_one, (uint16_t)mod_resolve_item_by_key(ctx, tok));
+            } else if (strncasecmp(fn_name, "chp", 3) == 0) {
+                mod_emit_i(ctx, CNV_OP_RSP_COND_CHAPTER, (uint8_t)is_one, (uint16_t)atoi(tok));
+            } else if (strncasecmp(fn_name, "pty", 3) == 0) {
+                mod_emit_i(ctx, CNV_OP_RSP_COND_STAT, 0xFFu, 0);
+            } else if (strncasecmp(fn_name, "stt", 3) == 0 || strncasecmp(fn_name, "att", 3) == 0) {
+                char *op_p = strpbrk(tok, "<>=");
+                if (op_p) {
+                    char c = *op_p;
+                    *op_p = '\0';
+                    int sidx = mod_stat_index(mod_trim(tok));
+                    int val = atoi(op_p + 1);
+                    int cmp_op = (c == '>') ? 1 : (c == '<') ? 2 : 3;
+                    mod_emit_i(ctx, CNV_OP_RSP_COND_STAT, (uint8_t)(sidx >= 0 ? sidx : 0),
+                               (uint16_t)((cmp_op << 12) | (val & 0xFFF)));
+                }
+            }
+        }
+        tok = comma ? comma + 1 : NULL;
+    }
+}
+
+static void mod_compile_cond_expr(SoaPackCtx *ctx, const char *expr, bool is_u8) {
+    if (!expr || !*expr) return;
+    char *dup = strdup(expr);
+    if (!dup) return;
+    char *semi = dup;
+    while (semi && *semi) {
+        char *ns = strchr(semi, ';');
+        if (ns) *ns = '\0';
+        char *p = mod_trim(semi);
+        if (*p) {
+            int is_one = (strncasecmp(p, "one", 3) == 0);
+            char *lp = strchr(p, '(');
+            if (lp && (strncasecmp(p, "all", 3) == 0 || is_one)) {
+                char *rp = strrchr(lp + 1, ')');
+                if (rp) *rp = '\0';
+                p = lp + 1;
+            }
+            char *clause = p;
+            while (clause && *clause) {
+                char *nc = strchr(clause, ':');
+                if (nc) *nc = '\0';
+                clause = mod_trim(clause);
+                char *clp = strchr(clause, '(');
+                if (clp) {
+                    *clp = '\0';
+                    char *crp = strrchr(clp + 1, ')');
+                    if (crp) *crp = '\0';
+                    mod_compile_cond_fn(ctx, is_one, mod_trim(clause), clp + 1, is_u8);
+                }
+                clause = nc ? nc + 1 : NULL;
+            }
+        }
+        semi = ns ? ns + 1 : NULL;
+    }
+    free(dup);
+}
+
+static void mod_parse_stmt_cmd(char *stmt, char *cmd, size_t cmd_sz, char **out_arg) {
+    char *dot = strchr(stmt, '.');
+    char *lp = strchr(stmt, '(');
+    if (dot && lp && dot < lp) stmt = dot + 1;
+    lp = strchr(stmt, '(');
+    *out_arg = "";
+    if (lp) {
+        size_t clen = (size_t)(lp - stmt);
+        if (clen >= cmd_sz) clen = cmd_sz - 1;
+        memcpy(cmd, stmt, clen);
+        cmd[clen] = '\0';
+        char *end = strrchr(lp + 1, ')');
+        if (end) *end = '\0';
+        *out_arg = mod_trim(lp + 1);
+    } else {
+        snprintf(cmd, cmd_sz, "%s", stmt);
+    }
+    for (size_t i = 0; cmd[i]; i++) cmd[i] = (char)tolower((unsigned char)cmd[i]);
+}
+
+static void mod_compile_script(SoaPackCtx *ctx, const char *en_sc, bool en_u8, const char *de_sc, bool de_u8) {
+    if (!en_sc || !*en_sc) return;
+    char *dup = strdup(en_sc);
+    if (!dup) return;
+    char *dup_de = (de_sc && *de_sc) ? strdup(de_sc) : NULL;
+    char *stmt = dup;
+    char *de_stmt = dup_de;
+    while (stmt && *stmt) {
+        char *semi = strchr(stmt, ';');
+        if (semi) *semi = '\0';
+        char *de_semi = de_stmt ? strchr(de_stmt, ';') : NULL;
+        if (de_semi) *de_semi = '\0';
+        stmt = mod_trim(stmt);
+        char *de_cur = de_stmt ? mod_trim(de_stmt) : NULL;
+        if (*stmt) {
+            if (strncasecmp(stmt, "#showmessage.", 13) == 0) {
+                const char *de_msg = (de_cur && *de_cur) ? de_cur : stmt;
+                bool du8 = (de_cur && *de_cur) ? de_u8 : en_u8;
+                mod_emit_i24(ctx, CNV_OP_SHOW_MSG, intern_bilingual_auto(&ctx->strs, stmt, en_u8, de_msg, du8));
+            } else {
+                char cmd[64] = {0}, de_cmd[64] = {0};
+                char *arg = "", *de_arg_raw = "";
+                mod_parse_stmt_cmd(stmt, cmd, sizeof(cmd), &arg);
+                if (de_cur && *de_cur) mod_parse_stmt_cmd(de_cur, de_cmd, sizeof(de_cmd), &de_arg_raw);
+                const char *de_arg = (de_arg_raw && *de_arg_raw) ? de_arg_raw : arg;
+                bool du8 = (de_arg_raw && *de_arg_raw) ? de_u8 : en_u8;
+
+                if (strcmp(cmd, "addtitle") == 0) mod_emit_i24(ctx, CNV_OP_ADD_TITLE, mod_resolve_or_add_title(ctx, arg, en_u8));
+                else if (strcmp(cmd, "removetitle") == 0) mod_emit_i24(ctx, CNV_OP_REMOVE_TITLE, mod_resolve_or_add_title(ctx, arg, en_u8));
+                else if (strcmp(cmd, "giveitem") == 0 || strcmp(cmd, "additem") == 0) mod_emit_i(ctx, CNV_OP_GIVE_ITEM, 0, (uint16_t)mod_resolve_item_by_key(ctx, arg));
+                else if (strcmp(cmd, "takeitem") == 0 || strcmp(cmd, "removeitem") == 0) mod_emit_i(ctx, CNV_OP_TAKE_ITEM, 0, (uint16_t)mod_resolve_item_by_key(ctx, arg));
+                else if (strcmp(cmd, "iftitle") == 0) mod_emit_i24(ctx, CNV_OP_IF_TITLE, mod_resolve_or_add_title(ctx, arg, en_u8));
+                else if (strcmp(cmd, "ifnottitle") == 0) mod_emit_i24(ctx, CNV_OP_IF_NOT_TITLE, mod_resolve_or_add_title(ctx, arg, en_u8));
+                else if (strcmp(cmd, "endif") == 0) mod_emit_i(ctx, CNV_OP_ENDIF, 0, 0);
+                else if (strcmp(cmd, "else") == 0) mod_emit_i(ctx, CNV_OP_ELSE, 0, 0);
+                else if (strcmp(cmd, "loadmap") == 0) mod_emit_i24(ctx, CNV_OP_LOAD_MAP, intern_bilingual_auto(&ctx->strs, arg, en_u8, arg, en_u8));
+                else if (strcmp(cmd, "addquest") == 0) mod_emit_i24(ctx, CNV_OP_ADD_QUEST, intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8));
+                else if (strcmp(cmd, "removequest") == 0) mod_emit_i24(ctx, CNV_OP_REMOVE_QUEST, intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8));
+                else if (strcmp(cmd, "adventure") == 0 || strcmp(cmd, "journalentry") == 0) mod_emit_i24(ctx, CNV_OP_ADVENTURE, intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8));
+                else if (strcmp(cmd, "merchant") == 0) mod_emit_i(ctx, CNV_OP_MERCHANT, 0, 0);
+                else if (strcmp(cmd, "train") == 0) mod_emit_i(ctx, CNV_OP_TRAIN, 0, 0);
+                else if (strcmp(cmd, "addtoparty") == 0) mod_emit_i(ctx, CNV_OP_ADD_PARTY, 0, 0);
+                else if (strcmp(cmd, "removefromparty") == 0) mod_emit_i(ctx, CNV_OP_REMOVE_PARTY, 0, 0);
+                else if (strcmp(cmd, "showmessage") == 0) mod_emit_i24(ctx, CNV_OP_SHOW_MSG, intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8));
+                else if (strcmp(cmd, "setprop") == 0) mod_emit_i(ctx, CNV_OP_ADJUST_STAT, 0, 0);
+                else if (strcmp(cmd, "bridge_imprison") == 0) mod_emit_i(ctx, CNV_OP_BRIDGE_IMPRISON, 0, 0);
+                else if (strcmp(cmd, "chronicle_enter") == 0) mod_emit_i(ctx, CNV_OP_CHRONICLE_ENTER, 0, 0);
+                else if (strcmp(cmd, "chronicle_exit") == 0) mod_emit_i(ctx, CNV_OP_CHRONICLE_EXIT, 0, 0);
+                else if (strcmp(cmd, "class_switch") == 0) mod_emit_i(ctx, CNV_OP_CLASS_SWITCH, 0, 0);
+            }
+        }
+        stmt = semi ? semi + 1 : NULL;
+        de_stmt = (de_stmt && de_semi) ? de_semi + 1 : NULL;
+    }
+    free(dup_de);
+    free(dup);
+}
+
+static bool recompile_cnv_pair(SoaPackCtx *ctx, const char *stem, const char *en_buf, bool en_u8, const char *de_buf, bool de_u8) {
+    ModCnvDoc en_doc = parse_mod_cnv_doc(en_buf);
+    ModCnvDoc de_doc = parse_mod_cnv_doc(de_buf);
+
+    uint32_t bytecode_off = (uint32_t)ctx->cnv_bytecode_blob.size;
+    uint32_t node_table_off = (uint32_t)ctx->cnv_nodes_blob.size;
+
+    typedef struct { const char *name; ModCnvSec *en_s; ModCnvSec *de_s; } ModCnvPair;
+    size_t sec_cap = 32, node_count = 0;
+    ModCnvPair *nodes_sec = malloc(sec_cap * sizeof(ModCnvPair));
+    if (!nodes_sec) { free_mod_cnv_doc(&en_doc); free_mod_cnv_doc(&de_doc); return false; }
+
+    ModCnvSec *r_en = mod_cnv_sec_find(&en_doc, "root");
+    ModCnvSec *r_de = mod_cnv_sec_find(&de_doc, "root");
+    if (r_en || r_de) {
+        nodes_sec[node_count++] = (ModCnvPair){ .name = r_en ? r_en->name : r_de->name, .en_s = r_en, .de_s = r_de };
+    }
+
+    for (size_t i = 0; i < en_doc.count; i++) {
+        if (strcasecmp(en_doc.secs[i].name, "root") != 0) {
+            if (node_count >= sec_cap) {
+                sec_cap *= 2;
+                ModCnvPair *ns = realloc(nodes_sec, sec_cap * sizeof(ModCnvPair));
+                if (!ns) break;
+                nodes_sec = ns;
+            }
+            ModCnvSec *de_match = mod_cnv_sec_find(&de_doc, en_doc.secs[i].name);
+            nodes_sec[node_count++] = (ModCnvPair){ .name = en_doc.secs[i].name, .en_s = &en_doc.secs[i], .de_s = de_match };
+        }
+    }
+    for (size_t i = 0; i < de_doc.count; i++) {
+        if (strcasecmp(de_doc.secs[i].name, "root") != 0) {
+            bool exists = false;
+            for (size_t j = 0; j < node_count; j++) {
+                if (strcasecmp(nodes_sec[j].name, de_doc.secs[i].name) == 0) { exists = true; break; }
+            }
+            if (!exists) {
+                if (node_count >= sec_cap) {
+                    sec_cap *= 2;
+                    ModCnvPair *ns = realloc(nodes_sec, sec_cap * sizeof(ModCnvPair));
+                    if (!ns) break;
+                    nodes_sec = ns;
+                }
+                nodes_sec[node_count++] = (ModCnvPair){ .name = de_doc.secs[i].name, .en_s = NULL, .de_s = &de_doc.secs[i] };
+            }
+        }
+    }
+
+    for (size_t ni = 0; ni < node_count; ni++) {
+        const char *sec_name = nodes_sec[ni].name;
+        ModCnvSec *en_s = nodes_sec[ni].en_s;
+        ModCnvSec *de_s = nodes_sec[ni].de_s;
+        uint32_t instr_start_bc = (uint32_t)((ctx->cnv_bytecode_blob.size - bytecode_off) / sizeof(SoaCnvInstr));
+
+        const char *en_say = en_s ? mod_cnv_kv_find(en_s, "say") : NULL;
+        const char *de_say = de_s ? mod_cnv_kv_find(de_s, "say") : NULL;
+        uint32_t say_id = intern_bilingual_auto(
+            &ctx->strs,
+            en_say ? en_say : de_say, en_say ? en_u8 : de_u8,
+            de_say ? de_say : en_say, de_say ? de_u8 : en_u8);
+
+        const char *en_dflt = en_s ? mod_cnv_kv_find(en_s, "rspdflt") : NULL;
+        if (!en_dflt && en_s) en_dflt = mod_cnv_kv_find(en_s, "default");
+        const char *de_dflt = de_s ? mod_cnv_kv_find(de_s, "rspdflt") : NULL;
+        if (!de_dflt && de_s) de_dflt = mod_cnv_kv_find(de_s, "default");
+        uint32_t dflt_id = intern_bilingual_auto(
+            &ctx->strs,
+            en_dflt ? en_dflt : de_dflt, en_dflt ? en_u8 : de_u8,
+            de_dflt ? de_dflt : en_dflt, de_dflt ? de_u8 : en_u8);
+
+        if ((en_s && mod_cnv_kv_find(en_s, "train")) || (de_s && mod_cnv_kv_find(de_s, "train"))) mod_emit_i(ctx, CNV_OP_TRAIN, 0, 0);
+        if ((en_s && mod_cnv_kv_find(en_s, "merchant")) || (de_s && mod_cnv_kv_find(de_s, "merchant"))) mod_emit_i(ctx, CNV_OP_MERCHANT, 0, 0);
+
+        const char *en_sc = en_s ? mod_cnv_kv_find(en_s, "script") : NULL;
+        const char *de_sc = de_s ? mod_cnv_kv_find(de_s, "script") : NULL;
+        if (en_sc || de_sc) mod_compile_script(ctx, en_sc ? en_sc : de_sc, en_sc ? en_u8 : de_u8, de_sc, de_u8);
+
+        const char *en_adv = en_s ? mod_cnv_kv_find(en_s, "adventure") : NULL;
+        const char *de_adv = de_s ? mod_cnv_kv_find(de_s, "adventure") : NULL;
+        if (en_adv || de_adv) {
+            mod_emit_i24(ctx, CNV_OP_ADVENTURE, intern_bilingual_auto(&ctx->strs, en_adv ? en_adv : de_adv, en_adv ? en_u8 : de_u8, de_adv ? de_adv : en_adv, de_adv ? de_u8 : en_u8));
+        }
+
+        if (strcasecmp(sec_name, "root") == 0) {
+            for (int r = 1; r <= 64; r++) {
+                char kb[32];
+                snprintf(kb, sizeof(kb), "say%d", r);
+                const char *cond_s = en_s ? mod_cnv_kv_find(en_s, kb) : NULL;
+                bool c_u8 = en_u8;
+                if (!cond_s && de_s) { cond_s = mod_cnv_kv_find(de_s, kb); c_u8 = de_u8; }
+                snprintf(kb, sizeof(kb), "goto%d", r);
+                const char *nxt = en_s ? mod_cnv_kv_find(en_s, kb) : NULL;
+                if (!nxt && de_s) nxt = mod_cnv_kv_find(de_s, kb);
+                if (!cond_s && !nxt) continue;
+                mod_emit_i(ctx, CNV_OP_RSP_BEGIN, 0, (uint16_t)r);
+                if (cond_s && cond_s[0]) mod_compile_cond_expr(ctx, cond_s, c_u8);
+                uint32_t target = 0xFFFFu;
+                if (nxt) {
+                    for (size_t mi = 0; mi < node_count; mi++) {
+                        if (strcasecmp(nodes_sec[mi].name, nxt) == 0) { target = (uint32_t)mi; break; }
+                    }
+                }
+                mod_emit_i(ctx, CNV_OP_RSP_NEXT_NODE, 0, (uint16_t)target);
+            }
+            const char *else_t = en_s ? mod_cnv_kv_find(en_s, "else") : NULL;
+            if (!else_t && de_s) else_t = mod_cnv_kv_find(de_s, "else");
+            if (else_t && else_t[0]) {
+                mod_emit_i(ctx, CNV_OP_RSP_BEGIN, 1, 0);
+                uint32_t target = 0xFFFFu;
+                for (size_t mi = 0; mi < node_count; mi++) {
+                    if (strcasecmp(nodes_sec[mi].name, else_t) == 0) { target = (uint32_t)mi; break; }
+                }
+                mod_emit_i(ctx, CNV_OP_RSP_NEXT_NODE, 0, (uint16_t)target);
+            }
+        } else {
+            for (int r = 1; r <= 64; r++) {
+                char kb[32];
+                snprintf(kb, sizeof(kb), "rsptxt%d", r);
+                const char *en_txt = en_s ? mod_cnv_kv_find(en_s, kb) : NULL;
+                const char *de_txt = de_s ? mod_cnv_kv_find(de_s, kb) : NULL;
+                snprintf(kb, sizeof(kb), "nxtln%d", r);
+                const char *nxt = en_s ? mod_cnv_kv_find(en_s, kb) : NULL;
+                if (!nxt && de_s) nxt = mod_cnv_kv_find(de_s, kb);
+                snprintf(kb, sizeof(kb), "script%d", r);
+                const char *en_rsc = en_s ? mod_cnv_kv_find(en_s, kb) : NULL;
+                const char *de_rsc = de_s ? mod_cnv_kv_find(de_s, kb) : NULL;
+                if (!en_txt && !de_txt && !nxt && !en_rsc && !de_rsc) continue;
+                mod_emit_i(ctx, CNV_OP_RSP_BEGIN, 0, (uint16_t)r);
+                snprintf(kb, sizeof(kb), "rspcnd%d", r);
+                const char *en_cnd = en_s ? mod_cnv_kv_find(en_s, kb) : NULL;
+                const char *de_cnd = de_s ? mod_cnv_kv_find(de_s, kb) : NULL;
+                if (en_cnd || de_cnd) mod_compile_cond_expr(ctx, en_cnd ? en_cnd : de_cnd, en_cnd ? en_u8 : de_u8);
+                uint32_t tid = intern_bilingual_auto(
+                    &ctx->strs,
+                    en_txt ? en_txt : (de_txt ? de_txt : ""), en_txt ? en_u8 : de_u8,
+                    de_txt ? de_txt : en_txt, de_txt ? de_u8 : en_u8);
+                mod_emit_i24(ctx, CNV_OP_RSP_TEXT, tid);
+                if (en_rsc || de_rsc) mod_compile_script(ctx, en_rsc ? en_rsc : de_rsc, en_rsc ? en_u8 : de_u8, de_rsc, de_u8);
+                uint32_t target = 0xFFFFu;
+                if (nxt) {
+                    for (size_t mi = 0; mi < node_count; mi++) {
+                        if (strcasecmp(nodes_sec[mi].name, nxt) == 0) { target = (uint32_t)mi; break; }
+                    }
+                }
+                mod_emit_i(ctx, CNV_OP_RSP_NEXT_NODE, 0, (uint16_t)target);
+            }
+        }
+
+        uint32_t instr_end_bc = (uint32_t)((ctx->cnv_bytecode_blob.size - bytecode_off) / sizeof(SoaCnvInstr));
+        SoaPakCnvNode node = {
+            .name_hash = soa_fnv1a32_ci(sec_name),
+            .say_str_id = say_id,
+            .rsp_default_str_id = dflt_id,
+            .instr_start = instr_start_bc,
+            .instr_count = instr_end_bc - instr_start_bc
+        };
+        soa_buf_append(&ctx->cnv_nodes_blob, &node, sizeof(node));
+    }
+
+    uint32_t bc_count = (uint32_t)((ctx->cnv_bytecode_blob.size - bytecode_off) / sizeof(SoaCnvInstr));
+    uint64_t shash = soa_fnv1a64_ci(stem);
+    bool updated = false;
+    for (uint32_t i = 0; i < ctx->cnvs_count; i++) {
+        if (ctx->cnvs[i].name_hash == shash) {
+            ctx->cnvs[i].bytecode_off = bytecode_off;
+            ctx->cnvs[i].bytecode_count = bc_count;
+            ctx->cnvs[i].node_table_off = node_table_off;
+            ctx->cnvs[i].node_count = (uint32_t)node_count;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        SoaPakCnvEntry ent = {
+            .cnv_id = ctx->cnvs_count,
+            .name_str_id = intern_bilingual_auto(&ctx->strs, stem, true, stem, true),
+            .name_hash = shash,
+            .bytecode_off = bytecode_off,
+            .bytecode_count = bc_count,
+            .node_table_off = node_table_off,
+            .node_count = (uint32_t)node_count
+        };
+        soa_ctx_push_cnv(ctx, &ent, NULL);
+    }
+
+    free(nodes_sec);
+    free_mod_cnv_doc(&en_doc);
+    free_mod_cnv_doc(&de_doc);
+    return true;
+}
+
+bool soa_mods_fix_utf8_cnvs(SoaPackCtx *ctx, const SoaModConfig *cfg) {
+    (void)cfg;
+    if (!ctx) return false;
+    size_t cap = 64, cnt = 0;
+    char **stems = malloc(cap * sizeof(char *));
+    if (!stems) return false;
+
+    for (size_t m = 0; m < ctx->mod_files_count; m++) {
+        const SoaFileIndex *mf = &ctx->mod_files[m];
+        for (size_t i = 0; i < mf->count; i++) {
+            const char *p = mf->entries[i].rel_norm;
+            if (!p) continue;
+            bool is_en = (strncmp(p, "artlib/resources/conversations/english/", 39) == 0);
+            bool is_de = (strncmp(p, "artlib/resources/conversations/german/", 38) == 0);
+            size_t plen = strlen(p);
+            if ((is_en || is_de) && plen > 4 && strcmp(p + plen - 4, ".cnv") == 0) {
+                const char *slash = strrchr(p, '/');
+                if (!slash) continue;
+                const char *stem = slash + 1;
+                bool dup = false;
+                for (size_t k = 0; k < cnt; k++) {
+                    if (strcasecmp(stems[k], stem) == 0) { dup = true; break; }
+                }
+                if (!dup) {
+                    if (cnt >= cap) {
+                        cap *= 2;
+                        char **ns = realloc(stems, cap * sizeof(char *));
+                        if (!ns) break;
+                        stems = ns;
+                    }
+                    stems[cnt++] = strdup(stem);
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < cnt; i++) {
+        char p_en[512], p_de[512];
+        snprintf(p_en, sizeof(p_en), "artlib/resources/conversations/english/%s", stems[i]);
+        snprintf(p_de, sizeof(p_de), "artlib/resources/conversations/german/%s", stems[i]);
+        const SoaFileEntry *en_fe = soa_ctx_resolve_file(ctx, p_en);
+        const SoaFileEntry *de_fe = soa_ctx_resolve_file(ctx, p_de);
+        size_t en_sz = 0, de_sz = 0;
+        uint8_t *en_bytes = en_fe ? soa_read_file_bytes(en_fe->abs_path, &en_sz) : NULL;
+        uint8_t *de_bytes = de_fe ? soa_read_file_bytes(de_fe->abs_path, &de_sz) : NULL;
+        bool en_u8 = en_bytes && buf_has_high_bytes(en_bytes, en_sz) && soa_utf8_valid(en_bytes, en_sz);
+        bool de_u8 = de_bytes && buf_has_high_bytes(de_bytes, de_sz) && soa_utf8_valid(de_bytes, de_sz);
+        if (en_u8 || de_u8) {
+            recompile_cnv_pair(ctx, stems[i], (const char *)en_bytes, en_u8, (const char *)de_bytes, de_u8);
+        }
+        free(en_bytes);
+        free(de_bytes);
+        free(stems[i]);
+    }
+    free(stems);
+    return true;
+}
+
+/* =========================================================================
+ * Part 4: 3-Way .lvl Merge, Bridge Resolution & Mega-Avalon Verification
+ * ========================================================================= */
+
+typedef struct ModLvlState {
+    SoaLvlHeader hdr;
+    SoaPackBuf tile_refs;
+    SoaPackBuf layer0;
+    SoaPackBuf layer1;
+    SoaPackBuf collision;
+    SoaPackBuf los;
+    SoaPackBuf props;
+    SoaPackBuf spawns;
+    SoaPackBuf triggers;
+    SoaPackBuf lights;
+} ModLvlState;
+
+typedef struct ModPatchKV {
+    char key[64];
+    char val[256];
+} ModPatchKV;
+
+static void mod_lvl_state_init(ModLvlState *st) {
+    memset(st, 0, sizeof(*st));
+    soa_buf_init(&st->tile_refs);
+    soa_buf_init(&st->layer0);
+    soa_buf_init(&st->layer1);
+    soa_buf_init(&st->collision);
+    soa_buf_init(&st->los);
+    soa_buf_init(&st->props);
+    soa_buf_init(&st->spawns);
+    soa_buf_init(&st->triggers);
+    soa_buf_init(&st->lights);
+}
+
+static void mod_lvl_state_free(ModLvlState *st) {
+    soa_buf_free(&st->tile_refs);
+    soa_buf_free(&st->layer0);
+    soa_buf_free(&st->layer1);
+    soa_buf_free(&st->collision);
+    soa_buf_free(&st->los);
+    soa_buf_free(&st->props);
+    soa_buf_free(&st->spawns);
+    soa_buf_free(&st->triggers);
+    soa_buf_free(&st->lights);
+}
+
+static int cmp_stem_str(const void *a, const void *b) {
+    const char *const *sa = (const char *const *)a;
+    const char *const *sb = (const char *const *)b;
+    return strcmp(*sa, *sb);
+}
+
+static int find_map_idx_by_hash(const SoaPackCtx *ctx, uint64_t khash) {
+    if (!ctx) return -1;
+    for (uint32_t i = 0; i < ctx->maps_count; i++) {
+        if (ctx->maps[i].key_hash == khash) return (int)i;
+    }
+    return -1;
+}
+
+static int find_asset_idx_by_id(const SoaPackCtx *ctx, uint32_t asset_id) {
+    if (!ctx || asset_id == SOA_INVALID_ASSET_ID) return -1;
+    if (asset_id < ctx->assets_count && ctx->assets[asset_id].asset_id == asset_id) {
+        return (int)asset_id;
+    }
+    for (uint32_t i = 0; i < ctx->assets_count; i++) {
+        if (ctx->assets[i].asset_id == asset_id) return (int)i;
+    }
+    return -1;
+}
+
+static uint16_t resolve_patch_cnv_id(const SoaPackCtx *ctx, const char *name) {
+    if (!ctx || !name || !name[0]) return 0xFFFFu;
+    size_t len = strlen(name);
+    char buf[512];
+    if (len >= 4 && strcasecmp(name + len - 4, ".cnv") == 0) {
+        snprintf(buf, sizeof(buf), "%s", name);
+    } else {
+        snprintf(buf, sizeof(buf), "%s.cnv", name);
+    }
+    uint64_t h = soa_fnv1a64_ci(buf);
+    for (uint32_t i = 0; i < ctx->cnvs_count; i++) {
+        if (ctx->cnvs[i].name_hash == h) return (uint16_t)ctx->cnvs[i].cnv_id;
+    }
+    h = soa_fnv1a64_ci(name);
+    for (uint32_t i = 0; i < ctx->cnvs_count; i++) {
+        if (ctx->cnvs[i].name_hash == h) return (uint16_t)ctx->cnvs[i].cnv_id;
+    }
+    return 0xFFFFu;
+}
+
+static uint32_t resolve_patch_asset(const SoaPackCtx *ctx, const char *val) {
+    if (!ctx || !val || !val[0]) return SOA_INVALID_ASSET_ID;
+    bool all_digits = true;
+    for (size_t i = 0; val[i]; i++) {
+        if (!isdigit((unsigned char)val[i])) {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) {
+        return (uint32_t)strtoul(val, NULL, 10);
+    }
+    const SoaFileEntry *fe = soa_ctx_resolve_pox_file(ctx, val);
+    if (fe) return soa_ctx_find_asset(ctx, fe->rel_norm);
+    return soa_ctx_find_asset(ctx, val);
+}
+
+static bool extract_lvl_section(const uint8_t *base, size_t total_sz, uint32_t off, size_t bytes, SoaPackBuf *dst) {
+    if (bytes == 0) return true;
+    if ((size_t)off > total_sz || bytes > total_sz - (size_t)off) return false;
+    return soa_buf_append(dst, base + off, bytes);
+}
+
+static bool load_lvl_state(const uint8_t *blob, size_t blob_sz, ModLvlState *st) {
+    if (!blob || !st || blob_sz < sizeof(SoaLvlHeader)) return false;
+    memcpy(&st->hdr, blob, sizeof(SoaLvlHeader));
+    if (st->hdr.magic != 0x314C564Cu || st->hdr.width == 0 || st->hdr.height == 0) return false;
+    size_t cells = (size_t)st->hdr.width * (size_t)st->hdr.height;
+    if (cells > 512u * 512u) return false;
+
+    if (!extract_lvl_section(blob, blob_sz, st->hdr.tile_assets_off,
+                             (size_t)st->hdr.rect_tile_count * sizeof(SoaLvlTileRef), &st->tile_refs)) return false;
+    if (st->hdr.layer0_off != 0 &&
+        !extract_lvl_section(blob, blob_sz, st->hdr.layer0_off, cells * sizeof(uint16_t), &st->layer0)) return false;
+    if (st->hdr.map_flags & SOA_LVL_FLAG_HAS_DIAG_TILES) {
+        if (st->hdr.layer1_off != 0) {
+            if ((size_t)st->hdr.layer1_off + sizeof(SoaLvlDiagHeader) > blob_sz) return false;
+            SoaLvlDiagHeader dh;
+            memcpy(&dh, blob + st->hdr.layer1_off, sizeof(dh));
+            size_t diag_bytes = sizeof(SoaLvlDiagHeader) + (size_t)dh.diag_count * sizeof(SoaLvlDiagTile);
+            if (!extract_lvl_section(blob, blob_sz, st->hdr.layer1_off, diag_bytes, &st->layer1)) return false;
+        }
+    } else if (st->hdr.layer1_off != 0 &&
+        !extract_lvl_section(blob, blob_sz, st->hdr.layer1_off, cells * sizeof(uint16_t), &st->layer1)) return false;
+    if (st->hdr.collision_off != 0) {
+        if (!extract_lvl_section(blob, blob_sz, st->hdr.collision_off, cells, &st->collision)) return false;
+    } else {
+        if (!soa_buf_append_zero(&st->collision, cells)) return false;
+    }
+    if (st->hdr.los_off != 0) {
+        if (!extract_lvl_section(blob, blob_sz, st->hdr.los_off, cells, &st->los)) return false;
+    } else {
+        if (!soa_buf_append_zero(&st->los, cells)) return false;
+    }
+    if (!extract_lvl_section(blob, blob_sz, st->hdr.props_off,
+                             (size_t)st->hdr.prop_count * sizeof(SoaLvlProp), &st->props)) return false;
+    if (!extract_lvl_section(blob, blob_sz, st->hdr.spawns_off,
+                             (size_t)st->hdr.spawn_count * sizeof(SoaLvlSpawn), &st->spawns)) return false;
+    if (!extract_lvl_section(blob, blob_sz, st->hdr.triggers_off,
+                             (size_t)st->hdr.trigger_count * sizeof(SoaLvlTrigger), &st->triggers)) return false;
+    if (!extract_lvl_section(blob, blob_sz, st->hdr.lights_off,
+                             (size_t)st->hdr.light_count * sizeof(SoaLvlLight), &st->lights)) return false;
+    return true;
+}
+
+static size_t parse_patch_kvs(const char *p, ModPatchKV *kvs, size_t max_kvs) {
+    size_t count = 0;
+    while (*p && count < max_kvs) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p || *p == '#' || *p == ';') break;
+
+        const char *ks = p;
+        while (*p && *p != '=' && !isspace((unsigned char)*p)) p++;
+        if (*p != '=') {
+            while (*p && !isspace((unsigned char)*p)) p++;
+            continue;
+        }
+        size_t klen = (size_t)(p - ks);
+        if (klen >= sizeof(kvs[count].key)) klen = sizeof(kvs[count].key) - 1;
+        memcpy(kvs[count].key, ks, klen);
+        kvs[count].key[klen] = '\0';
+        p++;
+
+        size_t vlen = 0;
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1] != '\0') p++;
+                if (vlen + 1 < sizeof(kvs[count].val)) kvs[count].val[vlen++] = *p;
+                p++;
+            }
+            if (*p == '"') p++;
+        } else {
+            while (*p && !isspace((unsigned char)*p)) {
+                if (vlen + 1 < sizeof(kvs[count].val)) kvs[count].val[vlen++] = *p;
+                p++;
+            }
+        }
+        kvs[count].val[vlen] = '\0';
+        count++;
+    }
+    return count;
+}
+
+static const char *patch_kv_val(const ModPatchKV *kvs, size_t n, const char *key) {
+    for (size_t i = 0; i < n; i++) {
+        if (strcasecmp(kvs[i].key, key) == 0) return kvs[i].val;
+    }
+    return NULL;
+}
+
+static long patch_kv_long(const ModPatchKV *kvs, size_t n, const char *key, long def_val) {
+    const char *v = patch_kv_val(kvs, n, key);
+    if (!v || !v[0]) return def_val;
+    return strtol(v, NULL, 0);
+}
+
+static unsigned long patch_kv_ulong(const ModPatchKV *kvs, size_t n, const char *key, unsigned long def_val) {
+    const char *v = patch_kv_val(kvs, n, key);
+    if (!v || !v[0]) return def_val;
+    return strtoul(v, NULL, 0);
+}
+
+static bool apply_one_lvl_patch(SoaPackCtx *ctx, ModLvlState *st, const char *abs_path, uint32_t mod_id) {
+    size_t fsize = 0;
+    uint8_t *bytes = soa_read_file_bytes(abs_path, &fsize);
+    if (!bytes) return false;
+    bool is_u8 = soa_utf8_valid(bytes, fsize);
+
+    char *cur = (char *)bytes;
+    while (*cur) {
+        char *nl = strchr(cur, '\n');
+        if (nl) *nl = '\0';
+        size_t llen = strlen(cur);
+        if (llen > 0 && cur[llen - 1] == '\r') cur[--llen] = '\0';
+        char *line = mod_trim(cur);
+        if (line[0] && line[0] != '#' && line[0] != ';') {
+            char kind[32] = {0};
+            const char *p = line;
+            size_t ki = 0;
+            while (*p && !isspace((unsigned char)*p) && ki + 1 < sizeof(kind)) {
+                kind[ki++] = *p++;
+            }
+            kind[ki] = '\0';
+            ModPatchKV kvs[32];
+            size_t nkv = parse_patch_kvs(p, kvs, 32);
+
+            if (strcasecmp(kind, "prop") == 0) {
+                SoaLvlProp prop;
+                memset(&prop, 0, sizeof(prop));
+                prop.x = (int32_t)patch_kv_long(kvs, nkv, "x", 0);
+                prop.y = (int32_t)patch_kv_long(kvs, nkv, "y", 0);
+                prop.z = (int32_t)patch_kv_long(kvs, nkv, "z", 0);
+                const char *av = patch_kv_val(kvs, nkv, "asset");
+                if (!av) av = patch_kv_val(kvs, nkv, "pox");
+                prop.asset_id = resolve_patch_asset(ctx, av);
+                prop.frame_idx = (uint16_t)patch_kv_ulong(kvs, nkv, "frame", 0);
+                prop.xray_id = (uint16_t)patch_kv_ulong(kvs, nkv, "xray", 0);
+                prop.depth_anchor = (int16_t)patch_kv_long(kvs, nkv, "depth", 0);
+                prop.flags = (uint16_t)patch_kv_ulong(kvs, nkv, "flags", 0);
+
+                SoaLvlProp *arr = (SoaLvlProp *)st->props.data;
+                size_t cnt = st->props.size / sizeof(SoaLvlProp);
+                bool replaced = false;
+                for (size_t i = 0; i < cnt; i++) {
+                    if (arr[i].x == prop.x && arr[i].y == prop.y && arr[i].z == prop.z) {
+                        arr[i] = prop;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced && !soa_buf_append(&st->props, &prop, sizeof(prop))) {
+                    free(bytes);
+                    return false;
+                }
+            } else if (strcasecmp(kind, "spawn") == 0) {
+                SoaLvlSpawn sp;
+                memset(&sp, 0, sizeof(sp));
+                sp.kind = (uint8_t)patch_kv_ulong(kvs, nkv, "kind", 1);
+                sp.mod_tag = (uint8_t)(mod_id & 0xFFu);
+                sp.flags = (uint8_t)patch_kv_ulong(kvs, nkv, "flags", 0);
+                sp.facing = (uint8_t)patch_kv_ulong(kvs, nkv, "facing", 0);
+                sp.x = (int32_t)patch_kv_long(kvs, nkv, "x", 0);
+                sp.y = (int32_t)patch_kv_long(kvs, nkv, "y", 0);
+                sp.z = (int32_t)patch_kv_long(kvs, nkv, "z", 0);
+                const char *av = patch_kv_val(kvs, nkv, "asset");
+                if (!av) av = patch_kv_val(kvs, nkv, "pox");
+                sp.asset_id = resolve_patch_asset(ctx, av);
+                const char *nm = patch_kv_val(kvs, nkv, "name");
+                const char *nm_de = patch_kv_val(kvs, nkv, "name_de");
+                if (nm || nm_de) {
+                    sp.name_str_id = intern_bilingual_auto(&ctx->strs, nm ? nm : nm_de, is_u8, nm_de ? nm_de : nm, is_u8);
+                }
+                sp.cnv_id = resolve_patch_cnv_id(ctx, patch_kv_val(kvs, nkv, "cnv"));
+                sp.hp = (uint16_t)patch_kv_ulong(kvs, nkv, "hp", 100);
+                sp.mana = (uint16_t)patch_kv_ulong(kvs, nkv, "mana", 100);
+                sp.str = (uint16_t)patch_kv_ulong(kvs, nkv, "str", 10);
+                sp.coord = (uint16_t)patch_kv_ulong(kvs, nkv, "coord", 10);
+                sp.const_ = (uint16_t)patch_kv_ulong(kvs, nkv, "const", 10);
+                sp.myst = (uint16_t)patch_kv_ulong(kvs, nkv, "myst", 10);
+                sp.combat = (uint16_t)patch_kv_ulong(kvs, nkv, "combat", 10);
+                sp.stealth = (uint16_t)patch_kv_ulong(kvs, nkv, "stealth", 10);
+                sp.alliance = (uint16_t)patch_kv_ulong(kvs, nkv, "alliance", 0);
+
+                SoaLvlSpawn *arr = (SoaLvlSpawn *)st->spawns.data;
+                size_t cnt = st->spawns.size / sizeof(SoaLvlSpawn);
+                bool replaced = false;
+                for (size_t i = 0; i < cnt; i++) {
+                    if (arr[i].x == sp.x && arr[i].y == sp.y && arr[i].z == sp.z) {
+                        arr[i] = sp;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced && !soa_buf_append(&st->spawns, &sp, sizeof(sp))) {
+                    free(bytes);
+                    return false;
+                }
+            } else if (strcasecmp(kind, "trigger") == 0) {
+                SoaLvlTrigger tr;
+                memset(&tr, 0, sizeof(tr));
+                tr.tile_x0 = (int16_t)patch_kv_long(kvs, nkv, "x0", 0);
+                tr.tile_y0 = (int16_t)patch_kv_long(kvs, nkv, "y0", 0);
+                tr.tile_x1 = (int16_t)patch_kv_long(kvs, nkv, "x1", tr.tile_x0 + 1);
+                tr.tile_y1 = (int16_t)patch_kv_long(kvs, nkv, "y1", tr.tile_y0 + 1);
+                tr.kind = (uint16_t)patch_kv_ulong(kvs, nkv, "kind", 1);
+                tr.target_map_id = 0xFFFFu;
+                const char *tv = patch_kv_val(kvs, nkv, "target");
+                if (tv && tv[0]) {
+                    int tmi = find_map_idx_by_hash(ctx, soa_fnv1a64_ci(tv));
+                    if (tmi >= 0) {
+                        tr.target_map_id = (uint16_t)ctx->maps[tmi].map_id;
+                    } else {
+                        bool all_dig = true;
+                        for (const char *q = tv; *q; q++) {
+                            if (!isdigit((unsigned char)*q)) { all_dig = false; break; }
+                        }
+                        if (!all_dig) {
+                            fprintf(stderr, "Unresolved trigger target map: %s\n", tv);
+                            free(bytes);
+                            return false;
+                        }
+                        tr.target_map_id = (uint16_t)strtoul(tv, NULL, 10);
+                    }
+                }
+                tr.dest_tile_x = (int16_t)patch_kv_long(kvs, nkv, "dest_x", 0);
+                tr.dest_tile_y = (int16_t)patch_kv_long(kvs, nkv, "dest_y", 0);
+                tr.req_title_id = (uint16_t)patch_kv_ulong(kvs, nkv, "req_title", 0xFFFFu);
+                tr.set_title_id = (uint16_t)patch_kv_ulong(kvs, nkv, "set_title", 0xFFFFu);
+                tr.flags = (uint16_t)patch_kv_ulong(kvs, nkv, "flags", 1);
+
+                if (st->collision.data && tr.tile_x0 >= 0 && tr.tile_x0 < (int16_t)st->hdr.width &&
+                    tr.tile_y0 >= 0 && tr.tile_y0 < (int16_t)st->hdr.height) {
+                    size_t idx = (size_t)tr.tile_y0 * (size_t)st->hdr.width + (size_t)tr.tile_x0;
+                    if (idx < st->collision.size) st->collision.data[idx] = 1;
+                }
+
+                SoaLvlTrigger *arr = (SoaLvlTrigger *)st->triggers.data;
+                size_t cnt = st->triggers.size / sizeof(SoaLvlTrigger);
+                bool replaced = false;
+                for (size_t i = 0; i < cnt; i++) {
+                    if (arr[i].tile_x0 == tr.tile_x0 && arr[i].tile_y0 == tr.tile_y0 &&
+                        arr[i].tile_x1 == tr.tile_x1 && arr[i].tile_y1 == tr.tile_y1) {
+                        arr[i] = tr;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced && !soa_buf_append(&st->triggers, &tr, sizeof(tr))) {
+                    free(bytes);
+                    return false;
+                }
+            } else if (strcasecmp(kind, "light") == 0) {
+                SoaLvlLight lt;
+                memset(&lt, 0, sizeof(lt));
+                lt.x = (int32_t)patch_kv_long(kvs, nkv, "x", 0);
+                lt.y = (int32_t)patch_kv_long(kvs, nkv, "y", 0);
+                lt.z = (int32_t)patch_kv_long(kvs, nkv, "z", 0);
+                lt.color_rgb565 = (uint16_t)patch_kv_ulong(kvs, nkv, "color", 0xFFFFu);
+                lt.radius = (uint16_t)patch_kv_ulong(kvs, nkv, "radius", 120);
+                lt.intensity = (uint16_t)patch_kv_ulong(kvs, nkv, "intensity", 100);
+
+                SoaLvlLight *arr = (SoaLvlLight *)st->lights.data;
+                size_t cnt = st->lights.size / sizeof(SoaLvlLight);
+                bool replaced = false;
+                for (size_t i = 0; i < cnt; i++) {
+                    if (arr[i].x == lt.x && arr[i].y == lt.y && arr[i].z == lt.z) {
+                        arr[i] = lt;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced && !soa_buf_append(&st->lights, &lt, sizeof(lt))) {
+                    free(bytes);
+                    return false;
+                }
+            }
+        }
+        if (!nl) break;
+        cur = nl + 1;
+    }
+
+    free(bytes);
+    return true;
+}
+
+static bool serialize_lvl_state(ModLvlState *st, SoaPackBuf *out) {
+    size_t prop_cnt = st->props.size / sizeof(SoaLvlProp);
+    size_t spawn_cnt = st->spawns.size / sizeof(SoaLvlSpawn);
+    size_t trig_cnt = st->triggers.size / sizeof(SoaLvlTrigger);
+    size_t light_cnt = st->lights.size / sizeof(SoaLvlLight);
+    if (prop_cnt > UINT16_MAX || spawn_cnt > UINT16_MAX ||
+        trig_cnt > UINT16_MAX || light_cnt > UINT16_MAX) {
+        return false;
+    }
+
+    if (!soa_buf_append_zero(out, sizeof(SoaLvlHeader))) return false;
+
+    uint32_t tile_off = 0, l0_off = 0, l1_off = 0, col_off = 0, los_off = 0;
+    uint32_t prop_off = 0, spawn_off = 0, trig_off = 0, light_off = 0;
+
+    if (st->tile_refs.size > 0) {
+        if (!soa_buf_align(out, 4)) return false;
+        tile_off = (uint32_t)out->size;
+        if (!soa_buf_append(out, st->tile_refs.data, st->tile_refs.size)) return false;
+    }
+    if (st->layer0.size > 0) {
+        if (!soa_buf_align(out, 4)) return false;
+        l0_off = (uint32_t)out->size;
+        if (!soa_buf_append(out, st->layer0.data, st->layer0.size)) return false;
+    }
+    if (st->layer1.size > 0) {
+        if (!soa_buf_align(out, 4)) return false;
+        l1_off = (uint32_t)out->size;
+        if (!soa_buf_append(out, st->layer1.data, st->layer1.size)) return false;
+    }
+    if (!soa_buf_align(out, 4)) return false;
+    col_off = (uint32_t)out->size;
+    if (!soa_buf_append(out, st->collision.data, st->collision.size)) return false;
+
+    if (!soa_buf_align(out, 4)) return false;
+    los_off = (uint32_t)out->size;
+    if (!soa_buf_append(out, st->los.data, st->los.size)) return false;
+
+    if (st->props.size > 0) {
+        if (!soa_buf_align(out, 4)) return false;
+        prop_off = (uint32_t)out->size;
+        if (!soa_buf_append(out, st->props.data, st->props.size)) return false;
+    }
+    if (st->spawns.size > 0) {
+        if (!soa_buf_align(out, 4)) return false;
+        spawn_off = (uint32_t)out->size;
+        if (!soa_buf_append(out, st->spawns.data, st->spawns.size)) return false;
+    }
+    if (st->triggers.size > 0) {
+        if (!soa_buf_align(out, 4)) return false;
+        trig_off = (uint32_t)out->size;
+        if (!soa_buf_append(out, st->triggers.data, st->triggers.size)) return false;
+    }
+    if (st->lights.size > 0) {
+        if (!soa_buf_align(out, 4)) return false;
+        light_off = (uint32_t)out->size;
+        if (!soa_buf_append(out, st->lights.data, st->lights.size)) return false;
+    }
+
+    st->hdr.prop_count = (uint16_t)prop_cnt;
+    st->hdr.spawn_count = (uint16_t)spawn_cnt;
+    st->hdr.trigger_count = (uint16_t)trig_cnt;
+    st->hdr.light_count = (uint16_t)light_cnt;
+    st->hdr.tile_assets_off = tile_off;
+    st->hdr.layer0_off = l0_off;
+    st->hdr.layer1_off = l1_off;
+    st->hdr.collision_off = col_off;
+    st->hdr.los_off = los_off;
+    st->hdr.props_off = prop_off;
+    st->hdr.spawns_off = spawn_off;
+    st->hdr.triggers_off = trig_off;
+    st->hdr.lights_off = light_off;
+
+    memcpy(out->data, &st->hdr, sizeof(SoaLvlHeader));
+    return true;
+}
+
+bool soa_mods_apply_lvl_and_bridges(SoaPackCtx *ctx, const SoaModConfig *cfg) {
+    if (!ctx) return false;
+    ctx->chapter_count = (cfg && cfg->chapter_count) ? cfg->chapter_count : 28u;
+    ctx->has_mod_overlay = true;
+
+    size_t stems_cap = 16, stems_cnt = 0;
+    char **stems = malloc(stems_cap * sizeof(char *));
+    if (!stems) return false;
+
+    for (size_t m = 0; m < ctx->mod_files_count; m++) {
+        const SoaFileIndex *mf = &ctx->mod_files[m];
+        for (size_t f = 0; f < mf->count; f++) {
+            const char *p = mf->entries[f].rel_norm;
+            if (!p || strncmp(p, "maps/", 5) != 0) continue;
+            size_t plen = strlen(p);
+            if (plen <= 15 || strcmp(p + plen - 10, ".lvl_patch") != 0) continue;
+            size_t slen = plen - 5 - 10;
+            char *stem = malloc(slen + 1);
+            if (!stem) continue;
+            memcpy(stem, p + 5, slen);
+            stem[slen] = '\0';
+
+            bool dup = false;
+            for (size_t k = 0; k < stems_cnt; k++) {
+                if (strcmp(stems[k], stem) == 0) { dup = true; break; }
+            }
+            if (dup) {
+                free(stem);
+            } else {
+                if (stems_cnt >= stems_cap) {
+                    stems_cap *= 2;
+                    char **ns = realloc(stems, stems_cap * sizeof(char *));
+                    if (!ns) {
+                        free(stem);
+                        for (size_t k = 0; k < stems_cnt; k++) free(stems[k]);
+                        free(stems);
+                        return false;
+                    }
+                    stems = ns;
+                }
+                stems[stems_cnt++] = stem;
+            }
+        }
+    }
+
+    if (stems_cnt > 1) {
+        qsort(stems, stems_cnt, sizeof(char *), cmp_stem_str);
+    }
+
+    for (size_t s = 0; s < stems_cnt; s++) {
+        const char *stem = stems[s];
+        int mi = find_map_idx_by_hash(ctx, soa_fnv1a64_ci(stem));
+        if (mi < 0) {
+            free(stems[s]);
+            continue;
+        }
+        int aidx = find_asset_idx_by_id(ctx, ctx->maps[mi].asset_id);
+        if (aidx < 0) {
+            free(stems[s]);
+            continue;
+        }
+        uint64_t aoff = ctx->assets[aidx].offset;
+        uint32_t asize = ctx->assets[aidx].size;
+        if (aoff > ctx->data_blob.size || (size_t)asize > ctx->data_blob.size - (size_t)aoff) {
+            free(stems[s]);
+            continue;
+        }
+
+        ModLvlState st;
+        mod_lvl_state_init(&st);
+        if (!load_lvl_state(ctx->data_blob.data + aoff, (size_t)asize, &st)) {
+            mod_lvl_state_free(&st);
+            free(stems[s]);
+            continue;
+        }
+        uint16_t orig_props = st.hdr.prop_count;
+        uint16_t orig_spawns = st.hdr.spawn_count;
+        uint16_t orig_trigs = st.hdr.trigger_count;
+        uint16_t orig_lights = st.hdr.light_count;
+
+        char patch_rel[1024];
+        snprintf(patch_rel, sizeof(patch_rel), "maps/%s.lvl_patch", stem);
+
+        uint32_t applied_mods = 0;
+        for (size_t m = 0; m < ctx->mod_files_count; m++) {
+            const SoaFileEntry *pfe = soa_findex_find(&ctx->mod_files[m], patch_rel);
+            if (!pfe) continue;
+            uint32_t mid = mod_id_for_index(cfg, m);
+            if (!apply_one_lvl_patch(ctx, &st, pfe->abs_path, mid)) {
+                mod_lvl_state_free(&st);
+                for (size_t k = s; k < stems_cnt; k++) free(stems[k]);
+                free(stems);
+                return false;
+            }
+            applied_mods++;
+        }
+
+        if (applied_mods > 0) {
+            SoaPackBuf out;
+            soa_buf_init(&out);
+            if (!serialize_lvl_state(&st, &out) ||
+                !soa_buf_align(&ctx->data_blob, SOA_PAGE_SIZE)) {
+                soa_buf_free(&out);
+                mod_lvl_state_free(&st);
+                for (size_t k = s; k < stems_cnt; k++) free(stems[k]);
+                free(stems);
+                return false;
+            }
+            uint64_t new_off = ctx->data_blob.size;
+            if (!soa_buf_append(&ctx->data_blob, out.data, out.size)) {
+                soa_buf_free(&out);
+                mod_lvl_state_free(&st);
+                for (size_t k = s; k < stems_cnt; k++) free(stems[k]);
+                free(stems);
+                return false;
+            }
+            ctx->assets[aidx].offset = new_off;
+            ctx->assets[aidx].size = (uint32_t)out.size;
+            ctx->maps[mi].lvl_size = (uint32_t)out.size;
+            ctx->maps[mi].cluster_byte_length = (uint32_t)out.size;
+            printf("3-way merge %s (%u mods): props %u->%u, spawns %u->%u, triggers %u->%u, lights %u->%u\n",
+                   stem, applied_mods,
+                   orig_props, st.hdr.prop_count,
+                   orig_spawns, st.hdr.spawn_count,
+                   orig_trigs, st.hdr.trigger_count,
+                   orig_lights, st.hdr.light_count);
+            soa_buf_free(&out);
+        }
+
+        mod_lvl_state_free(&st);
+        free(stems[s]);
+    }
+    free(stems);
+
+    for (uint32_t i = 0; i < ctx->maps_count; i++) {
+        uint32_t slen = 0;
+        const char *stem = soa_strpool_get_en(&ctx->strs, ctx->maps[i].name_str_id, &slen);
+        if (stem && strchr(stem, ':') != NULL) continue;
+        bool has_num_prefix = false;
+        if (stem && stem[0] >= '0' && stem[0] <= '9') {
+            unsigned long ch = strtoul(stem, NULL, 10);
+            if (ch >= 1ul && ch <= (unsigned long)ctx->chapter_count) {
+                ctx->maps[i].chapter_id = (uint16_t)ch;
+                has_num_prefix = true;
+            }
+        }
+        if (stem && stem[0]) {
+            char lvl_rel[1024];
+            snprintf(lvl_rel, sizeof(lvl_rel), "maps/%s.lvl", stem);
+            for (size_t m = ctx->mod_files_count; m > 0; m--) {
+                if (soa_findex_find(&ctx->mod_files[m - 1], lvl_rel) != NULL) {
+                    uint32_t mid = mod_id_for_index(cfg, m - 1);
+                    ctx->maps[i].mod_id = (uint16_t)mid;
+                    if (!has_num_prefix) {
+                        const SoaModCfgEntry *mc = find_mod_cfg_by_id(cfg, mid);
+                        if (mc && mc->chapter_start > 0) {
+                            ctx->maps[i].chapter_id = (uint16_t)mc->chapter_start;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (cfg && cfg->bridge_count > 0) {
+        for (uint32_t i = 0; i < cfg->bridge_count; i++) {
+            const SoaModCfgBridge *b = &cfg->bridges[i];
+            int src_mi = find_map_idx_by_hash(ctx, soa_fnv1a64_ci(b->source_map));
+            int dst_mi = find_map_idx_by_hash(ctx, soa_fnv1a64_ci(b->target_map));
+            if (src_mi < 0 || dst_mi < 0) {
+                fprintf(stderr, "Bridge '%s' unresolved (source='%s' idx=%d, target='%s' idx=%d)\n",
+                        b->name, b->source_map, src_mi, b->target_map, dst_mi);
+                return false;
+            }
+            SoaPakBridgeEntry be;
+            memset(&be, 0, sizeof(be));
+            be.bridge_id = b->id ? b->id : (i + 1u);
+            be.source_map_id = ctx->maps[src_mi].map_id;
+            be.target_map_id = ctx->maps[dst_mi].map_id;
+            be.flags = b->flags;
+            be.key_hash = soa_fnv1a64_ci(b->name[0] ? b->name : b->target_map);
+            if (!soa_ctx_push_bridge(ctx, &be, NULL)) return false;
+        }
+    }
+
+    return true;
+}
+
+bool soa_pack_verify_mega_links(const SoaPackCtx *ctx, const SoaModConfig *cfg) {
+    if (!ctx) {
+        fprintf(stderr, "Mega verify failed: NULL context\n");
+        return false;
+    }
+    if (cfg && cfg->loaded && cfg->mod_count > 0u && ctx->mods_count < cfg->mod_count) {
+        fprintf(stderr, "Mega verify failed: mods_count=%u < expected %u\n", ctx->mods_count, cfg->mod_count);
+        return false;
+    }
+    if (cfg && cfg->loaded && cfg->chapter_count > 0u && ctx->chapter_count != cfg->chapter_count) {
+        fprintf(stderr, "Mega verify failed: chapter_count=%u != expected %u\n", ctx->chapter_count, cfg->chapter_count);
+        return false;
+    }
+
+    uint8_t *seen_items = calloc(65536u, 1);
+    uint8_t *seen_titles = calloc(65536u, 1);
+    if (!seen_items || !seen_titles) {
+        free(seen_items);
+        free(seen_titles);
+        return false;
+    }
+
+    bool ok = true;
+    for (uint32_t i = 0; i < ctx->items_count; i++) {
+        uint16_t id = ctx->items[i].item_id;
+        if (id == 0xFFFFu || seen_items[id]) {
+            fprintf(stderr, "Mega verify failed: duplicate/invalid item_id %u\n", id);
+            ok = false;
+            break;
+        }
+        seen_items[id] = 1;
+    }
+    if (ok) {
+        for (uint32_t i = 0; i < ctx->titles_count; i++) {
+            uint16_t id = ctx->titles[i].title_id;
+            if (id == 0xFFFFu || seen_titles[id]) {
+                fprintf(stderr, "Mega verify failed: duplicate/invalid title_id %u\n", id);
+                ok = false;
+                break;
+            }
+            seen_titles[id] = 1;
+        }
+    }
+    free(seen_items);
+    free(seen_titles);
+    if (!ok) return false;
+
+    for (uint32_t i = 0; i < ctx->bridges_count; i++) {
+        uint32_t src_id = ctx->bridges[i].source_map_id;
+        uint32_t dst_id = ctx->bridges[i].target_map_id;
+        if (src_id == dst_id) {
+            fprintf(stderr, "Mega verify failed: self-bridge %u\n", ctx->bridges[i].bridge_id);
+            return false;
+        }
+        bool has_src = false, has_dst = false;
+        for (uint32_t m = 0; m < ctx->maps_count; m++) {
+            if (ctx->maps[m].map_id == src_id) has_src = true;
+            if (ctx->maps[m].map_id == dst_id) has_dst = true;
+            if (has_src && has_dst) break;
+        }
+        if (!has_src || !has_dst) {
+            fprintf(stderr, "Mega verify failed: bridge %u unresolved map IDs (%u -> %u)\n",
+                    ctx->bridges[i].bridge_id, src_id, dst_id);
+            return false;
+        }
+    }
+
+    for (uint32_t i = 0; i < ctx->strs.count; i++) {
+        const SoaPakStringEntry *se = &ctx->strs.entries[i];
+        if ((uint64_t)se->en_off + se->en_len > ctx->strs.pool.size ||
+            (uint64_t)se->de_off + se->de_len > ctx->strs.pool.size) {
+            fprintf(stderr, "Mega verify failed: string entry %u out of bounds\n", i);
+            return false;
+        }
+        if (!soa_utf8_valid(ctx->strs.pool.data + se->en_off, se->en_len) ||
+            !soa_utf8_valid(ctx->strs.pool.data + se->de_off, se->de_len)) {
+            fprintf(stderr, "Mega verify failed: string entry %u invalid UTF-8\n", i);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+

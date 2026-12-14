@@ -1,0 +1,929 @@
+#include "ui_panels.h"
+#include "bmp_font.h"
+#include "lvl_render.h"
+#include "platform_sdl.h"
+#include "../abi/soa_abi.h"
+#include <stdio.h>
+#include <string.h>
+
+enum { SOA_MAX_CNV_CHOICES = 6 };
+
+static int32_t menu_ox(const SoaUiState *ui) {
+    return ui->fb_w >= 800 ? (ui->fb_w - 800) / 2 : 0;
+}
+
+static int32_t in_game_vp_w(int32_t fb_w) {
+    return fb_w >= 800 ? fb_w - 117 : fb_w;
+}
+
+static int32_t in_game_vp_h(int32_t fb_h) {
+    return fb_h >= 600 ? 486 : fb_h;
+}
+
+static int32_t in_game_bb_x(int32_t fb_w) {
+    return (fb_w >= 800) ? (fb_w - 800) : 0;
+}
+
+static int touch_bar_btn_hit(const SoaUiState *ui, int32_t vp_w,
+                             int32_t vp_h, int32_t mx, int32_t my) {
+    if (!ui->touch_bar_visible || ui->active_panel != SOA_PANEL_NONE ||
+        ui->fb_w < 640 || ui->fb_h < 480) return -1;
+    int32_t x = mx - (vp_w - (7 * 56 + 6 * 6)) / 2;
+    if (my < vp_h - 32 || my >= vp_h - 6 || x < 0 || x >= 7 * 62 - 6 ||
+        x % 62 >= 56) return -1;
+    return x / 62;
+}
+
+/* Feed button actions through the normal platform/core input path next poll. */
+static void ui_post_action(uint32_t action) {
+    SDL_Keycode key = SDLK_UNKNOWN;
+    if (action == SOA_IN_PAUSE) key = SDLK_SPACE;
+    else if (action == SOA_IN_COMBAT) key = SDLK_c;
+    else if (action == SOA_IN_WEAPON_SWAP) key = SDLK_w;
+    else if (action == SOA_IN_INTERACT) key = SDLK_e;
+    else if (action == SOA_IN_CAST) key = SDLK_q;
+    if (key == SDLK_UNKNOWN) return;
+    SDL_Event event = {0};
+    event.type = SDL_KEYDOWN;
+    event.key.state = SDL_PRESSED;
+    event.key.keysym.sym = key;
+    SDL_PushEvent(&event);
+    event.type = SDL_KEYUP;
+    event.key.state = SDL_RELEASED;
+    SDL_PushEvent(&event);
+}
+
+static void display_row(SoaUiState *ui, int row) {
+    switch (row) {
+        case 0: ui->disp_visual = (ui->disp_visual + 1) % 4; break;
+        case 1: ui->disp_aspect = (ui->disp_aspect + 1) % 3; break;
+        case 2: ui->disp_stretch = !ui->disp_stretch; break;
+        case 3:
+            ui->disp_fullscreen = !ui->disp_fullscreen;
+            ui->fs_dirty = true;
+            break;
+        case 4: ui->disp_touch_bar = (ui->disp_touch_bar + 1) % 3; break;
+        case 5:
+            ui->disp_minimap = !ui->disp_minimap;
+            ui->minimap_dirty = true;
+            break;
+        case 6:
+            ui->disp_auto_pickup = !ui->disp_auto_pickup;
+            ui->autopickup_dirty = true;
+            break;
+        case 7: ui->active_panel = SOA_PANEL_NONE; return;
+        default: return;
+    }
+    ui->disp_dirty = true;
+}
+
+/* Outline only: keep the original parchment and carved artwork visible. */
+static void ui_outline(uint16_t *fb, int32_t w, int32_t h,
+                       int32_t x, int32_t y, int32_t rw, int32_t rh, uint16_t color) {
+    soa_fill_rect_rgb565(fb, w, h, x, y, rw, 1, color);
+    soa_fill_rect_rgb565(fb, w, h, x, y + rh - 1, rw, 1, color);
+    soa_fill_rect_rgb565(fb, w, h, x, y, 1, rh, color);
+    soa_fill_rect_rgb565(fb, w, h, x + rw - 1, y, 1, rh, color);
+}
+
+static bool ui_hover(const SoaUiState *ui, int32_t x, int32_t y, int32_t w, int32_t h) {
+    return ui->mouse_x >= x && ui->mouse_x < x + w &&
+           ui->mouse_y >= y && ui->mouse_y < y + h;
+}
+
+static void draw_hud_flank(const SoaUiState *ui, const SoaPakMapping *pak, uint8_t lang,
+                           uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t width) {
+    if (width <= 0) return;
+    for (int32_t tx = x; tx < x + width; tx += 34) {
+        int32_t slice_w = x + width - tx < 34 ? x + width - tx : 34;
+        bool drawn = lang == 1 &&
+            soa_bmp_blit_subrect(pak, "interface/german/bottombar.bmp", 180, 0, slice_w, 114,
+                                 tx, 486, fb, w, h, x, 0, x + width, h, false, 0xF81F);
+        if (!drawn)
+            drawn = soa_bmp_blit_subrect(pak, "interface/english/bottombar.bmp", 180, 0, slice_w, 114,
+                                        tx, 486, fb, w, h, x, 0, x + width, h, false, 0xF81F);
+        if (!drawn) {
+            soa_draw_box_border_rgb565(fb, w, h, x, 504, width, h - 504, 0x2104, 0x5288);
+            break;
+        }
+    }
+    if (width >= 100) {
+        static const char *const sources[3] = {"KBM", "PAD", "TOUCH"};
+        static const char *const aspects[3] = {"4:3", "16:10", "16:9"};
+        char line[32];
+        snprintf(line, sizeof(line), "%s   %s",
+                 sources[ui->input_source < 3 ? ui->input_source : 0],
+                 aspects[ui->disp_aspect < 3 ? ui->disp_aspect : 0]);
+        soa_bmp_font_set_alpha(180);
+        soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, x + 6, x + width - 6, 518,
+                                  line, 0x5288, fb, w, h, x + 6, 518, x + width - 6, h);
+        soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, x + 6, x + width - 6, 546,
+                                  lang == 1 ? "F10: Anzeige   N: Karte" : "F10: Display   N: Map",
+                                  0x5288, fb, w, h, x + 6, 546, x + width - 6, h);
+        soa_bmp_font_set_alpha(255);
+    }
+}
+
+/* Missing calligraphy assets use the built-in glyphs as transparent sepia ink. */
+static int32_t parchment_fallback(const char *text, int32_t x0, int32_t x1,
+                                  int32_t y, int32_t max_y, uint16_t *fb,
+                                  int32_t w, int32_t h) {
+    const int32_t columns = (x1 - x0) / 8;
+    if (columns <= 0) return y;
+    while (*text && y + 16 <= max_y) {
+        const char *end = text, *space = NULL;
+        int32_t n = 0;
+        while (*end && *end != '\r' && *end != '\n' && n < columns) {
+            if (*end == ' ') space = end;
+            ++end;
+            while (((uint8_t)*end & 0xC0u) == 0x80u) ++end;
+            ++n;
+        }
+        const char *next = end;
+        if (*end && *end != '\r' && *end != '\n' && space && space > text) {
+            end = space;
+            next = space;
+        }
+        int32_t x = x0;
+        while (text < end) {
+            char glyph[5] = {0};
+            size_t bytes = 1;
+            while (text + bytes < end && ((uint8_t)text[bytes] & 0xC0u) == 0x80u) ++bytes;
+            if (bytes < sizeof(glyph)) memcpy(glyph, text, bytes);
+            else glyph[0] = '?';
+            uint16_t pixels[8 * 16];
+            soa_sdl_draw_utf8(pixels, 8, 16, 0, 0, glyph, 0x5288, 0);
+            for (int32_t gy = 0; gy < 16; ++gy) {
+                for (int32_t gx = 0; gx < 8; ++gx) {
+                    if (pixels[gy * 8 + gx] && x + gx >= 0 && x + gx < w &&
+                        y + gy >= 0 && y + gy < h) {
+                        fb[(size_t)(y + gy) * (size_t)w + (size_t)(x + gx)] = 0x5288;
+                    }
+                }
+            }
+            text += bytes;
+            x += 8;
+        }
+        text = next;
+        while (*text == ' ') ++text;
+        if (*text == '\r') { ++text; if (*text == '\n') ++text; }
+        else if (*text == '\n') ++text;
+        y += 16;
+    }
+    return y;
+}
+
+static int32_t parchment_wrapped(const SoaPakMapping *pak, uint8_t lang,
+                                 SoaBmpFontKind font, int32_t x0, int32_t x1,
+                                 int32_t y0, int32_t y1, const char *text,
+                                 uint16_t tint, uint16_t *fb, int32_t w, int32_t h) {
+    int32_t bottom = soa_bmp_font_draw_wrapped(pak, lang, font, x0, x1, y0, y1,
+                                              text, tint, fb, w, h, x0, y0, x1, y1);
+    return bottom ? bottom : parchment_fallback(text, x0, x1, y0, y1, fb, w, h);
+}
+
+static void soa_ui_get_path(const SoaUiState *ui, char *buf, size_t cap, const char *fname) {
+    snprintf(buf, cap, "%s/%s", ui->save_dir, fname);
+}
+
+static uint32_t fnv1a32_update(uint32_t h, const uint8_t *buf, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint32_t)buf[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static bool write_verified_blob(const char *path, uint32_t magic, const void *ptr, uint32_t bytes) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    uint32_t fnv = fnv1a32_update(2166136261u, (const uint8_t *)ptr, (size_t)bytes);
+    uint32_t hdr[3] = { magic, bytes, fnv };
+    bool ok = (fwrite(hdr, sizeof(hdr), 1, f) == 1 &&
+               fwrite(ptr, bytes, 1, f) == 1);
+    fclose(f);
+    return ok;
+}
+
+static bool read_verified_blob(const char *path, uint32_t magic, void *ptr, uint32_t bytes) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    rewind(f);
+    uint32_t hdr[3];
+    bool ok = false;
+    if (fsz == (long)(12u + bytes) &&
+        fread(hdr, sizeof(hdr), 1, f) == 1 &&
+        hdr[0] == magic && hdr[1] == bytes) {
+        uint8_t buf[512];
+        uint32_t fnv = 2166136261u;
+        uint32_t total = 0;
+        while (total < bytes) {
+            size_t chunk = (bytes - total) > sizeof(buf) ? sizeof(buf) : (size_t)(bytes - total);
+            if (fread(buf, 1, chunk, f) != chunk) break;
+            fnv = fnv1a32_update(fnv, buf, chunk);
+            total += (uint32_t)chunk;
+        }
+        if (total == bytes && fnv == hdr[2] &&
+            fseek(f, 12, SEEK_SET) == 0 &&
+            fread(ptr, bytes, 1, f) == 1) {
+            ok = true;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+void soa_ui_init(SoaUiState *ui, const char *save_dir) {
+    memset(ui, 0, sizeof(SoaUiState));
+    ui->fb_w = 800;
+    ui->fb_h = 600;
+    ui->disp_auto_pickup = true;
+    snprintf(ui->save_dir, sizeof(ui->save_dir), "%s", save_dir ? save_dir : ".");
+    char path[300];
+    soa_ui_get_path(ui, path, sizeof(path), "avalon_vault.bin");
+    void *ptr; uint32_t bytes;
+    soa_core_get_vault_span(&ptr, &bytes);
+    if (read_verified_blob(path, 0x314C5653u, ptr, bytes)) {
+        ui->vault_loaded = 1;
+    }
+}
+
+bool soa_ui_save_vault(const SoaUiState *ui) {
+    char path[300];
+    soa_ui_get_path(ui, path, sizeof(path), "avalon_vault.bin");
+    void *ptr; uint32_t bytes;
+    soa_core_get_vault_span(&ptr, &bytes);
+    return write_verified_blob(path, 0x314C5653u, ptr, bytes);
+}
+
+bool soa_ui_save_game(SoaUiState *ui, uint8_t lang) {
+    char path[300];
+    soa_ui_get_path(ui, path, sizeof(path), "avalon_save.bin");
+    void *ptr; uint32_t bytes;
+    soa_core_get_save_span(&ptr, &bytes);
+    if (!write_verified_blob(path, 0x31564153u, ptr, bytes)) return false;
+    soa_ui_save_vault(ui);
+    snprintf(ui->ui_notice, sizeof(ui->ui_notice), "%s", lang ? "Spiel & Truhe gespeichert" : "Saved / Vault OK");
+    return true;
+}
+
+bool soa_ui_load_game(SoaUiState *ui, uint8_t lang) {
+    char path[300];
+    soa_ui_get_path(ui, path, sizeof(path), "avalon_save.bin");
+    void *ptr; uint32_t bytes;
+    soa_core_get_save_span(&ptr, &bytes);
+    bool ok = read_verified_blob(path, 0x31564153u, ptr, bytes);
+    if (ok) {
+        soa_core_post_load_refresh();
+        soa_core_set_screen(2);
+        ui->active_panel = 0;
+        snprintf(ui->ui_notice, sizeof(ui->ui_notice), "%s", lang ? "Geladen" : "Loaded");
+    }
+    return ok;
+}
+
+static int click_row(int32_t my, int32_t y0, int32_t stride, int32_t count) {
+    if (my < y0) return -1;
+    int r = (my - y0) / stride;
+    return (r >= 0 && r < count && ((my - y0) % stride) < (stride - 4)) ? r : -1;
+}
+
+static uint8_t panel_from_edge(uint32_t edge) {
+    if (edge & SOA_IN_INVENTORY)  return SOA_PANEL_INVENTORY;
+    if (edge & SOA_IN_JOURNAL)    return SOA_PANEL_JOURNAL;
+    if (edge & SOA_IN_CHAR_SHEET) return SOA_PANEL_STATS;
+    if (edge & SOA_IN_RELIQUARY)  return SOA_PANEL_RELIQUARY;
+    if (edge & SOA_IN_CRUCIBLE)   return SOA_PANEL_CRUCIBLE;
+    if (edge & SOA_IN_VAULT)      return SOA_PANEL_VAULT;
+    if (edge & SOA_IN_GAMBLE)     return SOA_PANEL_GAMBLE;
+    if (edge & SOA_IN_MODS_MENU)  return SOA_PANEL_MODS;
+    if (edge & SOA_IN_ENDGAME)    return SOA_PANEL_ENDGAME;
+    return SOA_PANEL_NONE;
+}
+
+bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int32_t mx, int32_t my, const SoaCoreState *st, bool *out_want_quit) {
+    ui->mouse_x = mx;
+    ui->mouse_y = my;
+    bool click = mouse_clicked || ((edge & SOA_IN_MOUSE_L) != 0);
+    if (edge & SOA_IN_LANG_TOGGLE) {
+        soa_core_set_lang(st->lang ? 0 : 1);
+    }
+
+    if (ui->active_panel == SOA_PANEL_DISPLAY) {
+        int row = -1;
+        if (edge & SOA_IN_ESCAPE) ui->active_panel = SOA_PANEL_NONE;
+        else if (edge & SOA_IN_CHOICE_1) row = 0;
+        else if (edge & SOA_IN_CHOICE_2) row = 1;
+        else if (edge & SOA_IN_CHOICE_3) row = 2;
+        else if (edge & SOA_IN_CHOICE_4) row = 3;
+        else if (edge & SOA_IN_SKILL_1) row = 4;
+        else if (edge & SOA_IN_SKILL_2) row = 5;
+        else if (edge & SOA_IN_SKILL_3) row = 6;
+        else if (edge & SOA_IN_SKILL_4) row = 7;
+        else if (click && mx >= 40 &&
+                 mx < (st->screen_mode == SOA_SCREEN_IN_GAME
+                       ? in_game_vp_w(ui->fb_w) : ui->fb_w) - 40)
+            row = click_row(my, 140, 30, 8);
+        else if (!click && (edge & SOA_IN_CONFIRM)) row = 0;
+        display_row(ui, row);
+        return true;
+    }
+
+    /* Original menu artwork and its hit regions share an 800-pixel canvas. */
+    if (st->screen_mode == SOA_SCREEN_MAIN_MENU || st->screen_mode == SOA_SCREEN_CHAR_CREATE)
+        mx -= menu_ox(ui);
+
+    if (st->screen_mode == SOA_SCREEN_MAIN_MENU) {
+        int r = -1;
+        if (click && my >= 556 && my < 588) {
+            if (mx >= 200 && mx < 320) soa_core_set_lang(st->lang ? 0 : 1);
+            else if (mx >= 320 && mx < 470) ui->active_panel = SOA_PANEL_DISPLAY;
+            else if (mx >= 470 && mx <= 600) r = 4;
+        } else if (click && mx >= 106 && mx < 688 && my >= 41 && my < 457) {
+            r = (my - 41) / 52;
+        }
+        if ((!click && (edge & (SOA_IN_CONFIRM | SOA_IN_CHOICE_1))) || r == 0) {
+            soa_core_set_screen(SOA_SCREEN_CHAR_CREATE);
+        } else if ((!click && (edge & (SOA_IN_LOAD | SOA_IN_CHOICE_2))) || r == 1 || r == 7) {
+            soa_ui_load_game(ui, st->lang);
+        } else if (r == 3) {
+            ui->active_panel = SOA_PANEL_DISPLAY;
+        } else if ((!click && (edge & (SOA_IN_MODS_MENU | SOA_IN_CHOICE_3))) || r == 4) {
+            soa_core_start_new_game(0, 1, 0, st->lang);
+            ui->active_panel = SOA_PANEL_MODS;
+            ui->mods_page = 0;
+        } else if (!click && (edge & SOA_IN_CHOICE_4)) {
+            soa_core_set_lang(st->lang ? 0 : 1);
+        } else if ((!click && (edge & (SOA_IN_ESCAPE | SOA_IN_SKILL_1))) || r == 6) {
+            if (out_want_quit) *out_want_quit = true;
+        }
+        return true;
+    }
+
+    if (st->screen_mode == SOA_SCREEN_CHAR_CREATE) {
+        if (click && mx >= 300 && mx <= 468 && my >= 132 && my <= 160)
+            ui->sel_class = (uint8_t)((ui->sel_class + 1) % 3);
+        if ((edge & SOA_IN_CHOICE_1) || (click && mx >= 496 && mx <= 676 && my >= 172 && my < 200)) {
+            ui->sel_class = 0;
+        } else if ((edge & SOA_IN_CHOICE_2) || (click && mx >= 496 && mx <= 676 && my >= 206 && my < 234)) {
+            ui->sel_class = 1;
+        } else if ((edge & SOA_IN_CHOICE_3) || (click && mx >= 496 && mx <= 676 && my >= 240 && my < 268)) {
+            ui->sel_class = 2;
+        }
+        if ((edge & SOA_IN_CHOICE_4) || (click && mx >= 496 && mx <= 676 && my >= 286 && my < 318)) {
+            ui->sel_ruleset ^= 1;
+        }
+        if ((edge & (SOA_IN_SKILL_1 | SOA_IN_DOCTRINE)) || (click && mx >= 496 && mx <= 676 && my >= 328 && my < 360)) {
+            ui->sel_diff = (uint8_t)((ui->sel_diff + 1) % 3);
+        }
+        if ((!click && (edge & SOA_IN_CONFIRM)) || (click && ((mx >= 496 && mx <= 676 && my >= 374 && my < 408) || (mx >= 485 && mx <= 685 && my >= 445 && my <= 505)))) {
+            soa_core_start_new_game(ui->sel_class, ui->sel_ruleset, ui->sel_diff, st->lang);
+            ui->active_panel = SOA_PANEL_NONE;
+        } else if ((edge & SOA_IN_ESCAPE) || (click && mx >= 115 && mx <= 315 && my >= 445 && my <= 505)) {
+            soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+        }
+        return true;
+    }
+
+    if (st->screen_mode == SOA_SCREEN_IN_GAME) {
+        const int32_t vp_w = in_game_vp_w(ui->fb_w);
+        const int32_t vp_h = in_game_vp_h(ui->fb_h);
+        const int32_t sb_x = vp_w;
+        const int32_t bb_x = in_game_bb_x(ui->fb_w);
+        const int32_t pan_x = vp_w > 683 ? (vp_w - 683) / 2 : 0;
+        if (edge & SOA_IN_SAVE) soa_ui_save_game(ui, st->lang);
+        if (edge & SOA_IN_LOAD) soa_ui_load_game(ui, st->lang);
+
+        if (soa_core_is_merchant_open() != 0) ui->active_panel = SOA_PANEL_MERCHANT;
+
+        if (st->cnv_active) {
+            if (edge & SOA_IN_ESCAPE) {
+                soa_core_cnv_close();
+                ui->cnv_vis_count = 0;
+                return true;
+            }
+            uint32_t vis_choices = (st->cnv_choices > SOA_MAX_CNV_CHOICES) ? SOA_MAX_CNV_CHOICES : st->cnv_choices;
+            int32_t ch = -1;
+            if (edge & SOA_IN_CHOICE_1) ch = 0;
+            else if (edge & SOA_IN_CHOICE_2) ch = 1;
+            else if (edge & SOA_IN_CHOICE_3) ch = 2;
+            else if (edge & SOA_IN_CHOICE_4) ch = 3;
+            else if (edge & SOA_IN_SKILL_1) ch = 4;
+            else if (edge & SOA_IN_SKILL_2) ch = 5;
+            else if (click && mx >= ui->cnv_x0 && mx <= ui->cnv_x1) {
+                for (uint32_t i = 0; i < vis_choices && i < ui->cnv_vis_count; ++i) {
+                    if (my >= ui->cnv_y0[i] && my <= ui->cnv_y1[i]) {
+                        ch = (int32_t)i;
+                        break;
+                    }
+                }
+            }
+            if (ch >= 0 && (uint32_t)ch < vis_choices) {
+                soa_core_cnv_choose((uint8_t)ch);
+                ui->cnv_vis_count = 0;
+                if (soa_core_is_merchant_open() != 0) ui->active_panel = SOA_PANEL_MERCHANT;
+            }
+            return true;
+        }
+        if (ui->active_panel == SOA_PANEL_MERCHANT) {
+            bool close_btn = (mx >= 100 + pan_x && mx < 300 + pan_x && my >= 430 && my < 466);
+            bool bottom_journal_btn = (mx >= 326 + bb_x && mx < 392 + bb_x && my >= 514 && my < 580);
+            bool sidebar_bag_btn = (mx >= sb_x && mx < sb_x + 117 && my >= 396 && my < 486);
+            if ((edge & (SOA_IN_ESCAPE | SOA_IN_JOURNAL | SOA_IN_INVENTORY)) ||
+                (click && (close_btn || bottom_journal_btn || sidebar_bag_btn ||
+                           (mx >= ui->fb_w && my >= 396 && my < 486)))) {
+                soa_core_close_merchant();
+                ui->active_panel = SOA_PANEL_NONE;
+                return true;
+            }
+            int row = -1;
+            if (edge & SOA_IN_CHOICE_1) row = 0;
+            else if (edge & SOA_IN_CHOICE_2) row = 1;
+            else if (edge & SOA_IN_CHOICE_3) row = 2;
+            else if (edge & SOA_IN_CHOICE_4) row = 3;
+            else if (click && mx >= 100 + pan_x && mx < 620 + pan_x) row = click_row(my, 140, 30, 4);
+            if (row >= 0) soa_core_buy_merchant_item((uint8_t)row);
+            return true;
+        }
+        if (click && mx >= sb_x && mx < ui->fb_w && my >= 0 && my < 486) {
+            uint8_t p = my <= 135 ? SOA_PANEL_STATS :
+                        my >= 396 ? SOA_PANEL_INVENTORY : SOA_PANEL_NONE;
+            ui->active_panel = ui->active_panel == p ? SOA_PANEL_NONE : p;
+            ui->mods_page = 0;
+            return true;
+        }
+        if (click && my >= 486) {
+            int32_t lmx = mx - bb_x;
+            uint8_t p = SOA_PANEL_NONE;
+            if (lmx >= 332 && lmx <= 376 && my >= 540 && my <= 584) {
+                ui_post_action(SOA_IN_CAST);
+                return true;
+            } else if (lmx >= 600 && lmx <= 656 && my >= 510 && my <= 584) p = SOA_PANEL_STATS;
+            else if (lmx >= 658 && lmx <= 726 && my >= 510 && my <= 582) p = SOA_PANEL_JOURNAL;
+            else if (lmx >= 728 && lmx <= 795 && my >= 510 && my <= 584) {
+                ui->disp_minimap = !ui->disp_minimap;
+                ui->minimap_dirty = true;
+                return true;
+            }
+            else if (st->ruleset && lmx >= 140 && lmx < 314 &&
+                     ((lmx - 140) % 44) < 42 && my >= 514 && my < 572 &&
+                     ((my - 514) % 32) < 26) {
+                static const uint8_t panels[6] = {
+                    SOA_PANEL_RELIQUARY, SOA_PANEL_CRUCIBLE, SOA_PANEL_VAULT,
+                    SOA_PANEL_GAMBLE, SOA_PANEL_MODS, SOA_PANEL_ENDGAME
+                };
+                int r = ((my - 514) / 32) * 4 + (lmx - 140) / 44;
+                if (r < 6) p = panels[r];
+                else if (r == 6) soa_ui_save_game(ui, st->lang);
+                else soa_ui_load_game(ui, st->lang);
+            }
+            if (p) {
+                ui->active_panel = ui->active_panel == p ? SOA_PANEL_NONE : p;
+                ui->mods_page = 0;
+            }
+            return true;
+        }
+        if (ui->active_panel != SOA_PANEL_NONE) {
+            if (edge & SOA_IN_ESCAPE) {
+                ui->active_panel = SOA_PANEL_NONE;
+                ui->mods_page = 0;
+                return true;
+            }
+            uint8_t p = panel_from_edge(edge);
+            if (p) {
+                ui->active_panel = (p == ui->active_panel) ? SOA_PANEL_NONE : p;
+                ui->mods_page = 0;
+                return true;
+            }
+            if ((ui->active_panel == SOA_PANEL_INVENTORY || ui->active_panel == SOA_PANEL_STATS) && click &&
+                mx >= 530 + pan_x && mx <= 665 + pan_x && my >= 415 && my <= 475) {
+                ui->active_panel = SOA_PANEL_NONE;
+                return true;
+            }
+            if (ui->active_panel == SOA_PANEL_JOURNAL && click &&
+                mx >= 100 + pan_x && mx < 300 + pan_x && my >= 430 && my < 466) {
+                ui->active_panel = SOA_PANEL_NONE;
+                return true;
+            }
+            int row = -1;
+            if (!click && (edge & SOA_IN_CHOICE_1)) row = 0;
+            else if (!click && (edge & SOA_IN_CHOICE_2)) row = 1;
+            else if (!click && (edge & SOA_IN_CHOICE_3)) row = 2;
+            else if (!click && (edge & SOA_IN_CHOICE_4)) row = 3;
+            else if (!click && (edge & SOA_IN_SKILL_1)) row = 4;
+            else if (!click && (edge & SOA_IN_SKILL_2)) row = 5;
+            else if (!click && (edge & SOA_IN_SKILL_3)) row = 6;
+            else if (!click && (edge & SOA_IN_SKILL_4)) row = 7;
+            else if (click && ui->active_panel == SOA_PANEL_STATS &&
+                     mx >= 186 + pan_x && mx <= 212 + pan_x) {
+                for (int r = 0; r < 8; ++r) {
+                    int ry = r < 5 ? 104 + r * 24 : 248 + (r - 5) * 24;
+                    if (my >= ry && my < ry + 22) { row = r; break; }
+                }
+            } else if (click && ui->active_panel != SOA_PANEL_STATS && mx >= 40 && mx < vp_w - 40) {
+                row = click_row(my, 140, 30,
+                                ui->active_panel == SOA_PANEL_ESCAPE ? 7 :
+                                ui->active_panel == SOA_PANEL_MODS && ui->mods_page != 0 ? 8 : 6);
+            }
+            else if (!click && (edge & SOA_IN_CONFIRM)) row = 0;
+
+            if (row >= 0) {
+                if (ui->active_panel == SOA_PANEL_STATS) {
+                    static const uint8_t s_map[4] = {0, 1, 5, 6};
+                    if (click && row < 8) soa_core_spend_tp((uint8_t)row);
+                    else if (!click && row < 4) soa_core_spend_tp(s_map[row]);
+                } else if (ui->active_panel == SOA_PANEL_RELIQUARY) {
+                    if (row < 3) soa_core_toggle_reliquary_charm((uint8_t)row);
+                    else if (row == 3) {
+                        for (uint8_t c = 0; c < 3; ++c) soa_core_toggle_reliquary_charm(c);
+                    }
+                } else if (ui->active_panel == SOA_PANEL_CRUCIBLE) {
+                    if (row == 0) soa_core_crucible_craft(0);
+                    else if (row == 1) soa_core_crucible_craft(1);
+                    else if (row == 2) soa_core_crucible_craft(3);
+                    else if (row == 3) soa_core_crucible_craft(4);
+                    else if (row == 4) soa_core_socket_oathword((uint8_t)(st->oathword_id == 1 ? 2 : 1));
+                } else if (ui->active_panel == SOA_PANEL_VAULT) {
+                    if (row == 0 && soa_core_vault_deposit_first()) soa_ui_save_vault(ui);
+                    else if (row == 1 && soa_core_vault_withdraw_last()) soa_ui_save_vault(ui);
+                } else if (ui->active_panel == SOA_PANEL_GAMBLE) {
+                    if (row == 0) soa_core_gamble_once(&ui->last_gamble_base_id, &ui->last_gamble_rarity, &ui->last_gamble_tint);
+                } else if (ui->active_panel == SOA_PANEL_MODS) {
+                    if (ui->mods_page == 0) {
+                        if (row == 0) soa_core_trigger_campaign_action(1, 0);
+                        else if (row == 1) soa_core_trigger_campaign_action(1, 1);
+                        else if (row == 2) soa_core_trigger_campaign_action(2, (uint32_t)((st->hero_class + 1) % 3));
+                        else if (row == 3) soa_core_trigger_campaign_action(st->imprison_trauma ? 4u : 3u, 0);
+                        else if (row == 4) soa_core_trigger_campaign_action(5, 0);
+                        else if (row == 5) ui->mods_page = 1;
+                    } else if (row < 7) {
+                        soa_core_trigger_campaign_action(1, (uint32_t)(2 + row));
+                        ui->active_panel = SOA_PANEL_NONE;
+                        ui->mods_page = 0;
+                    } else if (row == 7) {
+                        ui->mods_page = 0;
+                    }
+                } else if (ui->active_panel == SOA_PANEL_ENDGAME) {
+                    if (row == 0) soa_core_trigger_campaign_action(6, 0);
+                    else if (row == 1) soa_core_trigger_campaign_action(7, 0);
+                    else if (row == 2) soa_core_trigger_campaign_action(8, 1);
+                    else if (row == 3) soa_core_trigger_campaign_action(8, 2);
+                    else if (row == 4) soa_core_trigger_campaign_action(9, 0);
+                    else if (row == 5) soa_core_trigger_campaign_action(10, 0);
+                } else if (ui->active_panel == SOA_PANEL_ESCAPE) {
+                    if (row == 0) ui->active_panel = SOA_PANEL_NONE;
+                    else if (row == 1) soa_ui_save_game(ui, st->lang);
+                    else if (row == 2) soa_ui_load_game(ui, st->lang);
+                    else if (row == 3) ui->active_panel = SOA_PANEL_DISPLAY;
+                    else if (row == 4) soa_core_set_lang(st->lang ? 0 : 1);
+                    else if (row == 5) {
+                        soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+                        ui->active_panel = SOA_PANEL_NONE;
+                    } else if (row == 6 && out_want_quit) {
+                        *out_want_quit = true;
+                    }
+                }
+            }
+            if (ui->active_panel == SOA_PANEL_INVENTORY) {
+                if (click && ((mx >= pan_x + 410 && mx < pan_x + 656 && my >= 290 && my < 402) ||
+                              (mx >= pan_x + 330 && mx < pan_x + 400 && my >= 190 && my < 290) ||
+                              (mx >= pan_x + 26 && mx < pan_x + 270 && my >= 448 && my < 468))) {
+                    ui_post_action(SOA_IN_WEAPON_SWAP);
+                    return true;
+                }
+                if (edge & SOA_IN_WEAPON_SWAP) return false;
+            }
+            return true;
+        } else {
+            int touch = click ? touch_bar_btn_hit(ui, vp_w, vp_h, mx, my) : -1;
+            if (touch >= 0) {
+                static const uint32_t actions[5] = {
+                    SOA_IN_PAUSE, SOA_IN_COMBAT, SOA_IN_WEAPON_SWAP, SOA_IN_INTERACT, SOA_IN_CAST
+                };
+                if (touch < 5) ui_post_action(actions[touch]);
+                else ui->active_panel = touch == 5 ? SOA_PANEL_INVENTORY : SOA_PANEL_DISPLAY;
+                return true;
+            }
+            uint8_t p = panel_from_edge(edge);
+            if (p) {
+                ui->active_panel = p;
+                ui->mods_page = 0;
+                return true;
+            }
+            if (edge & SOA_IN_ESCAPE) {
+                ui->active_panel = SOA_PANEL_ESCAPE;
+                return true;
+            }
+            if (edge & SOA_IN_INTERACT) {
+                soa_core_interact_nearest();
+                if (soa_core_is_merchant_open() != 0) ui->active_panel = SOA_PANEL_MERCHANT;
+                return true;
+            }
+            if (edge & SOA_IN_CLASS_SWITCH) {
+                soa_core_trigger_campaign_action(2, (uint32_t)((st->hero_class + 1) % 3));
+                return true;
+            }
+            if (click && !st->paused && mx >= 0 && mx < vp_w && my >= 0 && my < vp_h) {
+                int32_t wx = (ui->has_cam_override ? ui->cam_x : st->player_x - vp_w / 2) + mx;
+                int32_t wy = (ui->has_cam_override ? ui->cam_y : st->player_y - vp_h / 2) + my;
+                ui->last_click_wx = wx;
+                ui->last_click_wy = wy;
+                ui->last_click_ms = ui->now_ms;
+                soa_core_move_to(wx, wy);
+                return true;
+            }
+            return (edge & (SOA_IN_SAVE | SOA_IN_LOAD | SOA_IN_LANG_TOGGLE)) != 0;
+        }
+    }
+    return false;
+}
+
+void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, const SoaEntitySnap *entities, uint32_t entity_count, void *scratch_mem, size_t scratch_bytes, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h) {
+    if (!ui || !pak || !st || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) return;
+    ui->fb_w = fb_w;
+    ui->fb_h = fb_h;
+    ui->frame_counter++;
+    ui->cnv_vis_count = 0;
+    if (st->screen_mode != SOA_SCREEN_IN_GAME) {
+        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h, 0x0000);
+    }
+
+    static bool ids_loaded = false;
+    static uint32_t sword_id = SOA_INVALID_ASSET_ID;
+    static uint32_t bow_id = SOA_INVALID_ASSET_ID;
+    static uint32_t shield_id = SOA_INVALID_ASSET_ID;
+    static uint32_t armor_plate = SOA_INVALID_ASSET_ID;
+    static uint32_t armor_tunic = SOA_INVALID_ASSET_ID;
+    if (!ids_loaded) {
+        sword_id = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/bastardsword.pox");
+        bow_id = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/huntingbow.pox");
+        if (bow_id == SOA_INVALID_ASSET_ID) {
+            bow_id = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/bonebow.pox");
+        }
+        shield_id = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/kshieldavalon.pox");
+        armor_plate = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/breastplate1.pox");
+        armor_tunic = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/brvhrttunic.pox");
+        ids_loaded = true;
+    }
+
+    const uint8_t de = (st->lang == 1) ? 1u : 0u;
+    const int32_t ox = menu_ox(ui);
+
+    if (st->screen_mode == SOA_SCREEN_MAIN_MENU) {
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "gmainmenublank.bmp", ox, 0, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "gmainmenutext.bmp", ox + 106, 41, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+        for (int32_t r = 0; r < 8; ++r) {
+            int32_t y = 41 + r * 52;
+            if (ui_hover(ui, ox + 106, y, 582, 52) &&
+                !soa_bmp_blit_subrect(pak, de ? "interface/german/gmainmenutextbttns.bmp"
+                                            : "interface/english/gmainmenutextbttns.bmp",
+                                      0, r * 52, 582, 52, ox + 106, y,
+                                      fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h, false, 0xF81F)) {
+                soa_bmp_blit_subrect(pak, "interface/english/gmainmenutextbttns.bmp",
+                                     0, r * 52, 582, 52, ox + 106, y,
+                                     fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h, false, 0xF81F);
+            }
+        }
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 200, ox + 600, 564,
+                                  de ? "L: DE/EN    F10: Anzeige    M: Mods" : "L: DE/EN    F10: Display    M: Mods", 0xFFFF,
+                                  fb_rgb565, fb_w, fb_h, ox, 556, fb_w, 588);
+        if (ui->active_panel == SOA_PANEL_MODS || ui->active_panel == SOA_PANEL_DISPLAY) {
+            soa_ui_render_panel_overlay(ui, pak, st, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+        }
+        goto draw_cursor;
+    }
+
+    if (st->screen_mode == SOA_SCREEN_CHAR_CREATE) {
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "charcreate.bmp", ox + 0, 0, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+        SoaCoreState prev = *st;
+        prev.hero_class = ui->sel_class;
+        prev.ruleset = ui->sel_ruleset;
+        prev.difficulty = ui->sel_diff;
+        prev.combat_on = 0;
+        soa_lvl_draw_hero_portrait(pak, &prev, ox + 188, 158, ox + 114, 93, ox + 262, 223, fb_rgb565, fb_w, fb_h);
+        static const uint8_t base_stats[3][8] = {
+            {11, 9, 9, 7, 9, 2, 15, 5},
+            {8, 12, 8, 12, 9, 4, 10, 14},
+            {6, 8, 7, 10, 10, 16, 6, 6}
+        };
+        uint8_t cls = ui->sel_class < 3 ? ui->sel_class : 0;
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_GOLD, ox + 416, ox + 456, 214,
+                                  "10", 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 416, 214, ox + 456, 240);
+        for (int32_t row = 0; row < 8; ++row) {
+            char value[4];
+            snprintf(value, sizeof(value), "%u", (unsigned)base_stats[cls][row]);
+            int32_t y = 240 + row * 24;
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_GOLD, ox + 416, ox + 456, y,
+                                      value, 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 416, y, ox + 456, y + 24);
+        }
+        const char *cls_en[3] = { "1: Fighter", "2: Scout", "3: Magician" };
+        const char *cls_de[3] = { "1: Kämpfer", "2: Kundschafter", "3: Magier" };
+        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, ox + 301, 92, 147, 28, 0x0000);
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_GOLD, ox + 301, ox + 448, 96,
+                                  de ? "Held" : "Hero", 0xFFFF,
+                                  fb_rgb565, fb_w, fb_h, ox + 301, 92, ox + 448, 120);
+        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, ox + 300, 132, 148, 28, 0x0000);
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_GOLD, ox + 300, ox + 448, 135,
+                                  (de ? cls_de[cls] : cls_en[cls]) + 3, 0xFFFF,
+                                  fb_rgb565, fb_w, fb_h, ox + 300, 132, ox + 448, 160);
+        for (int32_t i = 0; i < 3; ++i) {
+            int32_t y = 172 + i * 34;
+            uint16_t border = (ui->sel_class == (uint8_t)i || ui_hover(ui, ox + 496, y, 181, 28)) ? 0xFFE0 : 0x0000;
+            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox + 496, y, 181, 28, 0x0000, border);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 498, ox + 675, y + 3,
+                                      de ? cls_de[i] : cls_en[i], 0xFFFF,
+                                      fb_rgb565, fb_w, fb_h, ox + 498, y + 1, ox + 675, y + 27);
+        }
+
+        const char *rule_lbl = ui->sel_ruleset
+            ? "4: ARPG+D2" : (de ? "4: Klassisch 2000" : "4: Classic 2000");
+        soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox + 496, 286, 181, 32, 0x0000,
+                                 ui_hover(ui, ox + 496, 286, 181, 32) ? 0xFFE0 : 0x0000);
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 498, ox + 675, 291,
+                                  rule_lbl, 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 498, 287, ox + 675, 317);
+
+        const char *diff_en[3] = { "5: Siege", "5: Blood Siege", "5: Doom" };
+        const char *diff_de[3] = { "5: Belagerung", "5: Blutbelagerung", "5: Untergang" };
+        uint8_t d_idx = (ui->sel_diff < 3) ? ui->sel_diff : 0;
+        soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox + 496, 328, 181, 32, 0x0000,
+                                 ui_hover(ui, ox + 496, 328, 181, 32) ? 0xFFE0 : 0x0000);
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 498, ox + 675, 333,
+                                  de ? diff_de[d_idx] : diff_en[d_idx], 0xFFFF,
+                                  fb_rgb565, fb_w, fb_h, ox + 498, 329, ox + 675, 359);
+        soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox + 496, 374, 181, 34, 0x0000,
+                                 ui_hover(ui, ox + 496, 374, 181, 34) ? 0xFFE0 : 0x0000);
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 498, ox + 675, 380,
+                                  "Enter: Start", 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 498, 375, ox + 675, 407);
+        if (ui->active_panel == SOA_PANEL_DISPLAY)
+            soa_ui_render_panel_overlay(ui, pak, st, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+        goto draw_cursor;
+    }
+
+    int32_t vp_w = in_game_vp_w(fb_w);
+    int32_t vp_h = in_game_vp_h(fb_h);
+    int32_t world_w = fb_w >= 800 ? fb_w - 97 : fb_w;
+    int32_t world_h = fb_h >= 600 ? 511 : fb_h;
+    const int32_t sb_x = vp_w;
+    const int32_t bb_x = in_game_bb_x(fb_w);
+    uint32_t armor_id = (st->hero_class == 0) ? armor_plate : ((st->hero_class == 1) ? armor_tunic : SOA_INVALID_ASSET_ID);
+    if (ui->render_view) {
+        soa_lvl_render_world_ex(pak, st, entities, entity_count, sword_id, bow_id, shield_id, armor_id, scratch_mem, scratch_bytes, fb_rgb565, fb_w, fb_h, world_w, world_h, ui->render_view);
+    } else {
+        soa_lvl_render_world(pak, st, entities, entity_count, sword_id, bow_id, shield_id, armor_id, scratch_mem, scratch_bytes, fb_rgb565, fb_w, fb_h, world_w, world_h);
+    }
+
+    if (fb_w >= 800 && fb_h >= 600) {
+        draw_hud_flank(ui, pak, st->lang, fb_rgb565, fb_w, fb_h, 0, bb_x);
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "sidebar.bmp", sb_x, 0, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "bottombar.bmp", bb_x, 486, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+
+        soa_lvl_draw_hero_portrait(pak, st, sb_x + 63, 66, sb_x + 19, 0, sb_x + 107, 118, fb_rgb565, fb_w, fb_h);
+        soa_bmp_font_set_alpha(170);
+        soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, sb_x + 24, 108,
+                          de ? "Held" : "Hero", 0xFFFF,
+                          fb_rgb565, fb_w, fb_h, sb_x + 24, 108, sb_x + 107, 134);
+        soa_bmp_font_set_alpha(255);
+        if (st->combat_on != 0) {
+            soa_bmp_blit(pak, "interface/combat.bmp", sb_x + 21, 0, fb_rgb565, fb_w, fb_h,
+                         sb_x, 0, fb_w, 486, false, -1);
+        }
+        if (st->max_mana > 0 && st->mana < st->max_mana) {
+            int64_t empty = 80 * ((int64_t)st->max_mana - st->mana) / st->max_mana;
+            int32_t drain_h = empty < 0 ? 0 : empty > 80 ? 80 : (int32_t)empty;
+            soa_bmp_blit_subrect(pak, "interface/mana.bmp", 0, 0, 78, drain_h, sb_x + 16, 134,
+                                 fb_rgb565, fb_w, fb_h, sb_x, 0, fb_w, 486, false, -1);
+        }
+        if (st->max_hp > 0 && st->hp < st->max_hp) {
+            int64_t empty = 107 * ((int64_t)st->max_hp - st->hp) / st->max_hp;
+            int32_t wound_h = empty < 0 ? 0 : empty > 107 ? 107 : (int32_t)empty;
+            soa_bmp_blit_subrect(pak, "interface/health.bmp", 0, 0, 52, wound_h, sb_x + 26, 248,
+                                 fb_rgb565, fb_w, fb_h, sb_x, 0, fb_w, 486, false, -1);
+        }
+        char status_buf[160];
+        status_buf[0] = '\0';
+        soa_core_get_status_msg(st->lang, status_buf, sizeof(status_buf));
+        char chapter[128];
+        uint32_t map_len = 0;
+        const char *map = soa_pak_string_ptr(pak, st->cur_map_name_str_id,
+                                            de ? SOA_LANG_DE : SOA_LANG_EN, &map_len);
+        if (map && map_len) {
+            int name_len = map_len > 96u ? 96 : (int)map_len;
+            snprintf(chapter, sizeof(chapter), "Ch.%u %.*s", (unsigned)st->chapter_id, name_len, map);
+        } else {
+            snprintf(chapter, sizeof(chapter), "Ch.%u Map %u", (unsigned)st->chapter_id, (unsigned)st->cur_map_idx);
+        }
+        const char *msg = ui->ui_notice[0] ? ui->ui_notice : status_buf[0] ? status_buf : chapter;
+        soa_bmp_font_set_alpha(170);
+        soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13, bb_x + 402, bb_x + 590, 514, 580, msg,
+                                 0xFFFF, fb_rgb565, fb_w, fb_h, bb_x + 396, 504, bb_x + 596, 582);
+        soa_bmp_font_set_alpha(255);
+        if (st->ruleset != 0) {
+            static const char *const tabs[8] = {
+                "Rel", "Cru", "Vlt", "Gmb",
+                "Mod", "Ubr", "F5Sv", "F9Ld"
+            };
+            static const uint8_t panels[8] = {
+                SOA_PANEL_RELIQUARY, SOA_PANEL_CRUCIBLE, SOA_PANEL_VAULT,
+                SOA_PANEL_GAMBLE, SOA_PANEL_MODS, SOA_PANEL_ENDGAME,
+                SOA_PANEL_NONE, SOA_PANEL_NONE
+            };
+            for (int32_t i = 0; i < 8; ++i) {
+                int32_t x = bb_x + 140 + (i % 4) * 44;
+                int32_t y = 514 + (i / 4) * 32;
+                bool active = panels[i] != SOA_PANEL_NONE && ui->active_panel == panels[i];
+                ui_outline(fb_rgb565, fb_w, fb_h, x, y, 42, 26,
+                           active || ui_hover(ui, x, y, 42, 26) ? 0xFFE0 : 0x5288);
+                soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_MEGA_TINY, x + 1, x + 41, y + 6,
+                                          tabs[i], 0x5288, fb_rgb565, fb_w, fb_h, x + 1, y + 1, x + 41, y + 25);
+            }
+        }
+    }
+
+    if (ui->touch_bar_visible && ui->active_panel == SOA_PANEL_NONE && !st->cnv_active &&
+        fb_w >= 640 && fb_h >= 480) {
+        static const char *const labels[7] = {"Pause", "Cbt", "Swap", "Act", "Cast", "Inv", "Disp"};
+        for (int32_t i = 0; i < 7; ++i) {
+            int32_t x = (vp_w - (7 * 56 + 6 * 6)) / 2 + i * 62;
+            int32_t y = vp_h - 32;
+            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, y, 56, 26, 0x1082,
+                                       ui_hover(ui, x, y, 56, 26) ? 0xFFE0 : 0x7BEF);
+            soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h,
+                              x + (56 - (int32_t)strlen(labels[i]) * 8) / 2, y + 5,
+                              labels[i], 0xFFFF, 0x1082);
+        }
+    }
+
+    if (st->paused) {
+        int32_t px = (vp_w - 73) / 2;
+        soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, px - 12, 10, 97, 26, 0x1082, 0xFFE0);
+        if (!soa_ui_draw_bmp_bilingual(pak, st->lang, "paused.bmp", px, 14, fb_rgb565, fb_w, fb_h, vp_w, vp_h)) {
+            soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, px, 15, de ? "PAUSE" : "PAUSED", 0xFFE0, 0x1082);
+        }
+        if (st->queued_order_valid) {
+            char qbuf[64];
+            snprintf(qbuf, sizeof(qbuf), de ? "Befehl: %u,%u" : "Queued: %u,%u",
+                     (unsigned)st->queued_order_x, (unsigned)st->queued_order_y);
+            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, px - 36, 38, 160, 22, 0x1082, 0xFFE0);
+            soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, px - 30, 41, qbuf, 0xFFE0, 0x1082);
+        }
+    }
+
+    if (st->cnv_active) {
+        int32_t dx = (vp_w > 683 ? (vp_w - 557) / 2 : 65);
+        int32_t dy = 40;
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "dialoguebox.bmp", dx, dy, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+
+        char say_buf[640];
+        char choices_buf[6 * 128];
+        uint32_t cnt = 0;
+        say_buf[0] = '\0';
+        memset(choices_buf, 0, sizeof(choices_buf));
+        soa_core_get_cnv_texts(st->lang, say_buf, sizeof(say_buf), choices_buf, 128, &cnt);
+
+        soa_bmp_font_set_alpha(240);
+        int32_t next_y = parchment_wrapped(pak, st->lang, SOA_BFNT_INV,
+                                           dx + 64, dx + 492, dy + 42, dy + 190,
+                                           say_buf, 0xFFFF, fb_rgb565, fb_w, fb_h);
+        int32_t cy = next_y + 10;
+        if (cy < dy + 168) cy = dy + 168;
+        if (cnt > SOA_MAX_CNV_CHOICES) cnt = SOA_MAX_CNV_CHOICES;
+        ui->cnv_x0 = (int16_t)(dx + 64);
+        ui->cnv_x1 = (int16_t)(dx + 491);
+        ui->cnv_vis_count = (uint8_t)cnt;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const char *c_txt = &choices_buf[i * 128];
+            /* Reserve at least one complete line for every remaining choice. */
+            int32_t line_h = soa_bmp_font_line_height(SOA_BFNT_INV);
+            int32_t max_y = dy + 389 - (int32_t)(cnt - i - 1) * (line_h + 4);
+            int32_t bottom = soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_INV,
+                                                      dx + 64, dx + 492, cy, max_y,
+                                                      c_txt, 0xFFFF, NULL, fb_w, fb_h,
+                                                      dx + 64, cy, dx + 492, max_y);
+            if (!bottom) bottom = cy + line_h;
+            ui->cnv_y0[i] = (int16_t)cy;
+            ui->cnv_y1[i] = (int16_t)(bottom - 1);
+            bool hovered = ui->mouse_x >= ui->cnv_x0 && ui->mouse_x <= ui->cnv_x1 &&
+                           ui->mouse_y >= ui->cnv_y0[i] && ui->mouse_y <= ui->cnv_y1[i];
+            soa_bmp_font_set_alpha(hovered ? 240 : 120);
+            bottom = parchment_wrapped(pak, st->lang, SOA_BFNT_INV,
+                                       dx + 64, dx + 492, cy, max_y,
+                                       c_txt, 0xFFFF, fb_rgb565, fb_w, fb_h);
+            ui->cnv_y1[i] = (int16_t)(bottom - 1);
+            cy = bottom + 4;
+        }
+        soa_bmp_font_set_alpha(255);
+    } else if (ui->active_panel != SOA_PANEL_NONE) {
+        soa_ui_render_panel_overlay(ui, pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+    }
+
+draw_cursor:
+    if (ui->hide_sw_cursor) return;
+    if (!soa_bmp_blit_subrect(pak, "interface/siegecursorsheet.bmp", 0, 0, 32, 32,
+                              ui->mouse_x, ui->mouse_y, fb_rgb565, fb_w, fb_h,
+                              0, 0, fb_w, fb_h, false, 0xF81F)) {
+        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, ui->mouse_x, ui->mouse_y, 9, 2, 0xFFE0);
+        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, ui->mouse_x, ui->mouse_y, 2, 9, 0xFFE0);
+    }
+}

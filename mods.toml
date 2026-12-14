@@ -1,0 +1,244 @@
+[campaign]
+chapter_count = 28
+
+[[mods]]
+id = 1
+tier = 1
+chapter_start = 1
+priority = 10
+version = 1
+dir_name = "01_anthology_fixes"
+title_en = "Official Anthology Bonus Chapters & Fixes"
+title_de = "Offizielle Anthology-Bonuskapitel & Fehlerbehebungen"
+
+[[mods]]
+id = 2
+tier = 1
+chapter_start = 1
+priority = 20
+version = 1
+dir_name = "02_content_mod"
+title_en = "Content Mod"
+title_de = "Inhalts-Modifikation (Content Mod)"
+
+[[mods]]
+id = 3
+tier = 1
+chapter_start = 1
+priority = 30
+version = 1
+dir_name = "03_kundschafter_mod"
+title_en = "Scout Overhaul (Kundschafter-Mod)"
+title_de = "Kundschafter-Mod (Späher-Überarbeitung)"
+
+[[mods]]
+id = 4
+tier = 1
+chapter_start = 3
+priority = 40
+version = 1
+dir_name = "04_tunnels_extension"
+title_en = "Tunnels Extension"
+title_de = "Tunnelerweiterung (Katakomben von Avalon)"
+
+[[mods]]
+id = 5
+tier = 1
+chapter_start = 1
+priority = 50
+version = 1
+dir_name = "05_class_switcher"
+title_en = "Class Switcher"
+title_de = "Klassenwechsler-Meisterung"
+
+[[mods]]
+id = 6
+tier = 1
+chapter_start = 1
+priority = 60
+version = 1
+dir_name = "06_dynamic_tp_scaling"
+title_en = "Dynamic TP Scaling"
+title_de = "Dynamische Trainingspunkt-Skalierung"
+
+[[mods]]
+id = 7
+tier = 2
+chapter_start = 7
+priority = 70
+version = 1
+dir_name = "07_shattered_prison"
+title_en = "Tier 2: Shattered Prison / Imprisonment Bridge"
+title_de = "Stufe 2: Zerbrochenes Gefängnis / Kerker-Brücke"
+
+[[mods]]
+id = 8
+tier = 2
+chapter_start = 8
+priority = 80
+version = 1
+dir_name = "08_warden_vault"
+title_en = "Tier 2: Warden Vault Expansion"
+title_de = "Stufe 2: Erweiterung des Wächter-Gewölbes"
+
+[[mods]]
+id = 9
+tier = 3
+chapter_start = 14
+priority = 90
+version = 1
+dir_name = "09_library_chronicle"
+title_en = "Tier 3: Tales of Avalon / Library Chronicle"
+title_de = "Stufe 3: Geschichten von Avalon / Bibliothek-Chronik"
+
+[[mods]]
+id = 10
+tier = 3
+chapter_start = 15
+priority = 100
+version = 1
+dir_name = "10_heritage_rigs"
+title_en = "Tier 3: Dwarf & Ahoul Heritage Rigs"
+title_de = "Stufe 3: Zwergen- & Ahoul-Abstammungsrüstungen"
+
+[[mods]]
+id = 11
+tier = 1
+chapter_start = 2
+priority = 110
+version = 1
+dir_name = "11_pillar_of_magic"
+title_en = "Pillar of Magic Overhaul"
+title_de = "Überarbeitung der Säulen der Magie"
+
+[[mods]]
+id = 12
+tier = 1
+chapter_start = 2
+priority = 120
+version = 1
+dir_name = "12_avalon_armoury"
+title_en = "Avalon Armoury & Crafts"
+title_de = "Rüstkammer & Handwerkskunst von Avalon"
+
+[[mods]]
+id = 13
+tier = 1
+chapter_start = 1
+priority = 130
+version = 1
+dir_name = "13_extended_quests"
+title_en = "Extended Quests of Avalon"
+title_de = "Erweiterte Aufgaben von Avalon"
+
+[[mods]]
+id = 14
+tier = 2
+chapter_start = 9
+priority = 140
+version = 1
+dir_name = "14_marauder_patrols"
+title_en = "Hardcore Marauder Patrols"
+title_de = "Unbarmherzige Marodeur-Patrouillen"
+
+[[mods]]
+id = 15
+tier = 1
+chapter_start = 1
+priority = 150
+version = 1
+dir_name = "15_german_unification"
+title_en = "German Translation Unification Patch"
+title_de = "Vereinheitlichungspatch der deutschen Übersetzung"
+
+[[mods]]
+id = 16
+tier = 1
+chapter_start = 1
+priority = 160
+version = 1
+dir_name = "16_hires_paperdoll"
+title_en = "High-Res 8-Dir Paperdoll Fixes"
+title_de = "Hochauflösende 8-Wege-Anziehpuppen-Korrekturen"
+
+[[mods]]
+id = 17
+tier = 1
+chapter_start = 1
+priority = 170
+version = 1
+dir_name = "17_sound_remaster"
+title_en = "Sound & Ambience Remaster"
+title_de = "Klang- & Atmosphären-Überarbeitung"
+
+[[mods]]
+id = 18
+tier = 1
+chapter_start = 1
+priority = 180
+version = 1
+dir_name = "18_merchant_economy"
+title_en = "Merchant Guild Economy Fix"
+title_de = "Wirtschaftskorrektur der Händlergilde"
+
+[[mods]]
+id = 19
+tier = 1
+chapter_start = 1
+priority = 190
+version = 1
+dir_name = "19_quickslot_qol"
+title_en = "Quick-Slot & Hotkey QoL"
+title_de = "Schnellzugriff & Kurztasten-Komfortpaket"
+
+[[mods]]
+id = 20
+tier = 3
+chapter_start = 22
+priority = 200
+version = 1
+dir_name = "20_endgame_shrine"
+title_en = "Endgame Shrine & Bestiary Expansion"
+title_de = "Endspiel-Schrein & Bestiarium-Erweiterung"
+
+[[bridges]]
+id = 1
+name = "bridge_imprisonment"
+source_map = "6finalfight"
+target_map = "7shatteredprison"
+flags = 1
+
+[[bridges]]
+id = 2
+name = "bridge_warden_vault"
+source_map = "7shatteredprison"
+target_map = "8wardenvault"
+flags = 1
+
+[[bridges]]
+id = 3
+name = "bridge_library_chronicle"
+source_map = "ikeep01"
+target_map = "14librarychronicle"
+flags = 2
+
+[[bridges]]
+id = 4
+name = "bridge_heritage_forge"
+source_map = "14librarychronicle"
+target_map = "15heritageforge"
+flags = 2
+
+[[bridges]]
+id = 5
+name = "bridge_endgame_shrine"
+source_map = "15heritageforge"
+target_map = "22endgameshrine"
+flags = 3
+
+[[bridges]]
+id = 6
+name = "bridge_astral_finale"
+source_map = "22endgameshrine"
+target_map = "28astralfinale"
+flags = 3

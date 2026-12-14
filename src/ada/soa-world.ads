@@ -1,0 +1,198 @@
+with System;
+with Interfaces.C.Extensions;
+with SoA.Types;    use SoA.Types;
+with SoA.Items;    use SoA.Items;
+with SoA.Combat;   use SoA.Combat;
+with SoA.Cnv_VM;   use SoA.Cnv_VM;
+with SoA.Campaign; use SoA.Campaign;
+
+package SoA.World is
+
+   function Core_Init (Ctx_Ptr : System.Address) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_init";
+
+   procedure Core_Tick (Ctx_Ptr : System.Address; Input_Ptr : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_tick";
+
+   --  Ada runtime helpers exposed for clean Ada/C test harnesses & platform UI
+   function Current_Lang return Lang_Kind;
+   function Current_Ruleset return Ruleset_Mode;
+   function Current_Hud_Dirty_Gen return U16;
+   function Current_Paused return Boolean;
+   function Player_Handle return Entity_Handle;
+   procedure Load_Map_By_Id (Pak_Base : System.Address; Pak_Size : U64; Map_Idx : U32);
+   procedure Quartermaster_Gamble (Seed : U16; Out_Item : out Item_Instance; Ok : out Boolean);
+   procedure Cycle_Companion_Doctrine;
+   function Current_Doctrine return Companion_Doctrine;
+   function Active_Cnv_VM return Cnv_VM_State;
+   function Hero_Combat_Stats return Combat_State;
+   function Hero_Campaign return Campaign_State;
+   procedure Get_Active_Gear (Out_Gear : out Hero_Gear_State);
+   procedure Set_Active_Gear (G : Hero_Gear_State);
+   procedure Dump_HUD_Text_EN_DE
+     (Lang    : Lang_Kind;
+      Out_Buf : out String;
+      Out_Len : out Natural);
+
+   function C_Get_Lang return U8
+     with Export => True, Convention => C, External_Name => "soa_core_get_lang";
+
+   function C_Get_Ruleset return U8
+     with Export => True, Convention => C, External_Name => "soa_core_get_ruleset";
+
+   function C_Get_Hud_Dirty_Gen return U16
+     with Export => True, Convention => C, External_Name => "soa_core_get_hud_dirty_gen";
+
+   function C_Is_Paused return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_is_paused";
+
+   function C_Get_Doctrine return U8
+     with Export => True, Convention => C, External_Name => "soa_core_get_doctrine";
+
+   procedure C_Load_Map (Map_Idx : U32)
+     with Export => True, Convention => C, External_Name => "soa_core_load_map";
+
+   function C_Get_Hud_Banner
+     (Lang    : U8;
+      Out_Buf : System.Address;
+      Cap     : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_hud_banner";
+
+   procedure C_Get_Breakpoints
+     (Out_Atk_Rec  : System.Address;
+      Out_Hit_Rec  : System.Address;
+      Out_Cast_Rec : System.Address;
+      Out_Restr    : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_get_breakpoints";
+
+   function C_Run_Phase2_Selftest return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_run_phase2_selftest";
+
+   function C_Run_Phase3_Selftest return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_run_phase3_selftest";
+
+   function C_Run_Phase5_Selftest return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_run_phase5_selftest";
+
+   procedure C_Get_State (Out_Ptr : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_get_state";
+
+   function C_Get_Entities (Out_Arr : System.Address; Cap : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_entities";
+
+   function C_Get_Entities_With_Ids
+     (Out_Arr : System.Address;
+      Out_Ids : System.Address;
+      Cap     : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_entities_with_ids";
+
+   function C_Get_Cnv_Texts
+     (Lang        : U8;
+      Say_Buf     : System.Address;
+      Say_Cap     : U32;
+      Choices_Buf : System.Address;
+      C_Stride    : U32;
+      Out_Cnt     : System.Address) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_cnv_texts";
+
+   procedure C_Set_Screen (Screen : U8)
+     with Export => True, Convention => C, External_Name => "soa_core_set_screen";
+
+   procedure C_Start_New_Game
+     (Hero_Class : U8;
+      Ruleset    : U8;
+      Difficulty : U8;
+      Lang       : U8)
+     with Export => True, Convention => C, External_Name => "soa_core_start_new_game";
+
+   procedure C_Set_Lang (Lang : U8)
+     with Export => True, Convention => C, External_Name => "soa_core_set_lang";
+
+   procedure C_Set_Ruleset (Ruleset : U8)
+     with Export => True, Convention => C, External_Name => "soa_core_set_ruleset";
+
+   procedure C_Set_Difficulty (Diff : U8)
+     with Export => True, Convention => C, External_Name => "soa_core_set_difficulty";
+
+   procedure C_Move_To (World_X : I32; World_Y : I32)
+     with Export => True, Convention => C, External_Name => "soa_core_move_to";
+
+   procedure C_Move_Dir (DX : I8; DY : I8)
+     with Export => True, Convention => C, External_Name => "soa_core_move_dir";
+
+   procedure C_Set_Auto_Pickup (Enabled : Interfaces.C.Extensions.bool)
+     with Export => True, Convention => C, External_Name => "soa_core_set_auto_pickup";
+
+   function C_Get_Auto_Pickup return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_get_auto_pickup";
+
+   function C_Pop_Fx (Out_Arr : System.Address; Cap : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_pop_fx";
+
+   function C_Interact_Nearest return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_interact_nearest";
+
+   function C_Cnv_Choose (Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_cnv_choose";
+
+   procedure C_Cnv_Close
+     with Export => True, Convention => C, External_Name => "soa_core_cnv_close";
+
+   function C_Get_Journal (Lang : U8; Out_Buf : System.Address; Cap : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_journal";
+   function C_Get_Merchant_Text (Lang : U8; Out_Buf : System.Address; Cap : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_merchant_text";
+   function C_Buy_Merchant_Item (Slot_Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_buy_merchant_item";
+   function C_Is_Merchant_Open return U8
+     with Export => True, Convention => C, External_Name => "soa_core_is_merchant_open";
+   procedure C_Close_Merchant
+     with Export => True, Convention => C, External_Name => "soa_core_close_merchant";
+   function C_Get_Door_Mask return U64
+     with Export => True, Convention => C, External_Name => "soa_core_get_door_mask";
+
+   function C_Spend_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_spend_tp";
+
+   function C_Socket_Oathword (Which_Oath : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_socket_oathword";
+
+   function C_Crucible_Craft (Recipe_Id : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_crucible_craft";
+
+   function C_Toggle_Reliquary_Charm (Charm_Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_toggle_reliquary_charm";
+
+   function C_Vault_Deposit_First return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_vault_deposit_first";
+
+   function C_Vault_Withdraw_Last return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_vault_withdraw_last";
+
+   function C_Gamble_Once
+     (Out_Base_Id : System.Address;
+      Out_Rarity  : System.Address;
+      Out_Tint    : System.Address) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_gamble_once";
+
+   function C_Trigger_Campaign_Action
+     (Act_Id : U8;
+      Arg    : U32) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_trigger_campaign_action";
+
+   function C_Get_Status_Msg
+     (Lang    : U8;
+      Out_Buf : System.Address;
+      Cap     : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_status_msg";
+
+   procedure C_Get_Vault_Span (Out_Ptr : System.Address; Out_Bytes : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_get_vault_span";
+
+   procedure C_Get_Save_Span (Out_Ptr : System.Address; Out_Bytes : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_get_save_span";
+
+   procedure C_Post_Load_Refresh
+     with Export => True, Convention => C, External_Name => "soa_core_post_load_refresh";
+
+end SoA.World;

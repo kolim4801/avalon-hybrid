@@ -1,0 +1,50 @@
+project Avalon is
+   type Build_Mode is ("debug", "release");
+   Mode : Build_Mode := external ("MODE", "debug");
+   type Arch_Kind is ("x86_64", "aarch64");
+   Arch : Arch_Kind := external ("ARCH", "x86_64");
+
+   for Languages use ("Ada");
+   for Source_Dirs use ("src/ada");
+   case Arch is
+      when "x86_64" =>
+         for Object_Dir use "build/" & Mode & "/obj";
+         for Exec_Dir use "build/" & Mode;
+         for Library_Dir use "build/" & Mode & "/lib";
+      when "aarch64" =>
+         for Object_Dir use "build/aarch64/obj";
+         for Exec_Dir use "build/aarch64";
+         for Library_Dir use "build/aarch64/lib";
+   end case;
+   for Library_Name use "soa_core";
+   for Library_Kind use "static";
+   for Library_Interface use
+     ("SoA",
+      "SoA.Types",
+      "SoA.ABI",
+      "SoA.Arenas",
+      "SoA.Affixes",
+      "SoA.Items",
+      "SoA.Entities",
+      "SoA.Animation",
+      "SoA.Pathfinding",
+      "SoA.Cnv_VM",
+      "SoA.Combat",
+      "SoA.World",
+      "SoA.Campaign");
+
+   package Compiler is
+      Common_Ada := ("-gnat2022", "-gnatwa", "-gnatwJ", "-gnatwe", "-gnatec=gnat.adc");
+      case Mode is
+         when "debug" =>
+            for Default_Switches ("Ada") use Common_Ada & ("-O0", "-g", "-gnata");
+         when "release" =>
+            for Default_Switches ("Ada") use Common_Ada &
+              ("-O3", "-ffat-lto-objects", "-gnatp", "-ffunction-sections", "-fdata-sections");
+      end case;
+   end Compiler;
+
+   package Binder is
+      for Default_Switches ("Ada") use ("-n", "-Lsoa_");
+   end Binder;
+end Avalon;

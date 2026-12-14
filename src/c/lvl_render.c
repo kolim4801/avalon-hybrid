@@ -1,0 +1,1472 @@
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include "lvl_render.h"
+#include "pak_mmap.h"
+#include "pox_blit.h"
+#include "platform_sdl.h"
+#include "../abi/soa_pak_format.h"
+#include "../abi/soa_core_api.h"
+
+static struct {
+    const uint8_t *pak_base;
+    bool valid;
+    uint32_t allblack_id;
+    uint32_t pants, boots, tunic, hair;
+    uint32_t low_boots;
+    uint32_t comp_boots, comp_tunic, comp_hair;
+    uint32_t player, basehuman, sword, bow, shield, armor;
+} g_asset_cache;
+
+static void soa_cache_assets(const SoaPakMapping *pak)
+{
+    if (g_asset_cache.valid && g_asset_cache.pak_base == pak->base) return;
+    g_asset_cache.pak_base = pak->base;
+    g_asset_cache.valid = true;
+    g_asset_cache.allblack_id = soa_pak_find_asset_by_name(pak, "artlib/tiles/allblack.pox");
+#define CACHE_LAYER(field, name) \
+    g_asset_cache.field = soa_pak_find_asset_by_name(pak, \
+        "artlib/resources/engine/layeredimages/humanmalelayers/" name ".pox")
+    CACHE_LAYER(pants, "bluepants");
+    CACHE_LAYER(boots, "leatherboots");
+    CACHE_LAYER(low_boots, "lowleatherboots");
+    CACHE_LAYER(tunic, "tunicblue");
+    CACHE_LAYER(hair, "shorthairlight");
+    CACHE_LAYER(comp_boots, "blackboots");
+    CACHE_LAYER(comp_tunic, "brvhrttunic");
+    CACHE_LAYER(comp_hair, "shorthairdark");
+    CACHE_LAYER(basehuman, "basehumanmale");
+    CACHE_LAYER(sword, "bastardsword");
+    CACHE_LAYER(bow, "huntingbow");
+    if (g_asset_cache.bow == SOA_INVALID_ASSET_ID) {
+        CACHE_LAYER(bow, "bonebow");
+    }
+    CACHE_LAYER(shield, "kshieldavalon");
+    CACHE_LAYER(armor, "breastplate1");
+#undef CACHE_LAYER
+    g_asset_cache.player = soa_pak_find_asset_by_name(pak, "artlib/resources/players/player.pox");
+}
+
+static struct {
+    const uint8_t *pak_base;
+    uint32_t lvl_asset_id;
+    bool valid, diag_valid, prop_valid, light_valid;
+    int32_t max_prop_img_h;
+    uint32_t diag_order[16384];
+    uint32_t diag_row_start[257];
+    uint16_t prop_order[4096];
+    uint16_t prop_row_start[257];
+    uint16_t static_light[16384];
+} g_map_cache;
+
+static int32_t soa_clamp_i64(int64_t value, int32_t lo, int32_t hi)
+{
+    return value < lo ? lo : (value > hi ? hi : (int32_t)value);
+}
+
+static const SoaPoxHeader *soa_pox_hdr(const SoaPakMapping *pak, uint32_t asset_id)
+{
+    if (asset_id == SOA_INVALID_ASSET_ID) return NULL;
+    uint32_t size = 0;
+    const uint8_t *data = soa_pak_asset_ptr(pak, asset_id, &size);
+    if (!data || size < sizeof(SoaPoxHeader)) return NULL;
+    const SoaPoxHeader *ph = (const SoaPoxHeader *)data;
+    return ph->magic == 0x31584F50u ? ph : NULL;
+}
+
+static void soa_pox_center(const SoaPakMapping *pak, const SoaPoxHeader *ph,
+                           int32_t *out_cx, int32_t *out_cy)
+{
+    if (!ph) {
+        *out_cx = 0;
+        *out_cy = 0;
+        return;
+    }
+    const SoaPoxHeader *naked = NULL;
+    if (ph->kind == SOA_POX_LC &&
+        (ph->collision_offset == 0 || ph->collision_height == 0 ||
+         ph->image_width == 0 || ph->image_height == 0) &&
+        ph->naked_asset_id != SOA_INVALID_ASSET_ID) {
+        naked = soa_pox_hdr(pak, ph->naked_asset_id);
+    }
+    int32_t img_w = ph->image_width ? (int32_t)ph->image_width :
+        (naked && naked->image_width ? (int32_t)naked->image_width : 0);
+    int32_t img_h = ph->image_height ? (int32_t)ph->image_height :
+        (naked && naked->image_height ? (int32_t)naked->image_height : 0);
+    *out_cx = ph->collision_offset ? (int32_t)ph->collision_offset :
+        (naked && naked->collision_offset ? (int32_t)naked->collision_offset :
+         (img_w ? img_w / 2 : 70));
+    *out_cy = ph->collision_height ? (int32_t)ph->collision_height :
+        (naked && naked->collision_height ? (int32_t)naked->collision_height :
+         (img_h > 10 ? img_h - 10 :
+          (ph->kind == SOA_POX_LC ? 101 : img_h)));
+}
+
+static uint32_t soa_cache_row(int64_t row)
+{
+    return (uint32_t)soa_clamp_i64(row, 0, 255);
+}
+
+void soa_fill_rect_rgb565(
+    uint16_t *fb_rgb565,
+    int32_t fb_w,
+    int32_t fb_h,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h,
+    uint16_t color)
+{
+    if (!fb_rgb565 || fb_w <= 0 || fb_h <= 0 || w <= 0 || h <= 0) {
+        return;
+    }
+
+    int32_t x0 = x;
+    int32_t y0 = y;
+    int32_t x1 = x + w;
+    int32_t y1 = y + h;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb_w) x1 = fb_w;
+    if (y1 > fb_h) y1 = fb_h;
+
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+
+    for (int32_t ry = y0; ry < y1; ++ry) {
+        uint16_t *row = fb_rgb565 + (size_t)ry * (size_t)fb_w;
+        for (int32_t rx = x0; rx < x1; ++rx) {
+            row[rx] = color;
+        }
+    }
+}
+
+void soa_draw_box_border_rgb565(
+    uint16_t *fb_rgb565,
+    int32_t fb_w,
+    int32_t fb_h,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h,
+    uint16_t fill_col,
+    uint16_t border_col)
+{
+    if (!fb_rgb565 || fb_w <= 0 || fb_h <= 0 || w <= 0 || h <= 0) {
+        return;
+    }
+
+    soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x, y, w, h, fill_col);
+    soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x, y, w, 1, border_col);
+    soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x, y + h - 1, w, 1, border_col);
+    soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x, y, 1, h, border_col);
+    soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x + w - 1, y, 1, h, border_col);
+}
+
+static const SoaBmpHeader *soa_bmp_load(const SoaPakMapping *pak, const char *asset_name)
+{
+    if (!pak || !asset_name) {
+        return NULL;
+    }
+
+    uint32_t asset_id = soa_pak_find_asset_by_name(pak, asset_name);
+    if (asset_id == SOA_INVALID_ASSET_ID) {
+        return NULL;
+    }
+
+    uint32_t asset_sz = 0;
+    const uint8_t *data = soa_pak_asset_ptr(pak, asset_id, &asset_sz);
+    if (!data || asset_sz < sizeof(SoaBmpHeader)) {
+        return NULL;
+    }
+
+    const SoaBmpHeader *bmp = (const SoaBmpHeader *)data;
+    uint64_t req_bytes = sizeof(*bmp) + (uint64_t)bmp->width * bmp->height * sizeof(uint16_t);
+    if (bmp->magic != SOA_BMP_MAGIC || req_bytes > asset_sz) {
+        return NULL;
+    }
+    return bmp;
+}
+
+static bool soa_bmp_blit_pixels(
+    const SoaBmpHeader *bmp,
+    int32_t src_x,
+    int32_t src_y,
+    int32_t sub_w,
+    int32_t sub_h,
+    int32_t dst_x,
+    int32_t dst_y,
+    uint16_t *fb_rgb565,
+    int32_t fb_w,
+    int32_t fb_h,
+    int32_t clip_x0,
+    int32_t clip_y0,
+    int32_t clip_x1,
+    int32_t clip_y1,
+    bool force_transparent_0,
+    int32_t fallback_ckey_rgb565)
+{
+    if (!bmp || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) {
+        return false;
+    }
+    if (sub_w <= 0 || sub_h <= 0) {
+        return true;
+    }
+
+    int32_t bw = bmp->width;
+    int32_t bh = bmp->height;
+    const uint16_t *pixels = (const uint16_t *)((const uint8_t *)bmp + sizeof(*bmp));
+    int32_t cx0 = clip_x0 < 0 ? 0 : clip_x0;
+    int32_t cy0 = clip_y0 < 0 ? 0 : clip_y0;
+    int32_t cx1 = clip_x1 > fb_w ? fb_w : clip_x1;
+    int32_t cy1 = clip_y1 > fb_h ? fb_h : clip_y1;
+
+    /* Intersect the source, destination and framebuffer without signed overflow. */
+    int64_t x0 = dst_x < cx0 ? cx0 : dst_x;
+    int64_t y0 = dst_y < cy0 ? cy0 : dst_y;
+    int64_t x1 = (int64_t)dst_x + sub_w;
+    int64_t y1 = (int64_t)dst_y + sub_h;
+    int64_t source_x0 = (int64_t)dst_x - src_x;
+    int64_t source_y0 = (int64_t)dst_y - src_y;
+    if (x0 < source_x0) x0 = source_x0;
+    if (y0 < source_y0) y0 = source_y0;
+    if (x1 > source_x0 + bw) x1 = source_x0 + bw;
+    if (y1 > source_y0 + bh) y1 = source_y0 + bh;
+    if (x1 > cx1) x1 = cx1;
+    if (y1 > cy1) y1 = cy1;
+    if (x0 >= x1 || y0 >= y1) {
+        return true;
+    }
+
+    bool has_ckey = (bmp->flags & SOA_BMP_FLAG_COLORKEY) != 0;
+    uint16_t colorkey_rgb565 = bmp->transparent_rgb565;
+    if (!has_ckey && fallback_ckey_rgb565 >= 0 && fallback_ckey_rgb565 <= 0xFFFF) {
+        has_ckey = true;
+        colorkey_rgb565 = (uint16_t)fallback_ckey_rgb565;
+    }
+
+    for (int32_t sy = (int32_t)y0; sy < (int32_t)y1; ++sy) {
+        size_t by = (size_t)((int64_t)sy - source_y0);
+        const uint16_t *src_row = pixels + by * (size_t)bw;
+        uint16_t *dst_row = fb_rgb565 + (size_t)sy * (size_t)fb_w;
+        for (int32_t sx = (int32_t)x0; sx < (int32_t)x1; ++sx) {
+            size_t bx = (size_t)((int64_t)sx - source_x0);
+            uint16_t px = src_row[bx];
+            if ((has_ckey && px == colorkey_rgb565) || (force_transparent_0 && px == 0)) {
+                continue;
+            }
+            dst_row[sx] = px;
+        }
+    }
+    return true;
+}
+
+bool soa_bmp_blit_subrect(
+    const SoaPakMapping *pak,
+    const char *asset_name,
+    int32_t src_x,
+    int32_t src_y,
+    int32_t sub_w,
+    int32_t sub_h,
+    int32_t dst_x,
+    int32_t dst_y,
+    uint16_t *fb_rgb565,
+    int32_t fb_w,
+    int32_t fb_h,
+    int32_t clip_x0,
+    int32_t clip_y0,
+    int32_t clip_x1,
+    int32_t clip_y1,
+    bool force_transparent_0,
+    int32_t fallback_ckey_rgb565)
+{
+    return soa_bmp_blit_pixels(soa_bmp_load(pak, asset_name), src_x, src_y, sub_w, sub_h,
+        dst_x, dst_y, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1,
+        force_transparent_0, fallback_ckey_rgb565);
+}
+
+bool soa_bmp_blit(
+    const SoaPakMapping *pak,
+    const char *asset_name,
+    int32_t dst_x,
+    int32_t dst_y,
+    uint16_t *fb_rgb565,
+    int32_t fb_w,
+    int32_t fb_h,
+    int32_t clip_x0,
+    int32_t clip_y0,
+    int32_t clip_x1,
+    int32_t clip_y1,
+    bool force_transparent_0,
+    int32_t fallback_ckey_rgb565)
+{
+    const SoaBmpHeader *bmp = soa_bmp_load(pak, asset_name);
+    if (!bmp) {
+        return false;
+    }
+    return soa_bmp_blit_pixels(bmp, 0, 0, bmp->width, bmp->height,
+        dst_x, dst_y, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1,
+        force_transparent_0, fallback_ckey_rgb565);
+}
+
+static void soa_fill_hero_equip(
+    const SoaPakMapping *pak,
+    const SoaCoreState *st,
+    uint32_t sword_id,
+    uint32_t bow_id,
+    uint32_t shield_id,
+    uint32_t armor_id,
+    uint32_t equip[17])
+{
+    for (size_t i = 0; i < 17; ++i) {
+        equip[i] = SOA_INVALID_ASSET_ID;
+    }
+    soa_cache_assets(pak);
+    equip[0] = g_asset_cache.pants;
+    equip[1] = g_asset_cache.low_boots != SOA_INVALID_ASSET_ID ? g_asset_cache.low_boots : g_asset_cache.boots;
+    equip[3] = g_asset_cache.tunic;
+    equip[10] = g_asset_cache.hair;
+    if (st->combat_on != 0) {
+        if (armor_id != SOA_INVALID_ASSET_ID) {
+            equip[4] = armor_id;
+        }
+        equip[12] = st->weapon_swapped ? bow_id : sword_id;
+        equip[13] = st->weapon_swapped ? SOA_INVALID_ASSET_ID : shield_id;
+    }
+}
+
+void soa_lvl_draw_hero_portrait(
+    const SoaPakMapping *pak,
+    const SoaCoreState *st,
+    int32_t center_x,
+    int32_t center_y,
+    int32_t clip_x0,
+    int32_t clip_y0,
+    int32_t clip_x1,
+    int32_t clip_y1,
+    uint16_t *fb_rgb565,
+    int32_t fb_w,
+    int32_t fb_h)
+{
+    if (!pak || !st || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) {
+        return;
+    }
+    if (clip_x0 < 0) clip_x0 = 0;
+    if (clip_y0 < 0) clip_y0 = 0;
+    if (clip_x1 > fb_w) clip_x1 = fb_w;
+    if (clip_y1 > fb_h) clip_y1 = fb_h;
+    if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1) {
+        return;
+    }
+
+    soa_cache_assets(pak);
+    uint32_t hero_id = g_asset_cache.player;
+    if (hero_id == SOA_INVALID_ASSET_ID) {
+        hero_id = g_asset_cache.basehuman;
+    }
+    if (hero_id == SOA_INVALID_ASSET_ID) {
+        return;
+    }
+
+    uint32_t equip[17];
+    soa_fill_hero_equip(pak, st, g_asset_cache.sword, g_asset_cache.bow,
+                        g_asset_cache.shield, g_asset_cache.armor, equip);
+
+    uint32_t asset_sz = 0;
+    const uint8_t *data = soa_pak_asset_ptr(pak, hero_id, &asset_sz);
+    if (!data || asset_sz < sizeof(SoaPoxHeader)) return;
+    const SoaPoxHeader *hero = (const SoaPoxHeader *)data;
+    if (hero->magic != 0x31584F50u) return;
+
+    uint16_t portrait_frame = 0;
+    uint32_t max_frames = hero->frame_count;
+    if (max_frames == 0 && hero->naked_asset_id != SOA_INVALID_ASSET_ID) {
+        const SoaPoxHeader *naked = soa_pox_hdr(pak, hero->naked_asset_id);
+        if (naked) max_frames = naked->frame_count;
+    }
+    uint64_t seq_off = (uint64_t)hero->action_lut_off + 5u * sizeof(SoaPoxAnimSeq);
+    if (seq_off + sizeof(SoaPoxAnimSeq) <= asset_sz) {
+        SoaPoxAnimSeq seq;
+        memcpy(&seq, data + seq_off, sizeof(seq));
+        if (seq.frame_count > 0 && (max_frames == 0 || seq.start_idx < max_frames)) {
+            portrait_frame = seq.start_idx;
+        }
+    }
+    int32_t img_w = (hero->image_width > 0) ? (int32_t)hero->image_width : 148;
+    int32_t img_h = (hero->image_height > 0) ? (int32_t)hero->image_height : 130;
+    int32_t screen_x = soa_clamp_i64((int64_t)center_x - img_w / 2, INT16_MIN, INT16_MAX);
+    int32_t screen_y = soa_clamp_i64((int64_t)center_y - img_h / 2, INT16_MIN, INT16_MAX);
+
+    uint16_t tint = st->player_tint ? st->player_tint : 0xFFFFu;
+    if (hero->naked_asset_id == SOA_INVALID_ASSET_ID && hero->frame_count > 0) {
+        soa_pox_blit_frame(pak, hero_id, portrait_frame, (int16_t)screen_x, (int16_t)screen_y,
+            tint, SOA_BLEND_OPAQUE, fb_rgb565, fb_w, fb_h,
+            clip_x0, clip_y0, clip_x1, clip_y1, NULL);
+    }
+    soa_pox_blit_character_layered(pak, hero_id, portrait_frame, (int16_t)screen_x, (int16_t)screen_y,
+        tint, SOA_BLEND_OPAQUE, equip,
+        fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, NULL);
+}
+
+static void soa_fill_rect_clipped_rgb565(
+    uint16_t *fb_rgb565,
+    int32_t fb_w,
+    int32_t fb_h,
+    int32_t clip_w,
+    int32_t clip_h,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h,
+    uint16_t color)
+{
+    if (!fb_rgb565 || fb_w <= 0 || fb_h <= 0 || clip_w <= 0 || clip_h <= 0 || w <= 0 || h <= 0) {
+        return;
+    }
+
+    int32_t max_w = clip_w < fb_w ? clip_w : fb_w;
+    int32_t max_h = clip_h < fb_h ? clip_h : fb_h;
+
+    int32_t x0 = x < 0 ? 0 : x;
+    int32_t y0 = y < 0 ? 0 : y;
+    int32_t x1 = (x + w) > max_w ? max_w : (x + w);
+    int32_t y1 = (y + h) > max_h ? max_h : (y + h);
+
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+
+    for (int32_t ry = y0; ry < y1; ++ry) {
+        uint16_t *row = fb_rgb565 + (size_t)ry * (size_t)fb_w;
+        for (int32_t rx = x0; rx < x1; ++rx) {
+            row[rx] = color;
+        }
+    }
+}
+
+static void soa_sort_render_items(SoaSortRenderItem *items, size_t count)
+{
+    static const size_t gaps[] = {701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u};
+    for (size_t gi = 0; gi < sizeof(gaps) / sizeof(gaps[0]); ++gi) {
+        size_t gap = gaps[gi];
+        for (size_t i = gap; i < count; ++i) {
+            SoaSortRenderItem key = items[i];
+            size_t j = i;
+            while (j >= gap && items[j - gap].world_y > key.world_y) {
+                items[j] = items[j - gap];
+                j -= gap;
+            }
+            items[j] = key;
+        }
+    }
+}
+
+static uint32_t soa_isqrt64(uint64_t n)
+{
+    uint64_t root = 0;
+    uint64_t bit = UINT64_C(1) << 62;
+    while (bit > n) bit >>= 2;
+    while (bit != 0) {
+        if (n >= root + bit) {
+            n -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint32_t)root;
+}
+
+static uint16_t soa_ambient_light(
+    int32_t wx, int32_t wy,
+    const SoaCoreState *st,
+    const SoaLvlHeader *lh)
+{
+    (void)wx;
+    (void)wy;
+    (void)st;
+    uint16_t ambient = lh->ambient_rgb565 ? lh->ambient_rgb565 : 0xFFFFu;
+    uint32_t amb_pct = (lh->ambient_intensity > 0 && lh->ambient_intensity <= 100u)
+        ? (uint32_t)lh->ambient_intensity : 85u;
+    if (amb_pct < 35u) amb_pct = 35u;
+    uint32_t r = ((ambient >> 11) & 31u) * amb_pct / 100u;
+    uint32_t g = ((ambient >> 5) & 63u) * amb_pct / 100u;
+    uint32_t b = (ambient & 31u) * amb_pct / 100u;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static uint16_t soa_static_light(int32_t wx, int32_t wy,
+    const SoaLvlLight *lights, uint16_t light_cnt)
+{
+    uint32_t r = 0, g = 0, b = 0;
+    for (uint16_t i = 0; i < light_cnt; ++i) {
+        const SoaLvlLight *l = &lights[i];
+        int64_t ldx = (int64_t)wx - l->x;
+        int64_t ldy = ((int64_t)wy - l->y) * 2;
+        int64_t rad = (int64_t)(l->radius > 16 ? l->radius : 100) * 3 / 2;
+        if (ldx <= -rad || ldx >= rad || ldy <= -rad || ldy >= rad) {
+            continue;
+        }
+        int64_t ldz = (int64_t)l->z;
+        if (ldz <= -rad || ldz >= rad) continue;
+        int64_t d2 = ldx * ldx + ldy * ldy + ldz * ldz;
+        uint32_t dist = soa_isqrt64((uint64_t)d2);
+        if (dist >= (uint32_t)rad) continue;
+        uint64_t atten = (uint64_t)((uint32_t)rad - dist) * (uint64_t)l->intensity;
+        uint64_t denom = (uint64_t)(uint32_t)rad * 150u;
+        uint32_t lr = (l->color_rgb565 >> 11) & 31u;
+        uint32_t lg = (l->color_rgb565 >> 5) & 63u;
+        uint32_t lb = l->color_rgb565 & 31u;
+        r += (uint32_t)(((uint64_t)lr * atten) / denom);
+        g += (uint32_t)(((uint64_t)lg * atten) / denom);
+        b += (uint32_t)(((uint64_t)lb * atten) / denom);
+        if (r > 31u) r = 31u;
+        if (g > 63u) g = 63u;
+        if (b > 31u) b = 31u;
+    }
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static uint16_t soa_add_light(uint16_t ambient, uint16_t light)
+{
+    uint32_t r = ((uint32_t)ambient >> 11) + ((uint32_t)light >> 11);
+    uint32_t g = (((uint32_t)ambient >> 5) & 63u) + (((uint32_t)light >> 5) & 63u);
+    uint32_t b = ((uint32_t)ambient & 31u) + ((uint32_t)light & 31u);
+    if (r > 31u) r = 31u;
+    if (g > 63u) g = 63u;
+    if (b > 31u) b = 31u;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static uint16_t soa_compute_world_light(int32_t wx, int32_t wy,
+    const SoaCoreState *st, const SoaLvlHeader *lh,
+    const SoaLvlLight *lights, uint16_t light_cnt)
+{
+    return soa_add_light(soa_ambient_light(wx, wy, st, lh),
+                         soa_static_light(wx, wy, lights, light_cnt));
+}
+
+static uint16_t soa_tile_light(int32_t col, int32_t row,
+    const SoaCoreState *st, const SoaLvlHeader *lh,
+    const SoaLvlLight *lights, uint16_t light_cnt)
+{
+    int32_t wx = col * 64 + 32, wy = row * 32 + 16;
+    if (g_map_cache.light_valid && col >= 0 && col < (int32_t)lh->width &&
+        row >= 0 && row < (int32_t)lh->height) {
+        return soa_add_light(soa_ambient_light(wx, wy, st, lh),
+            g_map_cache.static_light[(size_t)row * lh->width + (size_t)col]);
+    }
+    return soa_compute_world_light(wx, wy, st, lh, lights, light_cnt);
+}
+
+static void soa_cache_map(const SoaPakMapping *pak, uint32_t lvl_asset_id,
+    const SoaLvlHeader *lh, const SoaLvlDiagTile *diag_tiles, uint32_t diag_count,
+    const SoaLvlProp *props, const SoaLvlLight *lights, uint16_t light_cnt)
+{
+    if (g_map_cache.valid && g_map_cache.pak_base == pak->base &&
+        g_map_cache.lvl_asset_id == lvl_asset_id) return;
+    g_map_cache.pak_base = pak->base;
+    g_map_cache.lvl_asset_id = lvl_asset_id;
+    g_map_cache.valid = true;
+    g_map_cache.diag_valid = diag_tiles && diag_count <= 16384u &&
+        lh->width > 0 && lh->height <= 256u;
+    g_map_cache.prop_valid = props && lh->prop_count <= 4096u;
+    g_map_cache.light_valid = (uint32_t)lh->width * lh->height <= 16384u;
+    if (g_map_cache.diag_valid) {
+        memset(g_map_cache.diag_row_start, 0, sizeof(g_map_cache.diag_row_start));
+        for (uint32_t i = 0; i < diag_count; ++i) {
+            uint32_t row = soa_cache_row(diag_tiles[i].map_pos / lh->width);
+            ++g_map_cache.diag_row_start[row + 1u];
+        }
+        for (size_t r = 1; r <= 256u; ++r)
+            g_map_cache.diag_row_start[r] += g_map_cache.diag_row_start[r - 1u];
+        uint32_t cursor[256];
+        memcpy(cursor, g_map_cache.diag_row_start, sizeof(cursor));
+        for (uint32_t i = 0; i < diag_count; ++i) {
+            uint32_t row = soa_cache_row(diag_tiles[i].map_pos / lh->width);
+            g_map_cache.diag_order[cursor[row]++] = i;
+        }
+    }
+    if (g_map_cache.prop_valid) {
+        g_map_cache.max_prop_img_h = 0;
+        memset(g_map_cache.prop_row_start, 0, sizeof(g_map_cache.prop_row_start));
+        for (uint32_t i = 0; i < lh->prop_count; ++i) {
+            const SoaPoxHeader *ph = soa_pox_hdr(pak, props[i].asset_id);
+            if (ph && (int32_t)ph->image_height > g_map_cache.max_prop_img_h)
+                g_map_cache.max_prop_img_h = (int32_t)ph->image_height;
+            uint32_t row = soa_cache_row(((int64_t)props[i].y + 128) / 32);
+            ++g_map_cache.prop_row_start[row + 1u];
+        }
+        for (size_t r = 1; r <= 256u; ++r)
+            g_map_cache.prop_row_start[r] = (uint16_t)(g_map_cache.prop_row_start[r] +
+                g_map_cache.prop_row_start[r - 1u]);
+        uint16_t cursor[256];
+        memcpy(cursor, g_map_cache.prop_row_start, sizeof(cursor));
+        for (uint32_t i = 0; i < lh->prop_count; ++i) {
+            uint32_t row = soa_cache_row(((int64_t)props[i].y + 128) / 32);
+            g_map_cache.prop_order[cursor[row]++] = (uint16_t)i;
+        }
+    } else {
+        g_map_cache.max_prop_img_h = 0;
+    }
+    if (g_map_cache.light_valid) {
+        for (int32_t row = 0; row < (int32_t)lh->height; ++row) {
+            for (int32_t col = 0; col < (int32_t)lh->width; ++col) {
+                g_map_cache.static_light[(size_t)row * lh->width + (size_t)col] =
+                    soa_static_light(col * 64 + 32, row * 32 + 16, lights, light_cnt);
+            }
+        }
+    }
+}
+
+static bool soa_near(int32_t x, int32_t y, int32_t px, int32_t py,
+    int32_t radius, int64_t *distance)
+{
+    int64_t dx = (int64_t)x - px, dy = (int64_t)y - py;
+    if (dx <= -radius || dx >= radius || dy <= -radius || dy >= radius) return false;
+    int64_t d2 = dx * dx + dy * dy;
+    if (d2 >= (int64_t)radius * radius) return false;
+    if (distance) *distance = d2;
+    return true;
+}
+
+static void soa_interpolate(int32_t x, int32_t y, int32_t px, int32_t py,
+    float alpha, int32_t *out_x, int32_t *out_y)
+{
+    /* Differences are bounded by the caller; keep large world coordinates exact. */
+    *out_x = soa_clamp_i64((int64_t)px + (int32_t)((float)((int64_t)x - px) * alpha),
+                           INT32_MIN, INT32_MAX);
+    *out_y = soa_clamp_i64((int64_t)py + (int32_t)((float)((int64_t)y - py) * alpha),
+                           INT32_MIN, INT32_MAX);
+}
+
+static void soa_entity_position(uint32_t ent_idx, const SoaEntitySnap *e,
+    const SoaRenderView *view, int32_t *wx, int32_t *wy)
+{
+    *wx = e->x;
+    *wy = e->y;
+    if (view == NULL || !(view->interp_alpha >= 0.0f && view->interp_alpha < 1.0f) ||
+        view->prev_entities == NULL || view->entity_ids == NULL ||
+        view->prev_entity_ids == NULL || ent_idx >= view->entity_id_count) return;
+    uint32_t id = view->entity_ids[ent_idx];
+    if (id == 0u) return;
+    uint32_t prev_n = view->prev_entity_count < view->prev_entity_id_count ?
+        view->prev_entity_count : view->prev_entity_id_count;
+    for (uint32_t j = 0; j < prev_n; ++j) {
+        if (view->prev_entity_ids[j] == id) {
+            const SoaEntitySnap *prev = &view->prev_entities[j];
+            if (prev->kind == e->kind &&
+                soa_near(e->x, e->y, prev->x, prev->y, 64, NULL)) {
+                soa_interpolate(e->x, e->y, prev->x, prev->y,
+                    view->interp_alpha, wx, wy);
+            }
+            return;
+        }
+    }
+}
+
+static uint16_t soa_flash_tint(const SoaRenderView *view, int32_t wx, int32_t wy,
+    uint16_t tint)
+{
+    if (view && view->flashes) {
+        for (uint32_t i = 0; i < view->flash_count; ++i) {
+            const SoaHitFlash *f = &view->flashes[i];
+            if (view->now_ms < f->until_ms &&
+                soa_near(wx, wy, f->world_x, f->world_y, 20, NULL)) return f->flash_rgb565;
+        }
+    }
+    return tint;
+}
+
+/* Font cells are 8x16; count UTF-8 codepoints, including German umlauts. */
+static void draw_clipped_label(uint16_t *fb, int32_t fb_w, int32_t fb_h,
+    int32_t vp_w, int32_t vp_h, int64_t center_x, int64_t top_y,
+    const char *text, uint16_t color, uint16_t border)
+{
+    int32_t cells = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if ((*p & 0xC0u) != 0x80u) ++cells;
+        if (cells > 32) return;
+    }
+    int32_t width = cells * 8 + 6;
+    int64_t left = center_x - width / 2;
+    if (left < 0 || top_y < 0 || left + width > vp_w || top_y + 20 > vp_h ||
+        left + width > fb_w || top_y + 20 > fb_h) return;
+    int32_t x = (int32_t)left, y = (int32_t)top_y;
+    soa_draw_box_border_rgb565(fb, fb_w, fb_h, x, y, width, 20, 0x1082u, border);
+    soa_sdl_draw_utf8(fb, fb_w, fb_h, x + 3, y + 2, text, color, 0x1082u);
+}
+
+static void soa_draw_diamond(uint16_t *fb, int32_t fb_w, int32_t fb_h,
+    int32_t vp_w, int32_t vp_h, int64_t x, int64_t y, int32_t radius, uint16_t color)
+{
+    if (radius <= 0 || x + radius < 0 || x - radius >= vp_w ||
+        y + radius < 0 || y - radius >= vp_h) return;
+    for (int32_t dx = -radius; dx <= radius; ++dx) {
+        int32_t magnitude = dx < 0 ? -dx : dx;
+        int32_t dy = (radius - magnitude) / 2;
+        int64_t px = x + dx, py0 = y - dy, py1 = y + dy;
+        if (px < 0 || px >= vp_w) continue;
+        if (py0 >= 0 && py0 < vp_h)
+            soa_fill_rect_clipped_rgb565(fb, fb_w, fb_h, vp_w, vp_h,
+                (int32_t)px, (int32_t)py0, 1, 1, color);
+        if (py1 >= 0 && py1 < vp_h)
+            soa_fill_rect_clipped_rgb565(fb, fb_w, fb_h, vp_w, vp_h,
+                (int32_t)px, (int32_t)py1, 1, 1, color);
+    }
+}
+
+static void soa_minimap_marker(uint16_t *fb, int32_t fb_w, int32_t fb_h,
+    int32_t mx, int32_t my, int32_t map_w, int32_t map_h,
+    int32_t wx, int32_t wy, uint16_t color)
+{
+    int32_t x = mx + 1 + soa_clamp_i64((int64_t)wx * 110 / ((int64_t)map_w * 64), 0, 109);
+    int32_t y = my + 1 + soa_clamp_i64((int64_t)wy * 82 / ((int64_t)map_h * 32), 0, 81);
+    /* Keep every pixel of the 3x3 marker within the inner rectangle. */
+    int32_t x0 = x > mx + 1 ? x - 1 : x;
+    int32_t y0 = y > my + 1 ? y - 1 : y;
+    int32_t x1 = x < mx + 110 ? x + 1 : x;
+    int32_t y1 = y < my + 82 ? y + 1 : y;
+    soa_fill_rect_rgb565(fb, fb_w, fb_h, x0, y0, x1 - x0 + 1, y1 - y0 + 1, color);
+}
+
+static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState *st,
+    const SoaEntitySnap *entities, uint32_t entity_count,
+    const uint8_t *lvl_data, uint32_t lvl_sz, const SoaLvlHeader *lh,
+    const SoaLvlTrigger *triggers, int32_t hero_x, int32_t hero_y,
+    int32_t cam_x, int32_t cam_y, uint16_t *fb, int32_t fb_w, int32_t fb_h,
+    int32_t vp_w, int32_t vp_h)
+{
+    if (!view) return;
+    const char *loot = st->lang == 1 ? "Beute" : "Loot";
+    const char *hover_label = NULL;
+    int64_t hover_sx = 0, hover_sy = 0;
+    uint16_t hover_color = 0x07FFu;
+    int64_t closest = 36 * 36;
+    if (entities && (view->show_hover || view->show_loot_labels)) {
+        for (uint32_t i = 0; i < entity_count; ++i) {
+            const SoaEntitySnap *e = &entities[i];
+            if (e->kind < 2 || e->kind > 5) continue;
+            int32_t wx, wy;
+            soa_entity_position((uint32_t)i, e, view, &wx, &wy);
+            int64_t sx = (int64_t)wx - cam_x, sy = (int64_t)wy - cam_y;
+            if (sx < 0 || sx >= vp_w || sy < 0 || sy >= vp_h) continue;
+            if (e->kind == 5 && view->show_loot_labels) {
+                draw_clipped_label(fb, fb_w, fb_h, vp_w, vp_h, sx, sy - 38,
+                    loot, 0xFFE0u, e->is_champion ? 0xFFE0u : 0x7BEFu);
+            }
+            int64_t d2;
+            if (!view->show_hover || !soa_near(wx, wy, view->hover_world_x,
+                view->hover_world_y, 36, &d2) || d2 >= closest) continue;
+            closest = d2;
+            hover_sx = sx;
+            hover_sy = sy;
+            hover_color = (uint16_t)((e->kind == 3 || e->kind == 5) ? 0xFFE0u : 0x07FFu);
+            if (e->kind == 3) hover_label = e->is_champion ? "Champion" : (st->lang == 1 ? "Feind" : "Enemy");
+            else if (e->kind == 5) hover_label = loot;
+            else hover_label = "NPC";
+        }
+    }
+    if (view->show_hover && triggers) {
+        for (uint32_t i = 0; i < lh->trigger_count; ++i) {
+            const SoaLvlTrigger *t = &triggers[i];
+            if (t->kind != 1 && t->kind != 2) continue;
+            int32_t x0 = (int32_t)t->tile_x0 * 64;
+            int32_t x1 = (int32_t)t->tile_x1 * 64 + 63;
+            int32_t y0 = (int32_t)t->tile_y0 * 32;
+            int32_t y1 = (int32_t)t->tile_y1 * 32 + 31;
+            if (x1 < x0 || y1 < y0) continue;
+            int32_t wx = soa_clamp_i64(view->hover_world_x, x0, x1);
+            int32_t wy = soa_clamp_i64(view->hover_world_y, y0, y1);
+            int64_t sx = (int64_t)wx - cam_x, sy = (int64_t)wy - cam_y, d2;
+            if (sx < 0 || sx >= vp_w || sy < 0 || sy >= vp_h ||
+                !soa_near(wx, wy, view->hover_world_x, view->hover_world_y, 36, &d2) ||
+                d2 >= closest) continue;
+            closest = d2;
+            hover_sx = sx;
+            hover_sy = sy;
+            hover_color = 0x07FFu;
+            hover_label = st->lang == 1 ? "T\xC3\xBCr" : "Door";
+        }
+    }
+    if (hover_label) {
+        soa_draw_diamond(fb, fb_w, fb_h, vp_w, vp_h, hover_sx, hover_sy, 15, hover_color);
+        draw_clipped_label(fb, fb_w, fb_h, vp_w, vp_h, hover_sx, hover_sy - 62,
+            hover_label, hover_color, hover_color);
+    }
+    if (view->fx_items) {
+        static const uint16_t colors[] = {0xFFFFu, 0xFFE0u, 0xF800u, 0x07E0u, 0x07FFu};
+        for (uint32_t i = 0; i < view->fx_count; ++i) {
+            const SoaFloatingText *fx = &view->fx_items[i];
+            uint32_t elapsed = view->now_ms - fx->start_ms;
+            if (!fx->active || elapsed >= 750u || fx->kind >= 5u) continue;
+            char text[24];
+            int value = (int)fx->value;
+            if (value < 0) value = -value;
+            if (fx->kind == 4) {
+                (void)snprintf(text, sizeof(text), "+Gold");
+            } else if (fx->kind == 1) {
+                (void)snprintf(text, sizeof(text), "*%d!", value);
+            } else {
+                (void)snprintf(text, sizeof(text), "%c%d", fx->kind == 3 ? '+' : '-', value);
+            }
+            draw_clipped_label(fb, fb_w, fb_h, vp_w, vp_h,
+                (int64_t)fx->world_x - cam_x,
+                (int64_t)fx->world_y - cam_y - 40 - (int64_t)(elapsed / 28u),
+                text, colors[fx->kind], 0x2104u);
+        }
+    }
+    if (view->show_minimap && vp_w >= 260 && vp_h >= 180 && lh->width > 0 && lh->height > 0) {
+        int32_t hud_w = (fb_w >= 800 && vp_w > fb_w - 117) ? (fb_w - 117) : vp_w;
+        int32_t mx = hud_w - 122, my = 10;
+        int32_t map_w = (int32_t)lh->width, map_h = (int32_t)lh->height;
+        const uint8_t *collision = NULL;
+        if (lh->collision_off > 0 && (uint64_t)lh->collision_off +
+            (uint64_t)lh->width * lh->height <= lvl_sz) collision = lvl_data + lh->collision_off;
+        soa_draw_box_border_rgb565(fb, fb_w, fb_h, mx, my, 112, 84, 0x1082u, 0xBDF7u);
+        for (int32_t y = 0; y < 82; ++y) {
+            size_t row = (size_t)y * (size_t)map_h / 82u;
+            for (int32_t x = 0; x < 110; ++x) {
+                size_t col = (size_t)x * (size_t)map_w / 110u;
+                uint16_t color = (uint16_t)(collision && collision[row * (size_t)map_w + col] != 0
+                    ? 0x39E7u : 0x1082u);
+                fb[(size_t)(my + 1 + y) * (size_t)fb_w + (size_t)(mx + 1 + x)] = color;
+            }
+        }
+        if (triggers) {
+            for (uint32_t i = 0; i < lh->trigger_count; ++i) {
+                const SoaLvlTrigger *t = &triggers[i];
+                if (t->kind == 1) soa_minimap_marker(fb, fb_w, fb_h, mx, my, map_w, map_h,
+                    ((int32_t)t->tile_x0 + t->tile_x1 + 1) * 32,
+                    ((int32_t)t->tile_y0 + t->tile_y1 + 1) * 16, 0x07FFu);
+            }
+        }
+        if (entities) {
+            for (uint32_t i = 0; i < entity_count; ++i) {
+                const SoaEntitySnap *e = &entities[i];
+                if (e->kind != 2 && e->kind != 3 && e->kind != 4) continue;
+                int32_t wx, wy;
+                soa_entity_position((uint32_t)i, e, view, &wx, &wy);
+                soa_minimap_marker(fb, fb_w, fb_h, mx, my, map_w, map_h, wx, wy,
+                    (uint16_t)(e->kind == 3 ? 0xF800u : 0x07E0u));
+            }
+        }
+        soa_minimap_marker(fb, fb_w, fb_h, mx, my, map_w, map_h, hero_x, hero_y, 0xFFE0u);
+    }
+    if (view->fade_alpha > 0) {
+        uint32_t scale = 255u - view->fade_alpha;
+        for (int32_t y = 0; y < vp_h; ++y) {
+            uint16_t *row = fb + (size_t)y * (size_t)fb_w;
+            for (int32_t x = 0; x < vp_w; ++x) {
+                uint32_t px = row[x];
+                uint32_t r = ((px >> 11) & 31u) * scale / 255u;
+                uint32_t g = ((px >> 5) & 63u) * scale / 255u;
+                uint32_t b = (px & 31u) * scale / 255u;
+                row[x] = (uint16_t)((r << 11) | (g << 5) | b);
+            }
+        }
+    }
+}
+
+void soa_lvl_render_world_ex(
+    const SoaPakMapping *pak,
+    const SoaCoreState *st,
+    const SoaEntitySnap *entities,
+    uint32_t entity_count,
+    uint32_t sword_pox_id,
+    uint32_t bow_pox_id,
+    uint32_t shield_pox_id,
+    uint32_t armor_pox_id,
+    void *scratch_mem,
+    size_t scratch_bytes,
+    uint16_t *fb_rgb565,
+    int32_t fb_w,
+    int32_t fb_h,
+    int32_t vp_w,
+    int32_t vp_h,
+    const SoaRenderView *view)
+{
+    if (!fb_rgb565 || fb_w <= 0 || fb_h <= 0 || vp_w <= 0 || vp_h <= 0) {
+        return;
+    }
+
+    if (vp_w > fb_w) vp_w = fb_w;
+    if (vp_h > fb_h) vp_h = fb_h;
+
+    for (int32_t y = 0; y < vp_h; ++y) {
+        memset(fb_rgb565 + (size_t)y * (size_t)fb_w, 0, (size_t)vp_w * sizeof(uint16_t));
+    }
+
+    if (!pak || !st) {
+        return;
+    }
+
+    soa_cache_assets(pak);
+    int32_t cam_x = soa_clamp_i64((int64_t)st->player_x - vp_w / 2, INT32_MIN, INT32_MAX);
+    int32_t cam_y = soa_clamp_i64((int64_t)st->player_y - vp_h / 2, INT32_MIN, INT32_MAX);
+    if (view && view->has_cam_override) {
+        cam_x = view->cam_x;
+        cam_y = view->cam_y;
+    }
+    int32_t hero_x = st->player_x, hero_y = st->player_y;
+    if (view && view->interp_alpha >= 0.0f && view->interp_alpha < 1.0f &&
+        view->prev_entities != NULL &&
+        (int64_t)hero_x - view->prev_player_x > -64 &&
+        (int64_t)hero_x - view->prev_player_x < 64 &&
+        (int64_t)hero_y - view->prev_player_y > -64 &&
+        (int64_t)hero_y - view->prev_player_y < 64) {
+        soa_interpolate(hero_x, hero_y, view->prev_player_x, view->prev_player_y,
+                        view->interp_alpha, &hero_x, &hero_y);
+    }
+
+    uint32_t lvl_sz = 0;
+    const uint8_t *lvl_data = soa_pak_asset_ptr(pak, st->lvl_asset_id, &lvl_sz);
+    if (!lvl_data || lvl_sz < sizeof(SoaLvlHeader)) {
+        return;
+    }
+
+    const SoaLvlHeader *lh = (const SoaLvlHeader *)lvl_data;
+    if (lh->magic != 0x314C564Cu) {
+        return;
+    }
+
+    const SoaLvlLight *lights = NULL;
+    uint16_t light_cnt = 0;
+    if (lh->lights_off > 0 && lh->lights_off <= lvl_sz) {
+        size_t available = (lvl_sz - lh->lights_off) / sizeof(SoaLvlLight);
+        light_cnt = lh->light_count > 256u ? 256u : lh->light_count;
+        if (light_cnt > available) light_cnt = (uint16_t)available;
+        lights = (const SoaLvlLight *)(lvl_data + lh->lights_off);
+    }
+    int32_t map_w = (int32_t)lh->width;
+    int32_t map_h = (int32_t)lh->height;
+    uint32_t ref_cnt = (uint32_t)lh->rect_tile_count;
+
+    const SoaLvlTileRef *tile_refs = NULL;
+    if (ref_cnt > 0 && lh->tile_assets_off > 0 &&
+        (size_t)lh->tile_assets_off + (size_t)ref_cnt * sizeof(SoaLvlTileRef) <= lvl_sz) {
+        tile_refs = (const SoaLvlTileRef *)(lvl_data + lh->tile_assets_off);
+    }
+
+    const SoaLvlDiagHeader *dh = NULL;
+    const SoaLvlDiagTile *diag_tiles = NULL;
+    uint32_t diag_count = 0;
+    if ((lh->map_flags & SOA_LVL_FLAG_HAS_DIAG_TILES) != 0 &&
+        lh->layer1_off > 0 &&
+        (size_t)lh->layer1_off + sizeof(SoaLvlDiagHeader) <= lvl_sz) {
+        dh = (const SoaLvlDiagHeader *)(lvl_data + lh->layer1_off);
+        if ((size_t)lh->layer1_off + sizeof(SoaLvlDiagHeader) + (size_t)dh->diag_count * sizeof(SoaLvlDiagTile) <= lvl_sz) {
+            diag_count = dh->diag_count;
+            diag_tiles = (const SoaLvlDiagTile *)(lvl_data + lh->layer1_off + sizeof(SoaLvlDiagHeader));
+        }
+    }
+
+    const SoaLvlProp *props = NULL;
+    if (lh->prop_count > 0 && lh->props_off > 0 &&
+        (uint64_t)lh->props_off + (uint64_t)lh->prop_count * sizeof(*props) <= lvl_sz) {
+        props = (const SoaLvlProp *)(lvl_data + lh->props_off);
+    }
+    soa_cache_map(pak, st->lvl_asset_id, lh, diag_tiles, diag_count, props, lights, light_cnt);
+    uint32_t allblack_id = g_asset_cache.allblack_id;
+
+    /* 1. Render visible layer0 tiles */
+    if (tile_refs && map_w > 0 && map_h > 0 && lh->layer0_off > 0 &&
+        (size_t)lh->layer0_off + (size_t)map_w * (size_t)map_h * sizeof(uint16_t) <= lvl_sz) {
+        const uint16_t *layer0 = (const uint16_t *)(lvl_data + lh->layer0_off);
+
+        int32_t col_min = (int32_t)(((int64_t)cam_x - 64) / 64);
+        int32_t col_max = (int32_t)(((int64_t)cam_x + vp_w + 64) / 64);
+        int32_t row_min = (int32_t)(((int64_t)cam_y - 64) / 32);
+        int32_t row_max = (int32_t)(((int64_t)cam_y + vp_h + 64) / 32);
+
+        if (col_min < 0) col_min = 0;
+        if (row_min < 0) row_min = 0;
+        if (col_max >= map_w) col_max = map_w - 1;
+        if (row_max >= map_h) row_max = map_h - 1;
+
+        for (int32_t row = row_min; row <= row_max; ++row) {
+            for (int32_t col = col_min; col <= col_max; ++col) {
+                uint16_t tidx = layer0[(size_t)row * (size_t)map_w + (size_t)col];
+                if (tidx == 0xFFFFu || tidx >= ref_cnt) {
+                    continue;
+                }
+                if (diag_count > 0 && tidx == 0) {
+                    continue;
+                }
+                uint32_t aid = tile_refs[tidx].asset_id;
+                if (aid == SOA_INVALID_ASSET_ID) {
+                    continue;
+                }
+                if (diag_count > 0 && aid == allblack_id) {
+                    continue;
+                }
+
+                int64_t sx = (int64_t)col * 64 - cam_x;
+                int64_t sy = (int64_t)row * 32 - cam_y;
+                if (sx < -256 || sx > (int64_t)vp_w + 256 ||
+                    sy < -256 || sy > (int64_t)vp_h + 256) {
+                    continue;
+                }
+
+                soa_pox_blit_frame(
+                    pak,
+                    aid,
+                    tile_refs[tidx].frame_idx,
+                    (int16_t)sx,
+                    (int16_t)sy,
+                    soa_tile_light(col, row, st, lh, lights, light_cnt),
+                    SOA_BLEND_OPAQUE,
+                    fb_rgb565,
+                    fb_w,
+                    fb_h,
+                    0,
+                    0,
+                    vp_w,
+                    vp_h,
+                    NULL);
+            }
+        }
+    }
+
+    /* 2. Render visible 4xDiamond tiles */
+    if (tile_refs && diag_tiles && diag_count > 0 && map_w > 0) {
+        uint32_t begin = 0, end = diag_count;
+        if (g_map_cache.diag_valid) {
+            uint32_t row_min = soa_cache_row(((int64_t)cam_y - 64) / 32);
+            uint32_t row_max = soa_cache_row(((int64_t)cam_y + vp_h + 64) / 32);
+            begin = g_map_cache.diag_row_start[row_min];
+            end = g_map_cache.diag_row_start[row_max + 1u];
+        }
+        for (uint32_t di = begin; di < end; ++di) {
+            uint32_t i = g_map_cache.diag_valid ? g_map_cache.diag_order[di] : di;
+            const SoaLvlDiagTile *dt = &diag_tiles[i];
+            if ((uint64_t)dt->map_pos >= (uint64_t)(uint32_t)map_w * (uint32_t)map_h) continue;
+            if (dt->tile_ref_idx >= ref_cnt) {
+                continue;
+            }
+            uint32_t aid = tile_refs[dt->tile_ref_idx].asset_id;
+            if (aid == SOA_INVALID_ASSET_ID) {
+                continue;
+            }
+
+            int32_t col = (int32_t)(dt->map_pos % (uint32_t)map_w);
+            int32_t row = (int32_t)(dt->map_pos / (uint32_t)map_w);
+            int64_t x0 = (int64_t)col * 64 - cam_x;
+            int64_t y0 = (int64_t)row * 32 - cam_y;
+
+            if (x0 + 96 < 0 || x0 - 64 >= vp_w || y0 + 64 < 0 || y0 - 32 >= vp_h) {
+                continue;
+            }
+
+            int64_t bx = x0;
+            int64_t by = y0;
+            int64_t cx0 = x0;
+            int64_t cy0 = y0;
+            int64_t cx1 = x0 + 64;
+            int64_t cy1 = y0 + 32;
+
+            switch (dt->quadrant) {
+                case 0:
+                    bx = x0;
+                    by = y0;
+                    cx0 = x0;
+                    cy0 = y0;
+                    cx1 = x0 + 64;
+                    cy1 = y0 + 32;
+                    break;
+                case 2:
+                    bx = x0;
+                    by = y0 - 16;
+                    cx0 = x0;
+                    cy0 = y0;
+                    cx1 = x0 + 64;
+                    cy1 = y0 + 16;
+                    break;
+                case 1:
+                    bx = x0 + 32;
+                    by = y0;
+                    cx0 = x0 + 32;
+                    cy0 = y0;
+                    cx1 = x0 + 64;
+                    cy1 = y0 + 32;
+                    break;
+                case 4:
+                    bx = x0;
+                    by = y0 + 16;
+                    cx0 = x0;
+                    cy0 = y0 + 16;
+                    cx1 = x0 + 64;
+                    cy1 = y0 + 32;
+                    break;
+                case 3:
+                    bx = x0 - 32;
+                    by = y0;
+                    cx0 = x0;
+                    cy0 = y0;
+                    cx1 = x0 + 32;
+                    cy1 = y0 + 32;
+                    break;
+                default:
+                    continue;
+            }
+
+            if (cx0 < 0) cx0 = 0;
+            if (cy0 < 0) cy0 = 0;
+            if (cx1 > vp_w) cx1 = vp_w;
+            if (cy1 > vp_h) cy1 = vp_h;
+
+            if (cx0 >= cx1 || cy0 >= cy1) {
+                continue;
+            }
+
+            soa_pox_blit_frame(
+                pak,
+                aid,
+                (uint16_t)dt->frame_idx,
+                (int16_t)bx,
+                (int16_t)by,
+                soa_tile_light(col, row, st, lh, lights, light_cnt),
+                SOA_BLEND_OPAQUE,
+                fb_rgb565,
+                fb_w,
+                fb_h,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+                NULL);
+        }
+    }
+
+    if (view && view->click_ms > 0) {
+        uint32_t elapsed = view->now_ms - view->click_ms;
+        if (elapsed < 420u) {
+            int32_t radius = 12 - (int32_t)(elapsed / 40u);
+            soa_draw_diamond(fb_rgb565, fb_w, fb_h, vp_w, vp_h,
+                (int64_t)view->click_world_x - cam_x,
+                (int64_t)view->click_world_y - cam_y, radius, 0xFFE0u);
+        }
+    }
+
+    /* 3. Populate & sort render items in scratch_mem */
+    size_t max_items = 0;
+    if (scratch_mem && scratch_bytes >= sizeof(SoaSortRenderItem)) {
+        max_items = scratch_bytes / sizeof(SoaSortRenderItem);
+        if (max_items > 2048u) {
+            max_items = 2048u;
+        }
+    }
+    SoaSortRenderItem *items = (SoaSortRenderItem *)scratch_mem;
+    size_t item_count = 0;
+    uint64_t door_mask = soa_core_get_door_mask();
+    const SoaLvlTrigger *triggers = NULL;
+    if (lh->triggers_off > 0 &&
+        (uint64_t)lh->triggers_off + (uint64_t)lh->trigger_count * sizeof(*triggers) <= lvl_sz) {
+        triggers = (const SoaLvlTrigger *)(lvl_data + lh->triggers_off);
+    }
+
+    /* Visible props */
+    if (props) {
+        uint32_t begin = 0, end = lh->prop_count;
+        if (g_map_cache.prop_valid) {
+            /* Buckets include the +128 anchor bias; pad visible rows by four
+             * on either side in addition to the existing sprite cull margin. */
+            uint32_t row_min = soa_cache_row(((int64_t)cam_y - 192 + 128) / 32 - 4);
+            int64_t bot_pad = (int64_t)g_map_cache.max_prop_img_h + 192;
+            uint32_t row_max = soa_cache_row(((int64_t)cam_y + vp_h + bot_pad + 128) / 32 + 4);
+            begin = g_map_cache.prop_row_start[row_min];
+            end = g_map_cache.prop_row_start[row_max + 1u];
+        }
+        for (uint32_t pi = begin; pi < end && item_count < max_items; ++pi) {
+            uint32_t i = g_map_cache.prop_valid ? g_map_cache.prop_order[pi] : pi;
+            const SoaLvlProp *p = &props[i];
+            if (p->asset_id == SOA_INVALID_ASSET_ID) {
+                continue;
+            }
+            bool open_door = false;
+            if ((p->flags & 1u) != 0 && triggers) {
+                int32_t tx = p->x / 64, ty = p->y / 32;
+                for (uint32_t ti = 0; ti < lh->trigger_count && ti < 64u; ++ti) {
+                    const SoaLvlTrigger *trig = &triggers[ti];
+                    if (trig->kind == 2 && ((door_mask >> ti) & 1ull) != 0 &&
+                        tx >= (int64_t)trig->tile_x0 - 1 && tx <= (int64_t)trig->tile_x1 + 1 &&
+                        ty >= (int64_t)trig->tile_y0 - 1 && ty <= (int64_t)trig->tile_y1 + 1) {
+                        open_door = true;
+                        break;
+                    }
+                }
+            }
+            if (open_door) continue;
+            const SoaPoxHeader *ph = soa_pox_hdr(pak, p->asset_id);
+            int32_t img_w = (ph && ph->image_width > 0) ? (int32_t)ph->image_width : 0;
+            int32_t img_h = (ph && ph->image_height > 0) ? (int32_t)ph->image_height : 0;
+            int32_t sx = soa_clamp_i64((int64_t)p->x - cam_x, INT32_MIN, INT32_MAX);
+            /* .lvl prop y is already elevated by z in screen space. */
+            /* Keep screen_y = p->y - img_h - cam_y; depth adds z back. */
+            /* This matches SoAOS Animation.pas / Loader.pas semantics. */
+            int32_t sy = soa_clamp_i64((int64_t)p->y - img_h - cam_y, INT32_MIN, INT32_MAX);
+            if ((int64_t)sx + img_w <= -192 || sx >= (int64_t)vp_w + 192 ||
+                (int64_t)sy + img_h <= -192 || sy >= (int64_t)vp_h + 192) {
+                continue;
+            }
+            int32_t anchor = img_h;
+            if (ph && (ph->kind == SOA_POX_SP || ph->kind == SOA_POX_DS || ph->kind == SOA_POX_LC)) {
+                int32_t cx, cy;
+                soa_pox_center(pak, ph, &cx, &cy);
+                anchor = cy;
+            } else if (ph && ph->collision_height > 0) {
+                anchor = (int32_t)ph->collision_height;
+            }
+            int32_t world_y = soa_clamp_i64(
+                (int64_t)p->y + p->z - img_h + anchor + p->depth_anchor,
+                INT32_MIN, INT32_MAX);
+            items[item_count++] = (SoaSortRenderItem){
+                .world_y = world_y,
+                .screen_x = (int16_t)soa_clamp_i64(sx, INT16_MIN, INT16_MAX),
+                .screen_y = (int16_t)soa_clamp_i64(sy, INT16_MIN, INT16_MAX),
+                .asset_id = p->asset_id,
+                .frame_idx = p->frame_idx,
+                .tint_rgb565 = soa_compute_world_light(
+                    soa_clamp_i64((int64_t)p->x + img_w / 2, INT32_MIN, INT32_MAX),
+                    p->y, st, lh, lights, light_cnt),
+                .kind = 0,
+                .is_champ = 0,
+                .hp_pct = 0
+            };
+        }
+    }
+
+    /* Hero */
+    if (item_count < max_items) {
+        uint32_t hero_asset_id = SOA_INVALID_ASSET_ID;
+        if (entities) {
+            for (uint32_t i = 0; i < entity_count; ++i) {
+                if (entities[i].kind == 1 && entities[i].asset_id != SOA_INVALID_ASSET_ID) {
+                    hero_asset_id = entities[i].asset_id;
+                    break;
+                }
+            }
+        }
+        if (hero_asset_id == SOA_INVALID_ASSET_ID) {
+            hero_asset_id = g_asset_cache.player;
+        }
+        if (hero_asset_id == SOA_INVALID_ASSET_ID) {
+            hero_asset_id = g_asset_cache.basehuman;
+        }
+
+        const SoaPoxHeader *ph = soa_pox_hdr(pak, hero_asset_id);
+        int32_t hcx = 70, hcy = 101;
+        if (hero_asset_id != SOA_INVALID_ASSET_ID) {
+            soa_pox_center(pak, ph, &hcx, &hcy);
+        }
+        int32_t hsx = soa_clamp_i64((int64_t)hero_x - hcx - cam_x, INT16_MIN, INT16_MAX);
+        int32_t hsy = soa_clamp_i64((int64_t)hero_y - hcy - cam_y, INT16_MIN, INT16_MAX);
+        uint16_t hero_tint = (st->player_tint != 0 && st->player_tint != 0xFFFFu)
+            ? st->player_tint : soa_compute_world_light(hero_x, hero_y, st, lh, lights, light_cnt);
+
+        items[item_count++] = (SoaSortRenderItem){
+            .world_y = hero_y,
+            .screen_x = (int16_t)hsx,
+            .screen_y = (int16_t)hsy,
+            .asset_id = hero_asset_id,
+            .frame_idx = st->player_frame,
+            .tint_rgb565 = soa_flash_tint(view, hero_x, hero_y, hero_tint),
+            .kind = 1,
+            .is_champ = 0,
+            .hp_pct = 100
+        };
+    }
+
+    /* Other visible entities */
+    if (entities) {
+        for (uint32_t i = 0; i < entity_count && item_count < max_items; ++i) {
+            const SoaEntitySnap *e = &entities[i];
+            if (e->kind == 0 || e->kind == 1 ||
+                (e->asset_id == SOA_INVALID_ASSET_ID && e->kind != 4 && e->kind != 5 && e->kind != 6)) {
+                continue;
+            }
+            int32_t wx, wy;
+            soa_entity_position((uint32_t)i, e, view, &wx, &wy);
+            int32_t sx = soa_clamp_i64((int64_t)wx - cam_x, INT32_MIN, INT32_MAX);
+            int32_t sy = soa_clamp_i64((int64_t)wy - cam_y, INT32_MIN, INT32_MAX);
+            if (sx < -256 || sx > (int64_t)vp_w + 256 ||
+                sy < -256 || sy > (int64_t)vp_h + 256) {
+                continue;
+            }
+            uint8_t ikind = (uint8_t)(e->kind == 6 ? 5 :
+                ((e->kind == 4 || e->kind == 5) && e->asset_id == SOA_INVALID_ASSET_ID ? 4 : 2));
+            const SoaPoxHeader *ph = soa_pox_hdr(pak, e->asset_id);
+            if (ikind == 2 && ph) {
+                int32_t ecx, ecy;
+                soa_pox_center(pak, ph, &ecx, &ecy);
+                sx = soa_clamp_i64((int64_t)wx - ecx - cam_x, INT16_MIN, INT16_MAX);
+                sy = soa_clamp_i64((int64_t)wy - ecy - cam_y, INT16_MIN, INT16_MAX);
+            }
+
+            uint16_t hp_pct = 0;
+            if (e->kind == 3 && e->max_hp > 0) {
+                int32_t cur_hp = e->hp < 0 ? 0 : (e->hp > e->max_hp ? e->max_hp : e->hp);
+                hp_pct = (uint16_t)(((int64_t)cur_hp * 100) / e->max_hp);
+                if (hp_pct == 0 && cur_hp > 0) {
+                    hp_pct = 1;
+                }
+            }
+
+            items[item_count++] = (SoaSortRenderItem){
+                .world_y = wy,
+                .screen_x = (int16_t)sx,
+                .screen_y = (int16_t)sy,
+                .asset_id = e->asset_id,
+                .frame_idx = e->frame_idx,
+                .tint_rgb565 = soa_flash_tint(view, wx, wy,
+                    (e->kind != 6 && (e->tint_rgb565 == 0 || e->tint_rgb565 == 0xFFFFu))
+                    ? soa_compute_world_light(wx, wy, st, lh, lights, light_cnt)
+                    : e->tint_rgb565),
+                .kind = ikind,
+                .is_champ = e->is_champion,
+                .hp_pct = (uint16_t)((e->kind == 3 && e->max_hp > 0) ? (hp_pct | 0x8000u) : 0u)
+            };
+        }
+    }
+
+    soa_sort_render_items(items, item_count);
+
+    uint32_t hero_equip[17];
+    soa_fill_hero_equip(pak, st, sword_pox_id, bow_pox_id, shield_pox_id,
+                       armor_pox_id, hero_equip);
+    uint32_t comp_equip[17];
+    for (int i = 0; i < 17; ++i) {
+        comp_equip[i] = SOA_INVALID_ASSET_ID;
+    }
+
+    comp_equip[0] = g_asset_cache.pants;
+    comp_equip[1] = g_asset_cache.comp_boots;
+    comp_equip[3] = g_asset_cache.comp_tunic;
+    comp_equip[10] = g_asset_cache.comp_hair;
+    comp_equip[12] = bow_pox_id;
+
+    /* 4. Draw sorted items */
+    for (size_t i = 0; i < item_count; ++i) {
+        const SoaSortRenderItem *it = &items[i];
+        if (it->kind == 4 || it->kind == 5) {
+            int32_t x = it->screen_x, y = it->screen_y;
+            if (it->kind == 4) {
+                uint16_t chest_tint = soa_flash_tint(view,
+                    soa_clamp_i64((int64_t)x + cam_x, INT32_MIN, INT32_MAX),
+                    soa_clamp_i64((int64_t)y + cam_y, INT32_MIN, INT32_MAX), 0xB4A4u);
+                soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, x - 9, y - 14, 18, 13, 0x2104u);
+                soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, x - 8, y - 13, 16, 11, chest_tint);
+                soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, x - 8, y - 9, 16, 1, 0x4204u);
+                soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, x - 2, y - 10, 4, 4, 0xFFE8u);
+            } else {
+                static const uint16_t colors[3] = { 0x07FFu, 0xFD20u, 0xFEA0u };
+                uint16_t col = (it->tint_rgb565 != 0 && it->tint_rgb565 != 0xFFFFu)
+                    ? it->tint_rgb565 : colors[it->frame_idx % 3u];
+                uint16_t glow = (uint16_t)((col >> 2) & 0x39E7u);
+                soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, x - 6, y - 9, 12, 7, glow);
+                soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, x - 4, y - 11, 8, 11, col);
+                soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, x - 2, y - 8, 4, 5, 0xFFFFu);
+            }
+            continue;
+        }
+        if (it->asset_id == SOA_INVALID_ASSET_ID) {
+            continue;
+        }
+
+        const SoaPoxHeader *ph = soa_pox_hdr(pak, it->asset_id);
+
+        bool is_layered = ph && ph->magic == 0x31584F50u && ph->kind == SOA_POX_LC &&
+                          (ph->naked_asset_id != SOA_INVALID_ASSET_ID || ph->head_asset_id != SOA_INVALID_ASSET_ID);
+
+        if (is_layered) {
+            const uint32_t *equip_ptr = (it->kind == 1) ? hero_equip : ((ph->layer_equip_asset_ids[0] == SOA_INVALID_ASSET_ID && ph->layer_equip_asset_ids[3] == SOA_INVALID_ASSET_ID) ? comp_equip : NULL);
+            soa_pox_blit_character_layered(
+                pak,
+                it->asset_id,
+                it->frame_idx,
+                it->screen_x,
+                it->screen_y,
+                it->tint_rgb565,
+                SOA_BLEND_OPAQUE,
+                equip_ptr,
+                fb_rgb565,
+                fb_w,
+                fb_h,
+                0,
+                0,
+                vp_w,
+                vp_h,
+                NULL);
+        } else {
+            SoaBlendMode bm = (ph && ph->blend_mode <= SOA_BLEND_ADDITIVE)
+                ? (SoaBlendMode)ph->blend_mode : SOA_BLEND_OPAQUE;
+            uint16_t tint = (bm == SOA_BLEND_ADDITIVE) ? 0xFFFFu : it->tint_rgb565;
+            soa_pox_blit_frame(
+                pak,
+                it->asset_id,
+                it->frame_idx,
+                it->screen_x,
+                it->screen_y,
+                tint,
+                bm,
+                fb_rgb565,
+                fb_w,
+                fb_h,
+                0,
+                0,
+                vp_w,
+                vp_h,
+                NULL);
+        }
+
+        /* Draw compact overhead HP bar (24x3 px) for enemies */
+        if (it->kind == 2 && (it->hp_pct & 0x8000u) != 0) {
+            int32_t pct = (int32_t)(it->hp_pct & 0x7FFFu);
+            int32_t ecx = 0, ecy = 0;
+            soa_pox_center(pak, ph, &ecx, &ecy);
+            int32_t bar_x = (int32_t)it->screen_x + ecx - 12;
+            int32_t bar_y = (int32_t)it->screen_y + 18;
+            int32_t bar_w = 24;
+            int32_t bar_h = 3;
+
+            if (it->is_champ != 0) {
+                soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, bar_x - 1, bar_y - 1, bar_w + 2, bar_h + 2, 0xFFE0u);
+            }
+            soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, bar_x, bar_y, bar_w, bar_h, 0x2000u);
+            int32_t fill_w = (pct * bar_w) / 100;
+            if (fill_w > bar_w) fill_w = bar_w;
+            if (fill_w > 0) {
+                soa_fill_rect_clipped_rgb565(fb_rgb565, fb_w, fb_h, vp_w, vp_h, bar_x, bar_y, fill_w, bar_h, 0xF800u);
+            }
+        }
+    }
+    soa_draw_view_overlays(view, st, entities, entity_count, lvl_data, lvl_sz, lh, triggers,
+        hero_x, hero_y, cam_x, cam_y, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+}
+
+void soa_lvl_render_world(
+    const SoaPakMapping *pak,
+    const SoaCoreState *st,
+    const SoaEntitySnap *entities,
+    uint32_t entity_count,
+    uint32_t sword_pox_id,
+    uint32_t bow_pox_id,
+    uint32_t shield_pox_id,
+    uint32_t armor_pox_id,
+    void *scratch_mem,
+    size_t scratch_bytes,
+    uint16_t *fb_rgb565,
+    int32_t fb_w,
+    int32_t fb_h,
+    int32_t vp_w,
+    int32_t vp_h)
+{
+    soa_lvl_render_world_ex(pak, st, entities, entity_count, sword_pox_id, bow_pox_id,
+        shield_pox_id, armor_pox_id, scratch_mem, scratch_bytes, fb_rgb565,
+        fb_w, fb_h, vp_w, vp_h, NULL);
+}

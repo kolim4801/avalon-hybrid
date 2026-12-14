@@ -1,0 +1,145 @@
+[campaign]
+chapter_count = 28
+
+[[mods]]
+id = 1
+tier = 1
+chapter_start = 1
+priority = 10
+version = 1
+dir_name = "01_basis_patch120_ch7"
+title_en = "SoAmigos Anthology Patch 1.20 & Chapter 7"
+title_de = "SoAmigos Anthology Patch 1.20 & Kapitel 7"
+
+[[mods]]
+id = 2
+tier = 2
+chapter_start = 8
+priority = 20
+version = 1
+dir_name = "02_ashes_of_avalon"
+story_prefix = "ashes"
+maps_dir = "ashesmaps"
+res_dir = "artlib/ashesresources"
+iface_dir = "ashesinterface"
+title_en = "Ashes of Avalon (Chapters 1-9)"
+title_de = "Ashes of Avalon (Kapitel 1-9)"
+
+[[mods]]
+id = 3
+tier = 2
+chapter_start = 17
+priority = 30
+version = 1
+dir_name = "03_pillars_of_avalon"
+story_prefix = "pillars"
+maps_dir = "pillarsmaps"
+res_dir = "artlib/pillarsresources"
+iface_dir = "pillarsinterface"
+title_en = "Pillars of Avalon"
+title_de = "Pillars of Avalon (Säulen von Avalon)"
+
+[[mods]]
+id = 4
+tier = 3
+chapter_start = 23
+priority = 40
+version = 1
+dir_name = "04_days_of_ahoul"
+story_prefix = "days"
+maps_dir = "daysmaps"
+res_dir = "artlib/daysresources"
+iface_dir = "daysinterface"
+title_en = "Days of Ahoul (Sha'ahoul Campaign)"
+title_de = "Days of Ahoul (Sha'ahoul-Kampagne)"
+
+[[mods]]
+id = 5
+tier = 3
+chapter_start = 26
+priority = 50
+version = 1
+dir_name = "05_seven_kingdoms"
+story_prefix = "kingdoms"
+maps_dir = "kingdomsmaps"
+res_dir = "artlib/kingdomsresources"
+iface_dir = "kingdomsinterface"
+title_en = "The Seven Kingdoms"
+title_de = "Die sieben Königreiche"
+
+[[mods]]
+id = 6
+tier = 3
+chapter_start = 27
+priority = 60
+version = 1
+dir_name = "06_caves"
+story_prefix = "caves"
+maps_dir = "cavesmaps"
+res_dir = "artlib/cavesresources"
+iface_dir = "cavesinterface"
+title_en = "Caves (Apprentice of Datan)"
+title_de = "Caves (Lehrling Datans)"
+
+[[mods]]
+id = 7
+tier = 3
+chapter_start = 28
+priority = 70
+version = 1
+dir_name = "07_rise_of_dwarf"
+story_prefix = "rise"
+maps_dir = "risemaps"
+res_dir = "artlib/riseresources"
+iface_dir = "riseinterface"
+title_en = "Rise of Dwarf (Dwarf Campaign)"
+title_de = "Rise of Dwarf (Zwergen-Kampagne)"
+
+[[bridges]]
+id = 1
+name = "bridge_chapter7"
+source_map = "6finalfight"
+target_map = "7ikeep01"
+flags = 1
+
+[[bridges]]
+id = 2
+name = "bridge_ashes"
+source_map = "7ikeep01"
+target_map = "ashes:southgate2"
+flags = 1
+
+[[bridges]]
+id = 3
+name = "bridge_pillars"
+source_map = "6ikeep01"
+target_map = "pillars:strafkolonie"
+flags = 2
+
+[[bridges]]
+id = 4
+name = "bridge_days_ahoul"
+source_map = "6ikeep01"
+target_map = "days:village08"
+flags = 2
+
+[[bridges]]
+id = 5
+name = "bridge_seven_kingdoms"
+source_map = "okeepl2"
+target_map = "kingdoms:catheahome"
+flags = 2
+
+[[bridges]]
+id = 6
+name = "bridge_caves"
+source_map = "okeepl2"
+target_map = "caves:start"
+flags = 3
+
+[[bridges]]
+id = 7
+name = "bridge_rise_dwarf"
+source_map = "okeepl2"
+target_map = "rise:cavecell"
+flags = 3

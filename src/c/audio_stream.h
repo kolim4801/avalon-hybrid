@@ -1,0 +1,58 @@
+#pragma once
+
+#include "audio_alsa_dma.h"
+#include "pak_mmap.h"
+#include "../abi/soa_abi.h"
+#include "../abi/soa_pak_format.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#define SOA_AUDIO_MAX_VOICES 8u
+#define SOA_AUDIO_RING_FRAMES 8192u
+#define SOA_AUDIO_PERIOD_FRAMES 4096u
+
+typedef struct SoaAudioVoice {
+    bool active;
+    bool loop;
+    uint16_t codec;
+    uint32_t asset_id;
+    uint32_t data_off;
+    uint32_t data_bytes;
+    uint32_t total_frames;
+    uint32_t frame_cursor;
+    uint32_t pitch_q16; /* 65536 = 1.0x */
+    uint32_t frac_q16;
+    uint32_t fade_q16; /* 0..65536 */
+    int32_t fade_step;
+    bool fading_out;
+    int16_t cur_l, cur_r, prev_l, prev_r;
+    uint32_t block_idx;
+    uint16_t block_frame_pos;
+    uint16_t block_pcm_frames;
+    uint8_t volume;
+    int8_t pan;
+    int16_t block_pcm_l[505];
+    int16_t block_pcm_r[505];
+} SoaAudioVoice;
+
+typedef struct SoaAudioStream {
+    SoaAudioDma *dma;
+    SoaAudioVoice voices[SOA_AUDIO_MAX_VOICES];
+    int16_t mix_ring[SOA_AUDIO_RING_FRAMES * 2u];
+    int32_t scratch_mix[SOA_AUDIO_PERIOD_FRAMES * 2u];
+    uint32_t ring_write_pos;
+    uint32_t rng_state;
+    bool headless;
+    bool miniaudio_active;
+    bool initialized;
+    uint64_t frames_mixed;
+    uint64_t pcm_frames_decoded;
+    uint64_t adpcm_blocks_decoded;
+} SoaAudioStream;
+
+bool soa_audio_stream_init(SoaAudioStream *st, SoaAudioDma *dma, bool headless);
+void soa_audio_stream_shutdown(SoaAudioStream *st);
+bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t asset_id, uint8_t volume, int8_t pan, bool loop);
+void soa_audio_submit_cmds(SoaAudioStream *st, const SoaPakMapping *pak, const SoaAudioCmd *cmds, uint32_t cmd_count);
+uint32_t soa_audio_mix_frames(SoaAudioStream *st, const SoaPakMapping *pak, int16_t *out_stereo, uint32_t max_frames);
+bool soa_audio_tick(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t frames);

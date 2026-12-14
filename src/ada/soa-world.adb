@@ -1,0 +1,4396 @@
+with Interfaces; use Interfaces;
+with System.Storage_Elements;
+with SoA.ABI; use SoA.ABI;
+with SoA.Entities; use SoA.Entities;
+with SoA.Arenas;
+with SoA.Animation;
+with SoA.Affixes;
+with SoA.Pathfinding;
+
+package body SoA.World is
+   use System;
+   use System.Storage_Elements;
+
+   type Quick_Skills_Arr is array (0 .. 3) of U16;
+   type Waypoint_Arr is array (0 .. 31) of I32;
+   type Quest_Arr is array (0 .. 31) of U32;
+   type Spell_Cd_Arr is array (1 .. 4) of U16;
+   Tile_W : constant := 64;
+   Tile_H : constant := 32;
+
+   type SoA_Combat_Fx_C is record
+      X, Y  : I32 := 0;
+      Value : I16 := 0;
+      Kind  : U8 := 0;
+      Pad   : U8 := 0;
+   end record with Convention => C, Size => 96;
+   pragma Compile_Time_Error (SoA_Combat_Fx_C'Size /= 12 * 8, "SoA_Combat_Fx_C must be 12B");
+   type Combat_Fx_Arr is array (0 .. 31) of SoA_Combat_Fx_C;
+
+   type Save_World_Record is record
+      Campaign          : Campaign_State;
+      Gear              : Hero_Gear_State;
+      Combat            : Combat_State;
+      Paused            : Boolean := False;
+      Combat_On         : Boolean := False;
+      Stealth_Sync      : Boolean := False;
+      Doctrine          : Companion_Doctrine := Hold_And_Ambush;
+      Quick_Skills      : Quick_Skills_Arr := (1, 2, 3, 4);
+      Cur_Map_Idx       : U32 := 0;
+      Tick_Counter      : U32 := 0;
+      Hud_Dirty         : U16 := 1;
+      Last_Buttons      : U32 := 0;
+      Rng_Seed          : U16 := 1337;
+      Screen_Mode       : U8 := 2;
+      Cur_Lvl_Asset     : U32 := Invalid_Asset_Id;
+      Cur_Map_W         : U16 := 0;
+      Cur_Map_H         : U16 := 0;
+      Cur_Lvl_Off       : U64 := 0;
+      Cur_Lvl_Sz        : U32 := 0;
+      Cur_Col_Off       : U32 := 0;
+      Cur_Map_Name_Str  : U32 := 0;
+      Player_Pox_Id     : U32 := Invalid_Asset_Id;
+      Oathword_Item     : Item_Instance;
+      Has_Oathword      : Boolean := False;
+      Active_Charm_Mask : U8 := 0;
+      Status_EN         : String (1 .. 128) := (others => ' ');
+      Status_EN_Len     : Natural := 0;
+      Status_DE         : String (1 .. 128) := (others => ' ');
+      Status_DE_Len     : Natural := 0;
+      Hero_Base         : Stat_Mod_Array := (others => 0);
+      Has_Hero_Base     : Boolean := False;
+      Party_Joined      : Boolean := False;
+      Path_X, Path_Y    : Waypoint_Arr := (others => 0);
+      Path_Len          : U8 := 0;
+      Path_Idx          : U8 := 0;
+      Target_Enemy_Slot : U16 := Invalid_Idx_U16;
+      Target_Door_Idx   : U16 := Invalid_Idx_U16;
+      Target_Npc_Slot   : U16 := Invalid_Idx_U16;
+      Target_Chest_Slot : U16 := Invalid_Idx_U16;
+      Door_Open_Mask    : U64 := 0;
+      Title_Bits        : SoA.Cnv_VM.Title_Bitset := (others => 0);
+      Active_Quests     : Quest_Arr := (others => 0);
+      Active_Quest_Count : U8 := 0;
+      Merchant_Open     : Boolean := False;
+      Spell_Cd          : Spell_Cd_Arr := (others => 0);
+      Proj_Cd           : U16 := 0;
+      Shadow_Ticks      : U16 := 0;
+      Fx                : Combat_Fx_Arr := (others => (others => <>));
+      Fx_Head, Fx_Count : U8 := 0;
+      Direct_Move_X, Direct_Move_Y : I8 := 0;
+      Auto_Pickup       : Boolean := True;
+   end record;
+   pragma Compile_Time_Error
+     (Save_World_Record'Size > 524_288 * 8, "Save_World_Record exceeds 512 KB Save_Slab");
+
+   type Lvl_Diag_Header is record
+      Start_X        : I32;
+      Start_Y        : I32;
+      Diag_Count     : U32;
+      Diag_Tile_Base : U32;
+   end record with Convention => C, Size => 128;
+
+   type SoA_Core_State_C is record
+      Player_X          : I32 := 0;
+      Player_Y          : I32 := 0;
+      Target_X          : I32 := 0;
+      Target_Y          : I32 := 0;
+      Hp                : I32 := 24;
+      Max_Hp            : I32 := 24;
+      Mana              : I32 := 13;
+      Max_Mana          : I32 := 13;
+      Crowns            : U32 := 0;
+      Training_Pts      : U32 := 0;
+      Atk_Rec           : I32 := 10;
+      Hit_Rec           : I32 := 12;
+      Cast_Rec          : I32 := 10;
+      Restr             : I32 := 0;
+      Atk_Next          : I32 := 0;
+      Hit_Next          : I32 := 0;
+      Cast_Next         : I32 := 0;
+      Attack_Bonus      : I32 := 0;
+      Defense           : I32 := 0;
+      Str_Val           : I32 := 11;
+      Coord_Val         : I32 := 9;
+      Const_Val         : I32 := 9;
+      Perc_Val          : I32 := 7;
+      Charm_Val         : I32 := 9;
+      Myst_Val          : I32 := 2;
+      Combat_Val        : I32 := 15;
+      Stealth_Val       : I32 := 5;
+      Cur_Map_Idx       : U32 := 0;
+      Lvl_Asset_Id      : U32 := Invalid_Asset_Id;
+      Cur_Map_Name_Str  : U32 := 0;
+      Map_Width         : U16 := 0;
+      Map_Height        : U16 := 0;
+      Chapter_Id        : U16 := 1;
+      Queued_Order_X    : U16 := 0;
+      Queued_Order_Y    : U16 := 0;
+      Player_Frame      : U16 := 0;
+      Player_Tint       : U16 := 16#FFFF#;
+      Overrun_Map_Idx   : U16 := 0;
+      Recovery_Count    : U16 := 0;
+      Backpack_Count    : U16 := 0;
+      Reliquary_Count   : U16 := 0;
+      Vault_Used_Count  : U16 := 0;
+      Screen_Mode       : U8 := 2;
+      Lang              : U8 := 0;
+      Ruleset           : U8 := 0;
+      Difficulty        : U8 := 0;
+      Hero_Class        : U8 := 0;
+      Rig_Kind_Val      : U8 := 0;
+      Paused            : U8 := 0;
+      Queued_Order_Valid: U8 := 0;
+      Weapon_Swapped    : U8 := 0;
+      Doctrine          : U8 := 0;
+      Stealth_Sync      : U8 := 0;
+      Combat_On         : U8 := 0;
+      Stun_Ticks        : U8 := 0;
+      Buffered_Action   : U8 := 0;
+      Player_Facing     : U8 := 5;
+      Cnv_Active        : U8 := 0;
+      Cnv_Choices       : U8 := 0;
+      Ward_Sigils       : U8 := 0;
+      Active_Uber       : U8 := 0;
+      In_Chronicle      : U8 := 0;
+      Imprison_Trauma   : U8 := 0;
+      Oathword_Id       : U8 := 0;
+      Oath_Sockets      : U8 := 0;
+      Trophies          : U8 := 0;
+      Runes_Total       : U8 := 0;
+      Shadow_Active     : U8 := 0;
+      Flame_Thorns      : U8 := 0;
+      Pad0              : U8 := 0;
+   end record with Convention => C, Size => 1376;
+   pragma Compile_Time_Error (SoA_Core_State_C'Size /= 172 * 8, "SoA_Core_State_C must be 172B");
+
+   type SoA_Entity_Snap_C is record
+      X           : I32 := 0;
+      Y           : I32 := 0;
+      Hp          : I32 := 0;
+      Max_Hp      : I32 := 0;
+      Asset_Id    : U32 := Invalid_Asset_Id;
+      Frame_Idx   : U16 := 0;
+      Tint_Rgb565 : U16 := 16#FFFF#;
+      Cnv_Id      : U16 := Invalid_Idx_U16;
+      Kind        : U8 := 0;
+      Facing      : U8 := 5;
+      Is_Champion : U8 := 0;
+      Champ_Trait : U8 := 0;
+      Doctrine    : U8 := 0;
+      Alert_Ticks : U8 := 0;
+   end record with Convention => C, Size => 256;
+   pragma Compile_Time_Error (SoA_Entity_Snap_C'Size /= 32 * 8, "SoA_Entity_Snap_C must be 32B");
+
+   Pak_Header_Cache : Pak_Header;
+   Has_Pak_Cache    : Boolean := False;
+   Last_Ctx_Addr    : System.Address := System.Null_Address;
+   Player_Ent       : Entity_Handle := (Idx => 0, Gen => 0);
+   Companion_Ent    : Entity_Handle := (Idx => 0, Gen => 0);
+   Cnv_State        : Cnv_VM_State;
+   Cnv_Speaker_Name_Id : U32 := 0;
+   Sfx_Sword_Id, Sfx_Arrow_Id, Sfx_Grunt_Id, Sfx_Kill_Id,
+     Sfx_Heal_Id, Sfx_Freeze_Id, Sfx_Fire_Id, Sfx_Shadow_Id,
+     Sfx_Door_Id : U32 := Invalid_Asset_Id;
+
+   procedure Apply_Cnv_Effects (Ctx : in out SoA_Shared_Context; S : in out Save_World_Record);
+
+   procedure Enqueue_Audio
+     (Ctx : in out SoA_Shared_Context; Aid : U32; Vol : U8; Pan : I8; Flags : U8)
+   is
+   begin
+      if Aid /= Invalid_Asset_Id and then Ctx.Audio_Queue /= Null_Address
+        and then Ctx.Audio_Count < Ctx.Audio_Cap
+      then
+         declare
+            Cmd : SoA_Audio_Cmd with Address =>
+              Ctx.Audio_Queue + Storage_Offset (U64 (Ctx.Audio_Count) * 8), Import => True;
+         begin
+            Cmd := (Aid, Vol, Pan, Flags, 0);
+         end;
+         Ctx.Audio_Count := Ctx.Audio_Count + 1;
+      end if;
+   end Enqueue_Audio;
+
+   function Save_Ptr return System.Address is
+   begin
+      return SoA.Arenas.Save_Addr;
+   end Save_Ptr;
+
+   procedure Push_Fx
+     (S : in out Save_World_Record; X, Y, Val : I32; Kind : U8)
+   is
+      Slot : constant Natural := (Natural (S.Fx_Head) + Natural (S.Fx_Count)) mod 32;
+   begin
+      S.Fx (Slot) := (X, Y, I16 (I32'Max (I32 (I16'First),
+        I32'Min (I32 (I16'Last), Val))), Kind, 0);
+      if S.Fx_Count = 32 then
+         S.Fx_Head := (S.Fx_Head + 1) mod 32;
+      else
+         S.Fx_Count := S.Fx_Count + 1;
+      end if;
+   end Push_Fx;
+
+   function Stereo_Pan (Hero_X, Ent_X : I32) return I8 is
+      Pan : constant Integer_64 := (Integer_64 (Ent_X) - Integer_64 (Hero_X)) / 4;
+   begin
+      return I8 (Integer_64'Max (-100, Integer_64'Min (100, Pan)));
+   end Stereo_Pan;
+
+   function Isqrt (V : Integer_64) return I32 is
+      Low : Integer_64 := 0;
+      High : Integer_64 := Integer_64 (I32'Last);
+      Mid : Integer_64;
+   begin
+      if V <= 0 then return 0; end if;
+      while Low < High loop
+         Mid := Low + (High - Low + 1) / 2;
+         if Mid <= V / Mid then Low := Mid;
+         else High := Mid - 1;
+         end if;
+      end loop;
+      return I32 (Low);
+   end Isqrt;
+
+   procedure Set_Status (S : in out Save_World_Record; EN, DE : String) is
+      N1 : constant Natural := (if EN'Length <= 128 then EN'Length else 128);
+      N2 : constant Natural := (if DE'Length <= 128 then DE'Length else 128);
+   begin
+      S.Status_EN := (others => ' ');
+      S.Status_DE := (others => ' ');
+      for I in 1 .. N1 loop
+         S.Status_EN (I) := EN (EN'First + I - 1);
+      end loop;
+      S.Status_EN_Len := N1;
+      for I in 1 .. N2 loop
+         S.Status_DE (I) := DE (DE'First + I - 1);
+      end loop;
+      S.Status_DE_Len := N2;
+   end Set_Status;
+
+   procedure Collect_Loot
+     (S : in out Save_World_Record; H : Entity_Handle; E : Entity_Record;
+      Collected : out Boolean)
+   is
+      Item : Item_Instance;
+      Value : constant U32 := 10 + U32 (S.Rng_Seed mod 25);
+   begin
+      if S.Campaign.Ruleset = ARPG_D2 then
+         Get_Level_Item (E.Equip_Items (Slot_Weapon), Item, Collected);
+         if not Collected then Item := Roll_Item (0, S.Rng_Seed, ARPG_D2); end if;
+         Add_To_Backpack (S.Gear, Item, 1, 1, Collected);
+         if not Collected then
+            Set_Status (S, "Backpack full", "Rucksack voll");
+            return;
+         end if;
+      end if;
+      Collected := True;
+      Free_Entity (H);
+      S.Gear.Crowns := S.Gear.Crowns + Value;
+      if E.Is_Champion and then S.Campaign.Ruleset = ARPG_D2 then
+         declare
+            Rune : constant Natural := 1 + Natural (S.Rng_Seed mod 24);
+         begin
+            if S.Gear.Runes_Count (Rune) < U16'Last then
+               S.Gear.Runes_Count (Rune) := S.Gear.Runes_Count (Rune) + 1;
+            end if;
+         end;
+      end if;
+      Push_Fx (S, E.X_Px, E.Y_Px, I32 (Value), Kind => 4);
+      Set_Status (S, "Loot collected", "Beute eingesammelt");
+   end Collect_Loot;
+
+   function Has_Title_Bit (S : Save_World_Record; Tid : U32) return Boolean is
+   begin
+      return Tid < 4096 and then
+        (S.Title_Bits (Natural (Tid / 8)) and Shift_Left (U8'(1), Natural (Tid mod 8))) /= 0;
+   end Has_Title_Bit;
+
+   procedure Grant_Title_Bit (S : in out Save_World_Record; Tid : U32) is
+   begin
+      if Tid < 4096 then
+         S.Title_Bits (Natural (Tid / 8)) :=
+           S.Title_Bits (Natural (Tid / 8)) or Shift_Left (U8'(1), Natural (Tid mod 8));
+      end if;
+   end Grant_Title_Bit;
+
+   procedure Apply_Class_Base_Stats (Stats : out Stat_Mod_Array; Class_Id : U8) is
+   begin
+      Stats := (others => 0);
+      case Class_Id is
+         when 1 => -- Scout
+            Stats (0) := 0; Stats (1) := 5; Stats (2) := 0; Stats (3) := -1;
+            Stats (4) := 4; Stats (5) := 10; Stats (9) := 2; Stats (10) := -2;
+         when 2 => -- Magician
+            Stats (0) := -1; Stats (1) := 0; Stats (2) := 0; Stats (3) := 9;
+            Stats (4) := 0; Stats (5) := 0; Stats (9) := -1; Stats (10) := 0;
+         when others => -- Fighter
+            Stats (0) := 4; Stats (1) := 2; Stats (2) := 2; Stats (3) := -3;
+            Stats (4) := 10; Stats (5) := 0; Stats (9) := -3; Stats (10) := -1;
+      end case;
+   end Apply_Class_Base_Stats;
+
+   function Read_Trigger
+     (Ctx : SoA_Shared_Context; S : Save_World_Record; Idx : U16;
+      Trig : out Lvl_Trigger) return Boolean;
+
+   function Is_Walkable_Px (Ctx : SoA_Shared_Context; S : Save_World_Record; X, Y : I32) return Boolean is
+      Cx : I32;
+      Cy : I32;
+      Off : U64;
+   begin
+      if S.Cur_Col_Off = 0 or else S.Cur_Map_W = 0 or else S.Cur_Map_H = 0 or else Ctx.Pak_Base = System.Null_Address then
+         return True;
+      end if;
+      if X < 0 or else Y < 0 then return False; end if;
+      Cx := X / Tile_W;
+      Cy := Y / Tile_H;
+      if Cx < 0 or else Cx >= I32 (S.Cur_Map_W) or else Cy < 0 or else Cy >= I32 (S.Cur_Map_H) then
+         return False;
+      end if;
+      Off := S.Cur_Lvl_Off + U64 (S.Cur_Col_Off) + U64 (Cy) * U64 (S.Cur_Map_W) + U64 (Cx);
+      if not Span_In_Bounds (Off, 1, Ctx.Pak_Size) then
+         return True;
+      end if;
+      declare
+         B : U8 with Address => Ctx.Pak_Base + Storage_Offset (Off), Import => True;
+      begin
+         if B /= 0 and then S.Door_Open_Mask /= 0 then
+            declare
+               Trig : Lvl_Trigger;
+            begin
+               for I in 0 .. 63 loop
+                  exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
+                  if Trig.Kind = 2 and then (S.Door_Open_Mask and Shift_Left (U64 (1), I)) /= 0
+                    and then Cx >= I32 (Trig.Tile_X0) and then Cx <= I32 (Trig.Tile_X1)
+                    and then Cy >= I32 (Trig.Tile_Y0) and then Cy <= I32 (Trig.Tile_Y1)
+                  then
+                     return True;
+                  end if;
+               end loop;
+            end;
+         end if;
+         return B = 0;
+      end;
+   end Is_Walkable_Px;
+
+   function Near (X, Y, TX, TY, Radius : I32) return Boolean is
+      DX : constant Integer_64 := abs (Integer_64 (TX) - Integer_64 (X));
+      DY : constant Integer_64 := abs (Integer_64 (TY) - Integer_64 (Y));
+   begin
+      return DX <= Integer_64 (Radius) and then DY <= Integer_64 (Radius)
+        and then DX * DX + DY * DY <= Integer_64 (Radius) ** 2;
+   end Near;
+
+   procedure Step_Toward
+     (Ctx : SoA_Shared_Context; S : Save_World_Record;
+      E : in out Entity_Record; X, Y, Speed : I32; Collide : Boolean := True)
+   is
+      RDX : constant I32 := X - E.X_Px;
+      RDY : constant I32 := Y - E.Y_Px;
+
+   begin
+      if RDX /= 0 or else RDY /= 0 then
+         if RDX < 0 and then RDY < 0 then E.Facing := 0;
+         elsif RDX = 0 and then RDY < 0 then E.Facing := 1;
+         elsif RDX > 0 and then RDY < 0 then E.Facing := 2;
+         elsif RDX > 0 and then RDY = 0 then E.Facing := 3;
+         elsif RDX > 0 and then RDY > 0 then E.Facing := 4;
+         elsif RDX = 0 and then RDY > 0 then E.Facing := 5;
+         elsif RDX < 0 and then RDY > 0 then E.Facing := 6;
+         else E.Facing := 7;
+         end if;
+      end if;
+      if Speed <= 0 then return; end if;
+      if (E.Sub_X > 0 and then RDX <= 0) or else (E.Sub_X < 0 and then RDX >= 0) then
+         E.Sub_X := 0;
+      end if;
+      if (E.Sub_Y > 0 and then RDY <= 0) or else (E.Sub_Y < 0 and then RDY >= 0) then
+         E.Sub_Y := 0;
+      end if;
+      declare
+         DX64 : constant Integer_64 := Integer_64 (RDX);
+         DY64 : constant Integer_64 := Integer_64 (RDY);
+         D2 : constant Integer_64 := DX64 * DX64 + DY64 * DY64;
+         Dist : constant I32 := Isqrt (D2);
+         SX, SY : I32;
+         Rem_X, Rem_Y : I16;
+      begin
+         if Dist = 0 then
+            E.Sub_X := 0; E.Sub_Y := 0; return;
+         end if;
+         if Dist <= Speed then
+            SX := RDX; SY := RDY;
+            Rem_X := 0; Rem_Y := 0;
+         else
+            declare
+               Sub_Scale : constant Integer_64 := 256;
+               Use_Q8 : constant Boolean := D2 <= 1_000_000_000_000;
+               Denom  : constant Integer_64 :=
+                 (if Use_Q8 then Integer_64 (Isqrt (D2 * 65_536)) else Integer_64 (Dist));
+               Mul    : constant Integer_64 :=
+                 (if Use_Q8 then Integer_64 (Speed) * 65_536 else Integer_64 (Speed) * Sub_Scale);
+               Tot_X  : constant Integer_64 :=
+                 Integer_64 (E.Sub_X) + (DX64 * Mul) / Integer_64'Max (1, Denom);
+               Tot_Y  : constant Integer_64 :=
+                 Integer_64 (E.Sub_Y) + (DY64 * Mul) / Integer_64'Max (1, Denom);
+            begin
+               SX := I32 (Tot_X / Sub_Scale);
+               SY := I32 (Tot_Y / Sub_Scale);
+               Rem_X := I16 (Tot_X - Integer_64 (SX) * Sub_Scale);
+               Rem_Y := I16 (Tot_Y - Integer_64 (SY) * Sub_Scale);
+            end;
+         end if;
+         if SX = 0 and then SY = 0 then
+            E.Sub_X := Rem_X; E.Sub_Y := Rem_Y;
+         elsif not Collide or else Is_Walkable_Px (Ctx, S, E.X_Px + SX, E.Y_Px + SY) then
+            E.X_Px := E.X_Px + SX;
+            E.Y_Px := E.Y_Px + SY;
+            E.Sub_X := Rem_X; E.Sub_Y := Rem_Y;
+         elsif SX /= 0 and then Is_Walkable_Px (Ctx, S, E.X_Px + SX, E.Y_Px) then
+            E.X_Px := E.X_Px + SX;
+            E.Sub_X := Rem_X; E.Sub_Y := 0;
+         elsif SY /= 0 and then Is_Walkable_Px (Ctx, S, E.X_Px, E.Y_Px + SY) then
+            E.Y_Px := E.Y_Px + SY;
+            E.Sub_X := 0; E.Sub_Y := Rem_Y;
+         else
+            E.Sub_X := 0; E.Sub_Y := 0;
+         end if;
+      end;
+   end Step_Toward;
+
+   procedure Plan_Path
+     (Ctx : SoA_Shared_Context; S : in out Save_World_Record;
+      E : in out Entity_Record; X, Y : I32)
+   is
+      SX : constant I32 := E.X_Px / Tile_W;
+      SY : constant I32 := E.Y_Px / Tile_H;
+      GX : constant I32 := X / Tile_W;
+      GY : constant I32 := Y / Tile_H;
+      Bytes : constant U64 := U64 (S.Cur_Map_W) * U64 (S.Cur_Map_H);
+      Off : constant U64 := S.Cur_Lvl_Off + U64 (S.Cur_Col_Off);
+      Path : SoA.Pathfinding.Path_Result;
+      Clears : SoA.Pathfinding.Door_Clear_Arr := SoA.Pathfinding.Empty_Door_Clears;
+      Clear_Count : Natural := 0;
+      Trig : Lvl_Trigger;
+   begin
+      E.Target_X := X;
+      E.Target_Y := Y;
+      S.Path_Len := 0;
+      S.Path_Idx := 0;
+      if (SX = GX and then SY = GY) or else S.Cur_Map_W = 0
+        or else S.Cur_Map_H = 0 or else S.Cur_Map_W > 32767
+        or else S.Cur_Map_H > 32767 or else S.Cur_Col_Off = 0
+        or else Ctx.Pak_Base = Null_Address
+        or else E.X_Px < 0 or else E.Y_Px < 0 or else X < 0 or else Y < 0
+        or else SX >= I32 (S.Cur_Map_W) or else GX >= I32 (S.Cur_Map_W)
+        or else SY >= I32 (S.Cur_Map_H) or else GY >= I32 (S.Cur_Map_H)
+        or else not Span_In_Bounds (U64 (S.Cur_Col_Off), Bytes, U64 (S.Cur_Lvl_Sz))
+        or else not Span_In_Bounds (Off, Bytes, Ctx.Pak_Size)
+      then
+         return;
+      end if;
+      if S.Door_Open_Mask /= 0 then
+         for I in 0 .. 63 loop
+            exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
+            if Trig.Kind = 2 and then (S.Door_Open_Mask and Shift_Left (U64'(1), I)) /= 0 then
+               Clears (Clear_Count) := (Trig.Tile_X0, Trig.Tile_Y0, Trig.Tile_X1, Trig.Tile_Y1, True);
+               Clear_Count := Clear_Count + 1;
+            end if;
+         end loop;
+      end if;
+      SoA.Pathfinding.Find_Path
+        (I16 (SX), I16 (SY), I16 (GX), I16 (GY), S.Cur_Map_W, S.Cur_Map_H,
+         Ctx.Pak_Base + Storage_Offset (Off), Bytes, Clears, Path);
+      SoA.Pathfinding.Smooth_Path
+        (S.Cur_Map_W, S.Cur_Map_H, Ctx.Pak_Base + Storage_Offset (Off), Bytes, Clears, Path);
+      --  A truncated route must never jump across the remaining obstacles.
+      if Path.Found and then Path.Count > 0 and then Path.Count <= 32 then
+         S.Path_Len := U8 (Path.Count);
+         for I in 0 .. Natural (S.Path_Len) - 1 loop
+            S.Path_X (I) := I32 (Path.X (I)) * Tile_W + Tile_W / 2;
+            S.Path_Y (I) := I32 (Path.Y (I)) * Tile_H + Tile_H / 2;
+         end loop;
+      end if;
+   end Plan_Path;
+
+   function Read_Trigger
+     (Ctx : SoA_Shared_Context; S : Save_World_Record; Idx : U16;
+      Trig : out Lvl_Trigger) return Boolean
+   is
+      Off : U64;
+   begin
+      Trig := (Tile_X0 => 0, Tile_Y0 => 0, Tile_X1 => 0, Tile_Y1 => 0,
+               Kind => 0, Target_Map_Id => 0, Dest_Tile_X => 0, Dest_Tile_Y => 0,
+               Req_Title_Id => 0, Set_Title_Id => 0, Script_Off => 0,
+               Script_Count => 0, Flags => 0, Pad => 0);
+      if Ctx.Pak_Base = Null_Address or else S.Cur_Lvl_Sz < 64
+        or else not Span_In_Bounds (S.Cur_Lvl_Off, 64, Ctx.Pak_Size)
+      then return False;
+      end if;
+      declare
+         LH : Lvl_Header with Address => Ctx.Pak_Base + Storage_Offset (S.Cur_Lvl_Off), Import => True;
+      begin
+         if LH.Magic /= Lvl_Magic or else Idx >= LH.Trigger_Count or else LH.Triggers_Off < 64 then
+            return False;
+         end if;
+         Off := U64 (LH.Triggers_Off) + U64 (Idx) * 32;
+      end;
+      if not Span_In_Bounds (Off, 32, U64 (S.Cur_Lvl_Sz))
+        or else not Span_In_Bounds (S.Cur_Lvl_Off + Off, 32, Ctx.Pak_Size)
+      then return False;
+      end if;
+      declare
+         T : Lvl_Trigger with Address => Ctx.Pak_Base + Storage_Offset (S.Cur_Lvl_Off + Off), Import => True;
+      begin
+         Trig := T;
+      end;
+      return True;
+   end Read_Trigger;
+
+   procedure Spawn_Projectile
+     (Hero : Entity_Record; X, Y : I32; Tag : I16; Spawned : out Boolean)
+   is
+      H : Entity_Handle;
+      E : Entity_Record;
+   begin
+      Alloc_Entity (Kind_Projectile, H, Spawned);
+      if not Spawned then return; end if;
+      Get_Entity (H, E, Spawned);
+      E.X_Px := Hero.X_Px;
+      E.Y_Px := Hero.Y_Px;
+      E.Target_X := X;
+      E.Target_Y := Y;
+      E.Pox_Asset_Id := 1;
+      E.Base_Stats (0) := Tag;
+      E.Base_Stats (1) := 0;
+      E.Facing := Hero.Facing;
+      E.Tint_Rgb565 := (if Tag = 2 then 16#7FFF# elsif Tag = 3 then 16#FA42# else 16#FFFF#);
+      Set_Entity (H, E, Spawned);
+   end Spawn_Projectile;
+
+   function Resolve_Hero_Pox (Ctx : SoA_Shared_Context) return U32 is
+      H1 : constant U64 := Fnv1a64_CI ("artlib/resources/players/player.pox");
+      H2 : constant U64 := Fnv1a64_CI ("artlib/resources/engine/layeredimages/humanmalelayers/basehumanmale.pox");
+      H3 : constant U64 := Fnv1a64_CI ("artlib/resources/spriteobject/character/layered/siege/corvus.pox");
+      Ent : Pak_Asset_Entry;
+      Ok  : Boolean;
+      R1, R2, R3 : U32 := Invalid_Asset_Id;
+   begin
+      if Ctx.Pak_Base = System.Null_Address or else not Has_Pak_Cache or else Pak_Header_Cache.Asset_Dir_Count = 0 then
+         return Invalid_Asset_Id;
+      end if;
+      for I in 0 .. Pak_Header_Cache.Asset_Dir_Count - 1 loop
+         Read_Asset_Entry (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, I, Ent, Ok);
+         exit when not Ok;
+         if Ent.Name_Hash = H1 then
+            R1 := (if Ent.Asset_Id /= Invalid_Asset_Id then Ent.Asset_Id else I);
+         elsif Ent.Name_Hash = H2 then
+            R2 := (if Ent.Asset_Id /= Invalid_Asset_Id then Ent.Asset_Id else I);
+         elsif Ent.Name_Hash = H3 then
+            R3 := (if Ent.Asset_Id /= Invalid_Asset_Id then Ent.Asset_Id else I);
+         end if;
+      end loop;
+      if R1 /= Invalid_Asset_Id then return R1; end if;
+      if R2 /= Invalid_Asset_Id then return R2; end if;
+      return R3;
+   end Resolve_Hero_Pox;
+
+   procedure Refresh_Hero_Stats (Ctx : SoA_Shared_Context; S : in out Save_World_Record) is
+      P : Entity_Record;
+      Ok : Boolean;
+   begin
+      Get_Entity (Player_Ent, P, Ok);
+      if not Ok then
+         P := (others => <>);
+      end if;
+      Recalculate_Stats
+        (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, P, S.Gear, S.Combat_On, S.Combat);
+   end Refresh_Hero_Stats;
+
+   function Idle_Frame_For
+     (Ctx : SoA_Shared_Context; Asset_Id : U32; Facing : U8) return U16
+   is
+      Seq : Pox_Anim_Seq;
+      Ok  : Boolean;
+      Dir : constant U32 := U32 (Facing mod 8);
+   begin
+      if Has_Pak_Cache and then Ctx.Pak_Base /= System.Null_Address
+        and then Asset_Id /= Invalid_Asset_Id
+      then
+         Read_Pox_Anim_Seq (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Asset_Id, 0, Dir, Seq, Ok);
+         if Ok and then Seq.Frame_Count > 0 then
+            return Seq.Start_Idx;
+         end if;
+      end if;
+      return U16 (Dir) * 4;
+   end Idle_Frame_For;
+
+   procedure Load_Map_Internal
+     (Ctx     : in out SoA_Shared_Context;
+      S       : in out Save_World_Record;
+      Map_Idx : U32)
+   is
+      Cur_Cluster   : Pak_Map_Cluster;
+      Next_Cluster  : Pak_Map_Cluster;
+      Cl_Ok         : Boolean;
+      H_Player      : Entity_Handle;
+      H_Comp        : Entity_Handle;
+      H_Spawn       : Entity_Handle;
+      Ent_Ok        : Boolean;
+      Rec           : Entity_Record;
+      Asset_Ent     : Pak_Asset_Entry;
+      Lvl_Hdr       : Lvl_Header;
+      Next_Pre      : U32 := 0;
+      Is_Overrun    : Boolean;
+      Start_X       : I32 := 320;
+      Start_Y       : I32 := 240;
+      Has_Lvl_Hdr   : Boolean := False;
+      Lvl_Base_Off  : U64 := 0;
+      Lvl_Byte_Sz   : U32 := 0;
+      Enemies_Seen  : Natural := 0;
+      Spawn_Cap     : Natural;
+   begin
+      SoA.Arenas.Reset_Level_Arena;
+      Reset_Entities;
+      Reset_Level_Items;
+      Cnv_State := (others => <>);
+      Cnv_Speaker_Name_Id := 0;
+
+      S.Cur_Map_Idx := Map_Idx;
+      S.Cur_Lvl_Asset := Invalid_Asset_Id;
+      S.Cur_Map_W := 0;
+      S.Cur_Map_H := 0;
+      S.Cur_Lvl_Off := 0;
+      S.Cur_Lvl_Sz := 0;
+      S.Cur_Col_Off := 0;
+      S.Cur_Map_Name_Str := 0;
+      S.Door_Open_Mask := 0;
+      S.Path_Len := 0;
+      S.Path_Idx := 0;
+      S.Target_Enemy_Slot := Invalid_Idx_U16;
+      S.Target_Door_Idx := Invalid_Idx_U16;
+      S.Target_Npc_Slot := Invalid_Idx_U16;
+      S.Target_Chest_Slot := Invalid_Idx_U16;
+      S.Merchant_Open := False;
+      S.Shadow_Ticks := 0;
+      S.Proj_Cd := 0;
+      S.Spell_Cd := (others => 0);
+
+      if Ctx.Pak_Base /= System.Null_Address and then Has_Pak_Cache and then Pak_Header_Cache.Maps_Count > 0 then
+         Read_Map_Cluster (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Map_Idx mod Pak_Header_Cache.Maps_Count, Cur_Cluster, Cl_Ok);
+         if Cl_Ok then
+            S.Cur_Map_Idx := Cur_Cluster.Map_Id;
+            S.Cur_Map_Name_Str := Cur_Cluster.Name_Str_Id;
+            if Cur_Cluster.Chapter_Id > 0 then
+               S.Campaign.Chapter_Id := Cur_Cluster.Chapter_Id;
+            end if;
+            Read_Asset_Entry (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cur_Cluster.Asset_Id, Asset_Ent, Ent_Ok);
+            if Ent_Ok and then U64 (Asset_Ent.Size) >= 64 and then Span_In_Bounds (Asset_Ent.Offset, 64, Ctx.Pak_Size) then
+               declare
+                  LH : Lvl_Header with Address => Ctx.Pak_Base + Storage_Offset (Asset_Ent.Offset), Import => True;
+               begin
+                  Lvl_Hdr := LH;
+                  if Lvl_Hdr.Magic = Lvl_Magic and then Lvl_Hdr.Width > 0 and then Lvl_Hdr.Height > 0 then
+                     Has_Lvl_Hdr := True;
+                     Lvl_Base_Off := Asset_Ent.Offset;
+                     Lvl_Byte_Sz := Asset_Ent.Size;
+                     S.Cur_Lvl_Asset := Cur_Cluster.Asset_Id;
+                     S.Cur_Map_W := Lvl_Hdr.Width;
+                     S.Cur_Map_H := Lvl_Hdr.Height;
+                     S.Cur_Lvl_Off := Lvl_Base_Off;
+                     S.Cur_Lvl_Sz := Lvl_Byte_Sz;
+                     S.Cur_Col_Off := Lvl_Hdr.Collision_Off;
+                     if (Lvl_Hdr.Map_Flags and 1) /= 0
+                       and then Lvl_Hdr.Layer1_Off >= 64
+                       and then U64 (Lvl_Hdr.Layer1_Off) + 16 <= U64 (Lvl_Byte_Sz)
+                       and then Span_In_Bounds (Lvl_Base_Off + U64 (Lvl_Hdr.Layer1_Off), 16, Ctx.Pak_Size)
+                     then
+                        declare
+                           DH : Lvl_Diag_Header
+                             with Address => Ctx.Pak_Base + Storage_Offset (Lvl_Base_Off + U64 (Lvl_Hdr.Layer1_Off)), Import => True;
+                        begin
+                           Start_X := DH.Start_X;
+                           Start_Y := DH.Start_Y;
+                        end;
+                     else
+                        Start_X := I32 (Lvl_Hdr.Width) * 32;
+                        Start_Y := I32 (Lvl_Hdr.Height) * 16;
+                     end if;
+                  end if;
+               end;
+            end if;
+         end if;
+         Next_Pre := (Map_Idx + 1) mod Pak_Header_Cache.Maps_Count;
+         Read_Map_Cluster (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Next_Pre, Next_Cluster, Ent_Ok);
+         if Ent_Ok then
+            Ctx.Prefetch_Map_Asset_Id := Next_Cluster.Asset_Id;
+         end if;
+      end if;
+
+      if Has_Lvl_Hdr and then Lvl_Hdr.Theme_Audio_Id /= 0
+        and then Lvl_Hdr.Theme_Audio_Id /= 16#FFFF#
+      then
+         Enqueue_Audio (Ctx, U32 (Lvl_Hdr.Theme_Audio_Id), 160, 0, 1);
+      end if;
+
+      Alloc_Entity (Kind_Player, H_Player, Ent_Ok);
+      if Ent_Ok then
+         Player_Ent := H_Player;
+         Get_Entity (H_Player, Rec, Ent_Ok);
+         if S.Has_Hero_Base then
+            Rec.Base_Stats := S.Hero_Base;
+         else
+            Apply_Class_Base_Stats (Rec.Base_Stats, S.Campaign.Hero_Class);
+            S.Hero_Base := Rec.Base_Stats;
+            S.Has_Hero_Base := True;
+         end if;
+         Rec.X_Px := Start_X;
+         Rec.Y_Px := Start_Y;
+         Rec.Target_X := Start_X;
+         Rec.Target_Y := Start_Y;
+         Rec.Pox_Asset_Id := S.Player_Pox_Id;
+         Rec.Facing := 5;
+         Rec.Frame_Idx := Idle_Frame_For (Ctx, Rec.Pox_Asset_Id, Rec.Facing);
+         Rec.Hp := S.Combat.Max_Hp;
+         Rec.Max_Hp := S.Combat.Max_Hp;
+         Rec.Mana := S.Combat.Max_Mana;
+         Rec.Max_Mana := S.Combat.Max_Mana;
+         Rec.Tint_Rgb565 := 16#FFFF#;
+         Set_Entity (H_Player, Rec, Ent_Ok);
+         Recalculate_Stats (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Rec, S.Gear, S.Combat_On, S.Combat);
+      end if;
+
+      Alloc_Entity (Kind_Companion, H_Comp, Ent_Ok);
+      if Ent_Ok then
+         Companion_Ent := H_Comp;
+         Get_Entity (H_Comp, Rec, Ent_Ok);
+         Rec.X_Px := Start_X - 36;
+         Rec.Y_Px := Start_Y + 24;
+         Rec.Target_X := Rec.X_Px;
+         Rec.Target_Y := Rec.Y_Px;
+         Rec.Pox_Asset_Id := S.Player_Pox_Id;
+         Rec.Facing := 5;
+         Rec.Frame_Idx := Idle_Frame_For (Ctx, Rec.Pox_Asset_Id, Rec.Facing);
+         Rec.Doctrine := S.Doctrine;
+         Rec.Stealth_Sync_Hold := S.Stealth_Sync;
+         Set_Entity (H_Comp, Rec, Ent_Ok);
+      end if;
+
+      Is_Overrun := Is_Overrun_Map (S.Campaign, U16 (S.Cur_Map_Idx));
+
+      if Has_Lvl_Hdr and then Lvl_Hdr.Spawn_Count > 0 and then Lvl_Hdr.Spawns_Off >= 64 then
+         Spawn_Cap := Natural'Min (Natural (Lvl_Hdr.Spawn_Count), 200);
+         for K in 0 .. Spawn_Cap - 1 loop
+            exit when not Span_In_Bounds (Lvl_Base_Off + U64 (Lvl_Hdr.Spawns_Off) + U64 (K) * 80, 80, Ctx.Pak_Size);
+            declare
+               LS : Lvl_Spawn
+                 with Address => Ctx.Pak_Base + Storage_Offset (Lvl_Base_Off + U64 (Lvl_Hdr.Spawns_Off) + U64 (K) * 80), Import => True;
+               Sp_Kind : constant Entity_Kind := (if LS.Alliance = 2 then Kind_Enemy else Kind_Npc);
+            begin
+               Alloc_Entity (Sp_Kind, H_Spawn, Ent_Ok);
+               exit when not Ent_Ok;
+               Get_Entity (H_Spawn, Rec, Ent_Ok);
+               Rec.X_Px := LS.X;
+               Rec.Y_Px := LS.Y;
+               Rec.Target_X := LS.X;
+               Rec.Target_Y := LS.Y;
+               Rec.Pox_Asset_Id := LS.Asset_Id;
+               Rec.Facing := U8 (LS.Facing mod 8);
+               Rec.Frame_Idx := Idle_Frame_For (Ctx, Rec.Pox_Asset_Id, Rec.Facing);
+               Rec.Cnv_Id := LS.Cnv_Id;
+               Rec.Name_Str_Id := LS.Name_Str_Id;
+               Rec.Alliance := LS.Alliance;
+               if Sp_Kind = Kind_Enemy then
+                  Enemies_Seen := Enemies_Seen + 1;
+                  Rec.Hp := Dynamic_TP_Scaling (S.Campaign, I32'Max (20, I32 (LS.Hp)));
+                  Rec.Max_Hp := Rec.Hp;
+                  if (S.Campaign.Ruleset = ARPG_D2 or else Is_Overrun) and then (K mod 6 = 0 or else Is_Overrun) then
+                     Rec.Is_Champion := True;
+                     Rec.Champ_Trait := Champion_Mod'Val (1 + (K mod 5));
+                     Rec.Tint_Rgb565 := SoA.Affixes.Rarity_Tint_Rgb565 (Rarity_Unique, False, True, False);
+                  end if;
+               else
+                  Rec.Hp := I32'Max (20, I32 (LS.Hp));
+                  Rec.Max_Hp := Rec.Hp;
+               end if;
+               Set_Entity (H_Spawn, Rec, Ent_Ok);
+            end;
+         end loop;
+      end if;
+
+      --  Ensure ARPG_D2 / Overrun / Phase3 test Champion patrol exists even on peaceful interiors
+      if Enemies_Seen = 0 and then (S.Campaign.Ruleset = ARPG_D2 or else not Has_Lvl_Hdr) then
+         for K in 0 .. (if Is_Overrun then 3 else 1) loop
+            Alloc_Entity (Kind_Enemy, H_Spawn, Ent_Ok);
+            if Ent_Ok then
+               Get_Entity (H_Spawn, Rec, Ent_Ok);
+               Rec.X_Px := Start_X + 180 + I32 (K) * 32;
+               Rec.Y_Px := Start_Y - 32 + I32 (K) * 16;
+               Rec.Target_X := Rec.X_Px;
+               Rec.Target_Y := Rec.Y_Px;
+               Rec.Pox_Asset_Id := S.Player_Pox_Id;
+               Rec.Hp := Dynamic_TP_Scaling (S.Campaign, 35);
+               Rec.Max_Hp := Rec.Hp;
+               if S.Campaign.Ruleset = ARPG_D2 and then (K = 0 or else Is_Overrun) then
+                  Rec.Is_Champion := True;
+                  Rec.Champ_Trait := Champ_Extra_Fast;
+                  Rec.Tint_Rgb565 := SoA.Affixes.Rarity_Tint_Rgb565 (Rarity_Unique, False, True, False);
+               end if;
+               Set_Entity (H_Spawn, Rec, Ent_Ok);
+            end if;
+         end loop;
+      end if;
+   end Load_Map_Internal;
+
+   function Core_Init (Ctx_Ptr : System.Address) return Interfaces.C.Extensions.bool is
+      Cfg      : SoA_Boot_Config;
+      Has_Cfg  : Boolean;
+      Lang     : Lang_Kind := Lang_EN;
+      Chap     : U16 := 1;
+      Rules    : Ruleset_Mode := Classic_Purist;
+      Diff     : Difficulty_Tier := Siege;
+      Ok       : Boolean;
+      Start_M  : U32 := 0;
+      Found_M  : Boolean;
+   begin
+      if Ctx_Ptr = System.Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Ctx_Ptr, Import => True;
+      begin
+         SoA.Arenas.Configure_Arenas
+           (Ctx.Static_Arena, Ctx.Static_Cap,
+            Ctx.Save_Slab, Ctx.Save_Cap,
+            Ctx.Level_Arena, Ctx.Level_Cap, Ok);
+         if not Ok then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Read_Boot_Config (Ctx.Static_Arena, Ctx.Static_Cap, Cfg, Has_Cfg);
+         if Has_Cfg then
+            if Cfg.Initial_Lang = 1 then
+               Lang := Lang_DE;
+            end if;
+            if Cfg.Initial_Chapter > 0 then
+               Chap := U16 (Cfg.Initial_Chapter);
+            end if;
+            if (Cfg.Flags and Boot_Ruleset_ARPG_D2) /= 0 then
+               Rules := ARPG_D2;
+            end if;
+            case (Cfg.Flags and Boot_Difficulty_Mask) / 2 is
+               when 1      => Diff := Blood_Siege;
+               when 2      => Diff := Doom_Of_Avalon;
+               when others => Diff := Siege;
+            end case;
+         end if;
+
+         Init_Shared_Vault;
+         Has_Pak_Cache := False;
+         if Ctx.Pak_Base /= System.Null_Address and then Ctx.Pak_Size >= 4096 then
+            Read_Pak_Header (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Has_Pak_Cache);
+         end if;
+         Last_Ctx_Addr := Ctx_Ptr;
+         Cnv_State := (others => <>);
+         Cnv_Speaker_Name_Id := 0;
+
+         Sfx_Sword_Id := Invalid_Asset_Id; Sfx_Arrow_Id := Invalid_Asset_Id;
+         Sfx_Grunt_Id := Invalid_Asset_Id; Sfx_Kill_Id := Invalid_Asset_Id;
+         Sfx_Heal_Id := Invalid_Asset_Id; Sfx_Freeze_Id := Invalid_Asset_Id;
+         Sfx_Fire_Id := Invalid_Asset_Id; Sfx_Shadow_Id := Invalid_Asset_Id;
+         Sfx_Door_Id := Invalid_Asset_Id;
+         if Has_Pak_Cache and then Pak_Header_Cache.Asset_Dir_Count > 0 then
+            for I in 0 .. Pak_Header_Cache.Asset_Dir_Count - 1 loop
+               declare
+                  E : Pak_Asset_Entry;
+                  Valid : Boolean;
+                  Aid : U32;
+               begin
+                  Read_Asset_Entry (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, I, E, Valid);
+                  exit when not Valid;
+                  Aid := (if E.Asset_Id = Invalid_Asset_Id then I else E.Asset_Id);
+                  if E.Name_Hash = Fnv1a64_CI ("artlib/resources/audio/sfx/swordwme.wav") then Sfx_Sword_Id := Aid;
+                  elsif E.Name_Hash = Fnv1a64_CI ("artlib/resources/audio/sfx/arrowflesh.wav") then Sfx_Arrow_Id := Aid;
+                  elsif E.Name_Hash = Fnv1a64_CI ("artlib/resources/audio/sfx/malegrunt5.wav") then Sfx_Grunt_Id := Aid;
+                  elsif E.Name_Hash = Fnv1a64_CI ("artlib/resources/audio/sfx/malekill.wav") then Sfx_Kill_Id := Aid;
+                  elsif E.Name_Hash = Fnv1a64_CI ("artlib/resources/audio/sfx/healspell.wav") then Sfx_Heal_Id := Aid;
+                  elsif E.Name_Hash = Fnv1a64_CI ("artlib/resources/audio/sfx/freezespell2.wav") then Sfx_Freeze_Id := Aid;
+                  elsif E.Name_Hash = Fnv1a64_CI ("artlib/resources/audio/sfx/firecast.wav") then Sfx_Fire_Id := Aid;
+                  elsif E.Name_Hash = Fnv1a64_CI ("artlib/resources/audio/sfx/shadow.wav") then Sfx_Shadow_Id := Aid;
+                  elsif E.Name_Hash = Fnv1a64_CI ("artlib/resources/audio/sfx/bigcastledoor.wav") then Sfx_Door_Id := Aid;
+                  end if;
+               end;
+            end loop;
+         end if;
+
+         declare
+            S  : Save_World_Record with Address => Save_Ptr, Import => True;
+            P0 : Entity_Record;
+         begin
+            Init_Campaign (S.Campaign, Lang, Chap, Rules, Diff);
+            S.Campaign.Training_Pts := 10;
+            Init_Hero_Gear (S.Gear);
+            S.Gear.Crowns := 5;
+            if Rules = ARPG_D2 then
+               S.Gear.Crowns := 150;
+               S.Gear.Runes_Count (1) := 3;
+               S.Gear.Runes_Count (16) := 1;
+               S.Gear.Runes_Count (4) := 1;
+               S.Gear.Runes_Count (6) := 1;
+               S.Gear.Monster_Trophies := 2;
+            end if;
+            S.Paused       := False;
+            S.Active_Quest_Count := 0;
+            S.Active_Quests := (others => 0);
+            S.Title_Bits := (others => 0);
+            S.Spell_Cd := (others => 0);
+            S.Proj_Cd := 0;
+            S.Shadow_Ticks := 0;
+            S.Combat_On    := False;
+            S.Party_Joined := False;
+            S.Stealth_Sync := False;
+            S.Doctrine     := Hold_And_Ambush;
+            S.Tick_Counter := 0;
+            S.Hud_Dirty    := 1;
+            S.Rng_Seed     := 1337;
+            S.Screen_Mode  := 2;
+            S.Has_Oathword := False;
+            S.Active_Charm_Mask := 0;
+            S.Player_Pox_Id := Resolve_Hero_Pox (Ctx);
+            Set_Status (S, "Siege of Avalon v1.2 Ready", "Belagerung von Avalon v1.2 Bereit");
+
+            if Has_Cfg and then Cfg.Start_Map_Hash /= 0 and then Ctx.Pak_Base /= System.Null_Address and then Has_Pak_Cache then
+               Find_Map_By_Hash32 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cfg.Start_Map_Hash, Start_M, Found_M);
+               if not Found_M then
+                  Start_M := 0;
+               end if;
+            elsif Has_Pak_Cache and then Ctx.Pak_Base /= System.Null_Address then
+               Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("okeepl2"), Start_M, Found_M);
+               if not Found_M then
+                  Start_M := 0;
+               end if;
+            end if;
+
+            P0 := (others => <>);
+            Apply_Class_Base_Stats (P0.Base_Stats, S.Campaign.Hero_Class);
+            S.Hero_Base := P0.Base_Stats; S.Has_Hero_Base := True;
+            Recalculate_Stats (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, P0, S.Gear, S.Combat_On, S.Combat);
+            Load_Map_Internal (Ctx, S, Start_M);
+            Ctx.Hud_Dirty_Gen := S.Hud_Dirty;
+            Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (True);
+         end;
+         return Interfaces.C.Extensions.bool (True);
+      end;
+   end Core_Init;
+
+   procedure Cast_Action
+     (Ctx : in out SoA_Shared_Context; S : in out Save_World_Record;
+      Hero : in out Entity_Record; Bits : U32; Mouse_X, Mouse_Y : I32;
+      Dirty : in out Boolean)
+   is
+      Skill : Positive;
+      Cost, TX, TY : I32;
+      Aid : U32;
+      E : Entity_Record;
+      Ok : Boolean;
+      Cooldown : I32 := 12;
+      Facing_X : constant array (0 .. 7) of I32 := (-1, 0, 1, 1, 1, 0, -1, -1);
+      Facing_Y : constant array (0 .. 7) of I32 := (-1, -1, -1, 0, 1, 1, 1, 0);
+   begin
+      if Hero.Cast_Cooldown_Ticks /= 0
+        or else (Bits and (In_Cast or In_Skill_1 or In_Skill_2 or In_Skill_3 or In_Skill_4)) = 0
+      then return;
+      end if;
+      if (Bits and (In_Cast or In_Skill_1)) /= 0 then
+         Skill := 1; Cost := 3; Aid := Sfx_Freeze_Id;
+         if (Bits and In_Cast) /= 0 then Cooldown := 25; end if;
+      elsif (Bits and In_Skill_2) /= 0 then
+         Skill := 2; Cost := 4; Aid := Sfx_Fire_Id;
+      elsif (Bits and In_Skill_3) /= 0 then
+         Skill := 3; Cost := 5; Aid := Sfx_Heal_Id;
+      else
+         Skill := 4; Cost := 4; Aid := Sfx_Shadow_Id;
+      end if;
+      --  The input buffer remains useful on menu/test screens without world effects.
+      if S.Screen_Mode /= 2 then
+         Hero.Cast_Cooldown_Ticks := Cooldown;
+         Dirty := True;
+         return;
+      end if;
+      if Hero.Mana < Cost or else S.Spell_Cd (Skill) /= 0 or else Hero.Hp <= 0 then return; end if;
+      TX := Mouse_X; TY := Mouse_Y;
+      if S.Target_Enemy_Slot < Max_Entities and then Slot_Is_Valid (S.Target_Enemy_Slot) then
+         Get_Entity (Slot_Handle (S.Target_Enemy_Slot), E, Ok);
+         if Ok and then E.Kind = Kind_Enemy and then E.Hp > 0 then
+            TX := E.X_Px; TY := E.Y_Px;
+         end if;
+      end if;
+      if (TX = 0 and then TY = 0) or else (TX = Hero.X_Px and then TY = Hero.Y_Px) then
+         TX := Hero.X_Px + Facing_X (Natural (Hero.Facing mod 8)) * 240;
+         TY := Hero.Y_Px + Facing_Y (Natural (Hero.Facing mod 8)) * 240;
+      end if;
+      if Skill <= 2 then
+         Spawn_Projectile (Hero, TX, TY, I16 (Skill + 1), Ok);
+         if not Ok then return; end if;
+      elsif Skill = 3 then
+         Push_Fx (S, Hero.X_Px, Hero.Y_Px,
+           I32'Min (Hero.Max_Hp - Hero.Hp, 12 + S.Combat.Mysticism), Kind => 3);
+         Hero.Hp := I32'Min (Hero.Max_Hp, Hero.Hp + 12 + S.Combat.Mysticism);
+      else
+         S.Shadow_Ticks := 150;
+      end if;
+      Hero.Mana := Hero.Mana - Cost;
+      Hero.Cast_Cooldown_Ticks := Cooldown;
+      S.Spell_Cd (Skill) := U16 (Cooldown);
+      Enqueue_Audio (Ctx, Aid, 200, 0, 0);
+      Dirty := True;
+   end Cast_Action;
+
+   procedure Live_Tick
+     (Ctx : in out SoA_Shared_Context; S : in out Save_World_Record;
+      Hero : in out Entity_Record; Dirty : in out Boolean)
+   is
+      E, P, Comp : Entity_Record;
+      H, Drop_H : Entity_Handle;
+      Ok, Spawned : Boolean;
+      FDmg, TCC : I32;
+      Old_X : constant I32 := Hero.X_Px;
+      Old_Y : constant I32 := Hero.Y_Px;
+      Old_Action : constant U8 := Hero.Action;
+      X, Y, Radius : I32;
+      Trig : Lvl_Trigger;
+      Attacked : Boolean := False;
+      Stop : Boolean := False;
+      Wall_Hit : Boolean;
+      Enemy_Stats : constant Combat_State := (others => <>);
+      Item : Item_Instance;
+      Item_Idx : U16;
+      Best_Slot : U16 := Invalid_Idx_U16;
+      Best_Dist : Integer_64 := Integer_64'Last;
+      D : Integer_64;
+      Old_Comp_Action : U8;
+
+      procedure Advance_Entity_Anim
+        (Ent : in out Entity_Record; Previous_Action : U8)
+      is
+         Trigger_Hit, Finished : Boolean;
+      begin
+         if Ent.Action /= Previous_Action then
+            Ent.Anim_Tick := 0;
+            Ent.Frame_Idx := (if Ent.Action = 0 then Idle_Frame_For (Ctx, Ent.Pox_Asset_Id, Ent.Facing) else U16'Last);
+            Dirty := True;
+         end if;
+         if Ent.Action /= 0 and then Ent.Pox_Asset_Id /= Invalid_Asset_Id
+           and then Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address
+         then
+            SoA.Animation.Advance_Anim
+              (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache,
+               Ent.Pox_Asset_Id, U32 (Ent.Action), U32 (Ent.Facing),
+               Ent.Anim_Tick, Ent.Frame_Idx, Trigger_Hit, Finished);
+            Dirty := True;
+         end if;
+      end Advance_Entity_Anim;
+   begin
+      if S.Screen_Mode /= 2 or else Hero.Hp <= 0 then return; end if;
+      if S.Shadow_Ticks > 0 then S.Shadow_Ticks := S.Shadow_Ticks - 1; Dirty := True; end if;
+      if S.Proj_Cd > 0 then S.Proj_Cd := S.Proj_Cd - 1; Dirty := True; end if;
+      for I in S.Spell_Cd'Range loop
+         if S.Spell_Cd (I) > 0 then S.Spell_Cd (I) := S.Spell_Cd (I) - 1; Dirty := True; end if;
+      end loop;
+
+      if (S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0)
+        and then Hero.Recovery_Ticks = 0 and then Hero.CC_Ticks = 0
+      then
+         S.Path_Len := 0; S.Path_Idx := 0;
+         S.Target_Enemy_Slot := Invalid_Idx_U16;
+         S.Target_Door_Idx := Invalid_Idx_U16;
+         S.Target_Npc_Slot := Invalid_Idx_U16;
+         S.Target_Chest_Slot := Invalid_Idx_U16;
+         declare
+            DX_64 : constant Integer_64 := Integer_64 (S.Direct_Move_X);
+            DY_64 : constant Integer_64 := Integer_64 (S.Direct_Move_Y);
+            Mag   : constant I32 := Isqrt (DX_64 * DX_64 + DY_64 * DY_64);
+            Spd   : constant I32 := I32'Max (1, I32'Min (4, (Mag * 4 + 63) / 127));
+         begin
+            X := Hero.X_Px + I32 (DX_64) * 2;
+            Y := Hero.Y_Px + I32 (DY_64) * 2;
+            Hero.Target_X := X; Hero.Target_Y := Y;
+            Step_Toward (Ctx, S, Hero, X, Y, Spd);
+         end;
+         Stop := True;
+         Dirty := True;
+      elsif Hero.Recovery_Ticks = 0 and then Hero.CC_Ticks = 0 then
+         if S.Target_Enemy_Slot < Max_Entities and then Slot_Is_Valid (S.Target_Enemy_Slot) then
+            H := Slot_Handle (S.Target_Enemy_Slot);
+            Get_Entity (H, E, Ok);
+            if Ok and then E.Kind = Kind_Enemy and then E.Hp > 0 then
+               Radius := (if S.Gear.Using_Alt_Set then 280 else 68);
+               if Near (Hero.X_Px, Hero.Y_Px, E.X_Px, E.Y_Px, Radius) then
+                  Stop := True;
+                  Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px;
+                  Hero.Sub_X := 0; Hero.Sub_Y := 0;
+                  S.Path_Len := 0; S.Path_Idx := 0;
+                  --  Face the target without taking a movement step.
+                  Step_Toward (Ctx, S, Hero, E.X_Px, E.Y_Px, 0);
+                  if S.Gear.Using_Alt_Set then
+                     Spawn_Projectile (Hero, E.X_Px, E.Y_Px, 1, Spawned);
+                     Enqueue_Audio (Ctx, Sfx_Arrow_Id, 190, Stereo_Pan (Hero.X_Px, E.X_Px), 0);
+                  else
+                     Apply_Hit (S.Campaign.Ruleset, S.Combat, S.Rng_Seed, Hero, E,
+                                8 + S.Combat.Attack_Bonus, 6, True, FDmg, TCC);
+                     Push_Fx (S, E.X_Px, E.Y_Px, FDmg,
+                       Kind => (if TCC /= 0 or else FDmg >= 18 then 1 else 0));
+                     Set_Entity (H, E, Ok);
+                     Enqueue_Audio (Ctx, Sfx_Sword_Id, 200, 0, 0);
+                  end if;
+                  Hero.Recovery_Ticks := I32'Max (1, S.Combat.Attack_Recovery);
+                  Hero.Action := 1;
+                  Attacked := True; Dirty := True;
+               elsif Hero.Target_X /= E.X_Px or else Hero.Target_Y /= E.Y_Px then
+                  Plan_Path (Ctx, S, Hero, E.X_Px, E.Y_Px);
+               end if;
+            else S.Target_Enemy_Slot := Invalid_Idx_U16;
+            end if;
+         else S.Target_Enemy_Slot := Invalid_Idx_U16;
+         end if;
+      end if;
+
+      if not Stop and then Hero.Recovery_Ticks = 0 and then Hero.CC_Ticks = 0 then
+         X := Hero.Target_X; Y := Hero.Target_Y;
+         if S.Path_Idx < S.Path_Len then
+            X := S.Path_X (Natural (S.Path_Idx)); Y := S.Path_Y (Natural (S.Path_Idx));
+         end if;
+         if Hero.X_Px /= X or else Hero.Y_Px /= Y then
+            Step_Toward (Ctx, S, Hero, X, Y, 4);
+            Dirty := True;
+         end if;
+         if S.Path_Idx < S.Path_Len and then Hero.X_Px = X and then Hero.Y_Px = Y then
+            S.Path_Idx := S.Path_Idx + 1;
+            Dirty := True;
+         end if;
+      end if;
+      if Hero.X_Px /= Old_X or else Hero.Y_Px /= Old_Y then
+         Hero.Action := 6;
+         for I in 0 .. 65534 loop
+            exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
+            if Trig.Kind = 1 and then Hero.X_Px / Tile_W >= I32 (Trig.Tile_X0)
+              and then Hero.X_Px / Tile_W <= I32 (Trig.Tile_X1)
+              and then Hero.Y_Px / Tile_H >= I32 (Trig.Tile_Y0)
+              and then Hero.Y_Px / Tile_H <= I32 (Trig.Tile_Y1)
+            then
+               if Trig.Req_Title_Id /= 0 and then not Has_Title_Bit (S, U32 (Trig.Req_Title_Id)) then
+                  Hero.X_Px := Old_X; Hero.Y_Px := Old_Y;
+                  Hero.Target_X := Old_X; Hero.Target_Y := Old_Y;
+                  Hero.Sub_X := 0; Hero.Sub_Y := 0;
+                  Hero.Action := 0;
+                  S.Path_Len := 0; S.Path_Idx := 0; S.Target_Door_Idx := Invalid_Idx_U16;
+                  Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
+                  Dirty := True;
+                  exit;
+               end if;
+               if Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Trig.Set_Title_Id)); end if;
+               Load_Map_Internal (Ctx, S, U32 (Trig.Target_Map_Id));
+               Get_Entity (Player_Ent, Hero, Ok);
+               if Trig.Dest_Tile_X /= 0 or else Trig.Dest_Tile_Y /= 0 then
+                  Hero.X_Px := I32 (Trig.Dest_Tile_X) * Tile_W + Tile_W / 2;
+                  Hero.Y_Px := I32 (Trig.Dest_Tile_Y) * Tile_H + Tile_H / 2;
+                  Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px;
+                  Hero.Sub_X := 0; Hero.Sub_Y := 0;
+               end if;
+               Dirty := True;
+               return;
+            end if;
+         end loop;
+      elsif not Attacked and then not ((S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0) and then (Hero.Sub_X /= 0 or else Hero.Sub_Y /= 0)) then Hero.Action := 0;
+      end if;
+      if Hero.Action /= Old_Action then
+         if Hero.Action = 0 then
+            Hero.Anim_Tick := 0;
+            Hero.Frame_Idx := Idle_Frame_For (Ctx, Hero.Pox_Asset_Id, Hero.Facing);
+         end if;
+         Dirty := True;
+      end if;
+
+      if Hero.Recovery_Ticks = 0 and then Hero.CC_Ticks = 0
+        and then S.Target_Door_Idx < 64 and then Read_Trigger (Ctx, S, S.Target_Door_Idx, Trig)
+        and then Trig.Kind = 2
+        and then Near (Hero.X_Px, Hero.Y_Px, I32 (Trig.Tile_X0) * Tile_W + Tile_W / 2,
+                       I32 (Trig.Tile_Y0) * Tile_H + Tile_H / 2, 64)
+      then
+         if Trig.Req_Title_Id /= 0 and then not Has_Title_Bit (S, U32 (Trig.Req_Title_Id)) then
+            Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
+         else
+            if Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Trig.Set_Title_Id)); end if;
+            S.Door_Open_Mask := S.Door_Open_Mask xor Shift_Left (U64 (1), Natural (S.Target_Door_Idx));
+            Enqueue_Audio (Ctx, Sfx_Door_Id, 200,
+              Stereo_Pan (Hero.X_Px, I32 (Trig.Tile_X0) * Tile_W + Tile_W / 2), 0);
+            Set_Status (S, "Door toggled", "Tür umgeschaltet");
+         end if;
+         S.Target_Door_Idx := Invalid_Idx_U16;
+         Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px; S.Path_Len := 0; S.Path_Idx := 0;
+         Dirty := True;
+      end if;
+      if Hero.Recovery_Ticks = 0 and then Hero.CC_Ticks = 0
+        and then S.Target_Chest_Slot < Max_Entities and then Slot_Is_Valid (S.Target_Chest_Slot)
+      then
+         H := Slot_Handle (S.Target_Chest_Slot); Get_Entity (H, E, Ok);
+         if Ok and then E.Kind = Kind_Chest and then Near (Hero.X_Px, Hero.Y_Px, E.X_Px, E.Y_Px, 52) then
+            Collect_Loot (S, H, E, Ok);
+            S.Target_Chest_Slot := Invalid_Idx_U16;
+            Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px; S.Path_Len := 0; S.Path_Idx := 0;
+            Dirty := True;
+         end if;
+      end if;
+      if Hero.Recovery_Ticks = 0 and then Hero.CC_Ticks = 0
+        and then S.Target_Npc_Slot < Max_Entities and then Slot_Is_Valid (S.Target_Npc_Slot)
+      then
+         Get_Entity (Slot_Handle (S.Target_Npc_Slot), E, Ok);
+         if Ok and then E.Kind = Kind_Npc and then Near (Hero.X_Px, Hero.Y_Px, E.X_Px, E.Y_Px, 84) then
+            Cnv_Speaker_Name_Id := E.Name_Str_Id;
+            if E.Cnv_Id /= Invalid_Idx_U16 then
+               Open_Conversation_By_Id_With_Titles
+                 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (E.Cnv_Id), Cnv_State,
+                  S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
+            else
+               Open_Conversation_With_Titles
+                 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, "corvus1.cnv", Cnv_State,
+                  S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
+            end if;
+            Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px; S.Path_Len := 0; S.Path_Idx := 0;
+            S.Target_Npc_Slot := Invalid_Idx_U16;
+            Set_Entity (Player_Ent, Hero, Ok);
+            Apply_Cnv_Effects (Ctx, S);
+            Get_Entity (Player_Ent, Hero, Ok);
+            Dirty := True;
+         end if;
+      end if;
+
+      --  Projectiles use fixed entity slots and a bounded lifetime.
+      for Slot in 0 .. Max_Entities - 1 loop
+         if Slot_Is_Valid (U16 (Slot)) then
+            H := Slot_Handle (U16 (Slot)); Get_Entity (H, P, Ok);
+            if Ok and then P.Kind = Kind_Projectile then
+               Dirty := True; Attacked := True;
+               Step_Toward (Ctx, S, P, P.Target_X, P.Target_Y, 16, False);
+               Wall_Hit := not Is_Walkable_Px (Ctx, S, P.X_Px, P.Y_Px);
+               P.Base_Stats (1) := P.Base_Stats (1) + 1;
+               Spawned := False;
+               for ES in 0 .. Max_Entities - 1 loop
+                  exit when Wall_Hit;
+                  if Slot_Is_Valid (U16 (ES)) then
+                     Get_Entity (Slot_Handle (U16 (ES)), E, Ok);
+                     if Ok and then E.Kind = Kind_Enemy and then E.Hp > 0
+                       and then Near (P.X_Px, P.Y_Px, E.X_Px, E.Y_Px, 28)
+                     then
+                        Apply_Hit (S.Campaign.Ruleset, S.Combat, S.Rng_Seed, Hero, E,
+                          (if P.Base_Stats (0) = 1 then 8 + S.Combat.Bow_Bonus else 12 + S.Combat.Mysticism),
+                          (if P.Base_Stats (0) = 2 then 15 else 0), False, FDmg, TCC);
+                        Push_Fx (S, E.X_Px, E.Y_Px, FDmg,
+                          Kind => (if TCC /= 0 or else FDmg >= 18 then 1 else 0));
+                        E.Alert_Cone_Ticks := 75;
+                        Set_Entity (Slot_Handle (U16 (ES)), E, Ok);
+                        Spawned := True;
+                        Enqueue_Audio (Ctx, Sfx_Arrow_Id, 170, Stereo_Pan (Hero.X_Px, E.X_Px), 0);
+                        exit;
+                     end if;
+                  end if;
+               end loop;
+               if Wall_Hit or else Spawned or else Near (P.X_Px, P.Y_Px, P.Target_X, P.Target_Y, 16)
+                 or else P.Base_Stats (1) > 30
+               then Free_Entity (H);
+               else Set_Entity (H, P, Ok);
+               end if;
+            end if;
+         end if;
+      end loop;
+
+      Radius := (if S.Shadow_Ticks > 0 then 50 else I32'Max (50, 140 - I32'Max (0, S.Combat.Stealth)));
+      for Slot in 0 .. Max_Entities - 1 loop
+         if Slot_Is_Valid (U16 (Slot)) then
+            H := Slot_Handle (U16 (Slot)); Get_Entity (H, E, Ok);
+            if Ok and then E.Kind = Kind_Enemy and then E.Hp > 0 then
+               declare
+                  Old_EX : constant I32 := E.X_Px;
+                  Old_EY : constant I32 := E.Y_Px;
+                  Old_Alert : constant U16 := E.Alert_Cone_Ticks;
+                  Old_Action : constant U8 := E.Action;
+               begin
+                  if E.Alert_Cone_Ticks > 0 then E.Alert_Cone_Ticks := E.Alert_Cone_Ticks - 1; Dirty := True; end if;
+                  if E.Recovery_Ticks > 0 then E.Recovery_Ticks := E.Recovery_Ticks - 1; Dirty := True; end if;
+                  if E.CC_Ticks > 0 then E.CC_Ticks := E.CC_Ticks - 1; Dirty := True; end if;
+                  if E.CC_Ticks = 0 and then Hero.Hp > 0
+                    and then (Near (E.X_Px, E.Y_Px, Hero.X_Px, Hero.Y_Px, Radius)
+                      or else (E.Alert_Cone_Ticks > 0 and then Near (E.X_Px, E.Y_Px, Hero.X_Px, Hero.Y_Px, 280)))
+                  then
+                     E.Alert_Cone_Ticks := 75;
+                     E.Target_X := Hero.X_Px; E.Target_Y := Hero.Y_Px;
+                     if Near (E.X_Px, E.Y_Px, Hero.X_Px, Hero.Y_Px, 56) then
+                        E.Action := (if E.Recovery_Ticks > 0 and then Old_Action = 1 then 1 else 0);
+                        if E.Recovery_Ticks = 0 then
+                           Apply_Hit (S.Campaign.Ruleset, Enemy_Stats, S.Rng_Seed, E, Hero, 4, 6, True, FDmg, TCC);
+                           Push_Fx (S, Hero.X_Px, Hero.Y_Px, FDmg, Kind => 2);
+                           Hero.Recovery_Ticks := I32' Max (Hero.Recovery_Ticks, S.Combat.Hit_Recovery);
+                           E.Recovery_Ticks := 22; E.Action := 1;
+                           E.Anim_Tick := 0; E.Frame_Idx := U16'Last;
+                           Enqueue_Audio (Ctx, Sfx_Grunt_Id, 180, Stereo_Pan (Hero.X_Px, E.X_Px), 0);
+                        end if;
+                     else
+                        Step_Toward (Ctx, S, E, Hero.X_Px, Hero.Y_Px,
+                          (if E.Is_Champion and then E.Champ_Trait = Champ_Extra_Fast then 3 else 2));
+                        E.Action := (if E.X_Px /= Old_EX or else E.Y_Px /= Old_EY then 6 else 0);
+                     end if;
+                  else E.Action := 0;
+                  end if;
+                  if E.X_Px /= Old_EX or else E.Y_Px /= Old_EY or else E.Action /= 0
+                    or else E.Action /= Old_Action or else E.Alert_Cone_Ticks /= Old_Alert
+                  then
+                     Dirty := True;
+                  end if;
+                  Advance_Entity_Anim (E, Old_Action);
+                  Set_Entity (H, E, Ok);
+               end;
+            end if;
+         end if;
+      end loop;
+
+      if S.Campaign.Ruleset = ARPG_D2 or else S.Party_Joined then
+         Get_Entity (Companion_Ent, Comp, Ok);
+         if Ok then
+            Old_Comp_Action := Comp.Action;
+            if Comp.Recovery_Ticks > 0 then Comp.Recovery_Ticks := Comp.Recovery_Ticks - 1; Dirty := True; end if;
+            for Slot in 0 .. Max_Entities - 1 loop
+               if Slot_Is_Valid (U16 (Slot)) then
+                  Get_Entity (Slot_Handle (U16 (Slot)), E, Ok);
+                  if Ok and then E.Kind = Kind_Enemy and then E.Hp > 0
+                    and then Near (Comp.X_Px, Comp.Y_Px, E.X_Px, E.Y_Px, 180)
+                    and then (not S.Stealth_Sync or else Attacked or else E.Alert_Cone_Ticks > 0)
+                  then
+                     D := (Integer_64 (E.X_Px) - Integer_64 (Comp.X_Px)) ** 2
+                       + (Integer_64 (E.Y_Px) - Integer_64 (Comp.Y_Px)) ** 2;
+                     if D < Best_Dist then Best_Dist := D; Best_Slot := U16 (Slot); end if;
+                  end if;
+               end if;
+            end loop;
+            X := Comp.X_Px; Y := Comp.Y_Px;
+            Comp.Action := (if Comp.Recovery_Ticks > 0 and then Old_Comp_Action = 1 then 1 else 0);
+            if Best_Slot /= Invalid_Idx_U16 then
+               H := Slot_Handle (Best_Slot); Get_Entity (H, E, Ok);
+               case S.Doctrine is
+                  when Peel_For_Player =>
+                     X := (Hero.X_Px + E.X_Px) / 2; Y := (Hero.Y_Px + E.Y_Px) / 2;
+                  when Kite_Max_Range =>
+                     if Near (Comp.X_Px, Comp.Y_Px, E.X_Px, E.Y_Px, 100) then
+                        X := Comp.X_Px + (Comp.X_Px - E.X_Px); Y := Comp.Y_Px + (Comp.Y_Px - E.Y_Px);
+                     end if;
+                  when Hold_And_Ambush => null;
+                  when Cast_Threshold =>
+                     if Hero.Hp * 2 < Hero.Max_Hp and then Comp.Recovery_Ticks = 0 then
+                        Push_Fx (S, Hero.X_Px, Hero.Y_Px, I32'Min (4, Hero.Max_Hp - Hero.Hp), Kind => 3);
+                        Hero.Hp := I32' Min (Hero.Max_Hp, Hero.Hp + 4);
+                        Comp.Recovery_Ticks := 30; Comp.Action := 1; Dirty := True;
+                        Comp.Anim_Tick := 0; Comp.Frame_Idx := U16'Last;
+                     end if;
+               end case;
+               if Comp.Recovery_Ticks = 0 then
+                  Apply_Hit (S.Campaign.Ruleset, Enemy_Stats, S.Rng_Seed, Comp, E, 3, 0, False, FDmg, TCC);
+                  Push_Fx (S, E.X_Px, E.Y_Px, FDmg,
+                    Kind => (if TCC /= 0 or else FDmg >= 18 then 1 else 0));
+                  E.Alert_Cone_Ticks := 75;
+                  Set_Entity (H, E, Ok);
+                  Comp.Recovery_Ticks := 24; Comp.Action := 1; Dirty := True;
+                  Comp.Anim_Tick := 0; Comp.Frame_Idx := U16'Last;
+               end if;
+            elsif not Near (Comp.X_Px, Comp.Y_Px, Hero.X_Px, Hero.Y_Px, 51) then
+               X := Hero.X_Px; Y := Hero.Y_Px;
+            end if;
+            if X /= Comp.X_Px or else Y /= Comp.Y_Px then
+               declare
+                  Old_CX : constant I32 := Comp.X_Px;
+                  Old_CY : constant I32 := Comp.Y_Px;
+               begin
+                  Step_Toward (Ctx, S, Comp, X, Y, 3);
+                  if Comp.X_Px /= Old_CX or else Comp.Y_Px /= Old_CY then
+                     Comp.Action := 6; Dirty := True;
+                  end if;
+               end;
+            end if;
+            Comp.Target_X := X; Comp.Target_Y := Y;
+            Advance_Entity_Anim (Comp, Old_Comp_Action);
+            Set_Entity (Companion_Ent, Comp, Ok);
+         end if;
+      end if;
+
+      --  Resolve deaths after every damage source, once per occupied enemy slot.
+      for Slot in 0 .. Max_Entities - 1 loop
+         if Slot_Is_Valid (U16 (Slot)) then
+            H := Slot_Handle (U16 (Slot)); Get_Entity (H, E, Ok);
+            if Ok and then E.Kind = Kind_Enemy and then E.Hp <= 0 then
+               S.Campaign.Training_Pts := S.Campaign.Training_Pts +
+                 (if E.Is_Champion or else Is_Overrun_Map (S.Campaign, U16 (S.Cur_Map_Idx)) then 5 else 3);
+               if E.Is_Champion then
+                  S.Gear.Monster_Trophies := S.Gear.Monster_Trophies + 1;
+                  if S.Campaign.Ruleset = ARPG_D2 and then S.Gear.Monster_Trophies mod 3 = 0 then
+                     Collect_Ward_Sigil (S.Campaign);
+                  end if;
+               end if;
+               Enqueue_Audio (Ctx, Sfx_Kill_Id, 210, Stereo_Pan (Hero.X_Px, E.X_Px), 0);
+               Free_Entity (H);
+               if S.Target_Enemy_Slot = U16 (Slot) then
+                  S.Target_Enemy_Slot := Invalid_Idx_U16;
+                  Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px; S.Path_Len := 0; S.Path_Idx := 0;
+               end if;
+               Alloc_Entity (Kind_Chest, Drop_H, Ok);
+               if Ok then
+                  Get_Entity (Drop_H, P, Ok);
+                  P.X_Px := E.X_Px; P.Y_Px := E.Y_Px;
+                  P.Target_X := E.X_Px; P.Target_Y := E.Y_Px;
+                  P.Is_Champion := E.Is_Champion;
+                  Item := Roll_Item (0, S.Rng_Seed, S.Campaign.Ruleset,
+                    Min_Rarity => (if E.Is_Champion then Rarity_Rare else Rarity_Normal));
+                  Spawn_Level_Item (Item, Item_Idx, Ok);
+                  if Ok then P.Equip_Items (Slot_Weapon) := Item_Idx; end if;
+                  Set_Entity (Drop_H, P, Ok);
+               end if;
+               Set_Status (S, "Enemy defeated: spoils and training earned", "Feind besiegt: Beute und Trainingspunkte");
+               Dirty := True;
+            end if;
+         end if;
+      end loop;
+      if S.Auto_Pickup and then S.Campaign.Ruleset = ARPG_D2 then
+         for Slot in 0 .. Max_Entities - 1 loop
+            if Slot_Is_Valid (U16 (Slot)) then
+               H := Slot_Handle (U16 (Slot)); Get_Entity (H, E, Ok);
+               if Ok and then E.Kind = Kind_Chest
+                 and then Near (Hero.X_Px, Hero.Y_Px, E.X_Px, E.Y_Px, 42)
+               then
+                  Collect_Loot (S, H, E, Ok);
+                  if Ok then
+                     if S.Target_Chest_Slot = U16 (Slot) then
+                        S.Target_Chest_Slot := Invalid_Idx_U16;
+                     end if;
+                     Dirty := True;
+                  end if;
+               end if;
+            end if;
+         end loop;
+      end if;
+   end Live_Tick;
+
+   procedure Core_Tick (Ctx_Ptr : System.Address; Input_Ptr : System.Address) is
+      Edge  : U32;
+      Act   : U32;
+      Rec   : Entity_Record;
+      Comp  : Entity_Record;
+      Has_P : Boolean;
+      Ok    : Boolean;
+      Dirty : Boolean := False;
+      Dummy_Trig, Dummy_Fin : Boolean;
+   begin
+      if Ctx_Ptr = System.Null_Address or else Input_Ptr = System.Null_Address or else Save_Ptr = System.Null_Address then
+         return;
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Ctx_Ptr, Import => True;
+         Inp : SoA_Input_State    with Address => Input_Ptr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         Edge := Inp.Pressed_Edge_Mask;
+         Dirty := Edge /= 0;
+         S.Tick_Counter := S.Tick_Counter + 1;
+         S.Rng_Seed := S.Rng_Seed + 17;
+
+         Get_Entity (Player_Ent, Rec, Has_P);
+
+         if (Edge and In_Lang_Toggle) /= 0 then
+            S.Campaign.Language := (if S.Campaign.Language = Lang_EN then Lang_DE else Lang_EN);
+            Dirty := True;
+         end if;
+         if (Edge and In_Pause) /= 0 then
+            S.Paused := not S.Paused;
+            Dirty := True;
+         end if;
+         if (Edge and In_Combat) /= 0 then
+            if S.Paused or else (not Has_P)
+              or else (Rec.Recovery_Ticks = 0 and then Rec.CC_Ticks = 0)
+            then
+               S.Combat_On := not S.Combat_On;
+               Refresh_Hero_Stats (Ctx, S);
+               Dirty := True;
+            end if;
+         end if;
+         if (Edge and In_Weapon_Swap) /= 0 then
+            Toggle_Weapon_Swap (S.Gear);
+            Refresh_Hero_Stats (Ctx, S);
+            Dirty := True;
+         end if;
+         if (Edge and In_Doctrine) /= 0 then
+            S.Party_Joined := True;
+            S.Doctrine := (case S.Doctrine is
+                             when Hold_And_Ambush => Kite_Max_Range,
+                             when Kite_Max_Range  => Peel_For_Player,
+                             when Peel_For_Player => Cast_Threshold,
+                             when Cast_Threshold  => Hold_And_Ambush);
+            Get_Entity (Companion_Ent, Comp, Ok);
+            if Ok then
+               Comp.Doctrine := S.Doctrine;
+               Set_Entity (Companion_Ent, Comp, Ok);
+            end if;
+            Dirty := True;
+         end if;
+         if (Edge and In_Stealth_Sync) /= 0 then
+            S.Party_Joined := True;
+            S.Stealth_Sync := not S.Stealth_Sync;
+            Get_Entity (Companion_Ent, Comp, Ok);
+            if Ok then
+               Comp.Stealth_Sync_Hold := S.Stealth_Sync;
+               Set_Entity (Companion_Ent, Comp, Ok);
+            end if;
+            Dirty := True;
+         end if;
+
+         --  Order-queueing during True Tactical Pause OR 1-action stun input buffer
+         if Has_P then
+            if S.Paused and then (Edge and (In_Mouse_L or In_Mouse_R)) /= 0 then
+               Rec.Queued_Order_Valid := True;
+               Rec.Queued_Order_X := Inp.Mouse_X;
+               Rec.Queued_Order_Y := Inp.Mouse_Y;
+               Set_Entity (Player_Ent, Rec, Ok);
+               Dirty := True;
+            elsif not S.Paused then
+               if Rec.Cast_Cooldown_Ticks > 0 then
+                  Rec.Cast_Cooldown_Ticks := Rec.Cast_Cooldown_Ticks - 1;
+                  Dirty := True;
+               end if;
+               if (Rec.Recovery_Ticks > 0 or else Rec.CC_Ticks > 0)
+                 and then (Edge and (In_Cast or In_Skill_1 or In_Skill_2 or In_Skill_3 or In_Skill_4 or In_Combat)) /= 0
+               then
+                  Buffer_Action_During_Stun (Rec, Edge);
+               end if;
+               if Rec.CC_Ticks > 0 then
+                  Rec.CC_Ticks := Rec.CC_Ticks - 1;
+                  Dirty := True;
+               end if;
+               if Rec.Recovery_Ticks > 0 then
+                  Rec.Recovery_Ticks := Rec.Recovery_Ticks - 1;
+                  Dirty := True;
+               end if;
+               if Rec.Recovery_Ticks = 0 and then Rec.CC_Ticks = 0 then
+                  Act := Consume_Buffered_Action (Rec);
+                  if Act /= 0 then
+                     Cast_Action (Ctx, S, Rec, Act, Inp.Mouse_X, Inp.Mouse_Y, Dirty);
+                     if (Act and In_Combat) /= 0 then
+                        S.Combat_On := not S.Combat_On;
+                        Set_Entity (Player_Ent, Rec, Ok);
+                        Refresh_Hero_Stats (Ctx, S);
+                        Dirty := True;
+                     end if;
+                  end if;
+                  if Rec.Queued_Order_Valid then
+                     Set_Entity (Player_Ent, Rec, Ok);
+                     C_Move_To (Rec.Queued_Order_X, Rec.Queued_Order_Y);
+                     Get_Entity (Player_Ent, Rec, Ok);
+                     Rec.Queued_Order_Valid := False;
+                     Dirty := True;
+                  end if;
+                  Cast_Action (Ctx, S, Rec, Edge, Inp.Mouse_X, Inp.Mouse_Y, Dirty);
+               end if;
+               Live_Tick (Ctx, S, Rec, Dirty);
+               --  Pause idle stance ticks so stationary frames sleep at ~0% CPU.
+               if Dirty and then Has_Pak_Cache and then Ctx.Pak_Base /= System.Null_Address
+                 and then Rec.Pox_Asset_Id /= Invalid_Asset_Id
+               then
+                  SoA.Animation.Advance_Anim
+                    (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache,
+                     Rec.Pox_Asset_Id, U32 (Rec.Action), U32 (Rec.Facing),
+                     Rec.Anim_Tick, Rec.Frame_Idx, Dummy_Trig, Dummy_Fin);
+               end if;
+               Set_Entity (Player_Ent, Rec, Ok);
+            end if;
+         end if;
+
+         S.Last_Buttons := Inp.Buttons_Mask;
+         if Dirty then
+            S.Hud_Dirty := S.Hud_Dirty + 1;
+         end if;
+         Ctx.Hud_Dirty_Gen := S.Hud_Dirty;
+         Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (not Dirty);
+      end;
+   end Core_Tick;
+
+   function Current_Lang return Lang_Kind is
+   begin
+      if Save_Ptr = System.Null_Address then
+         return Lang_EN;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         return S.Campaign.Language;
+      end;
+   end Current_Lang;
+
+   function Current_Ruleset return Ruleset_Mode is
+   begin
+      if Save_Ptr = System.Null_Address then
+         return Classic_Purist;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         return S.Campaign.Ruleset;
+      end;
+   end Current_Ruleset;
+
+   function Current_Hud_Dirty_Gen return U16 is
+   begin
+      if Save_Ptr = System.Null_Address then
+         return 0;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         return S.Hud_Dirty;
+      end;
+   end Current_Hud_Dirty_Gen;
+
+   function Current_Paused return Boolean is
+   begin
+      if Save_Ptr = System.Null_Address then
+         return False;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         return S.Paused;
+      end;
+   end Current_Paused;
+
+   function Player_Handle return Entity_Handle is
+   begin
+      return Player_Ent;
+   end Player_Handle;
+
+   procedure Load_Map_By_Id (Pak_Base : System.Address; Pak_Size : U64; Map_Idx : U32) is
+      pragma Unreferenced (Pak_Base, Pak_Size);
+   begin
+      if Last_Ctx_Addr /= System.Null_Address and then Save_Ptr /= System.Null_Address then
+         declare
+            Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+            S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+         begin
+            Load_Map_Internal (Ctx, S, Map_Idx);
+         end;
+      end if;
+   end Load_Map_By_Id;
+
+   procedure Quartermaster_Gamble (Seed : U16; Out_Item : out Item_Instance; Ok : out Boolean) is
+   begin
+      Out_Item := (others => <>);
+      Ok := False;
+      if Save_Ptr = System.Null_Address then
+         return;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         if S.Gear.Crowns >= 25 then
+            S.Gear.Crowns := S.Gear.Crowns - 25;
+            Out_Item := Roll_Item (12, Seed, S.Campaign.Ruleset);
+            Ok := True;
+         end if;
+      end;
+   end Quartermaster_Gamble;
+
+   procedure Cycle_Companion_Doctrine is
+      Comp : Entity_Record;
+      Ok   : Boolean;
+   begin
+      if Save_Ptr /= System.Null_Address then
+         declare
+            S : Save_World_Record with Address => Save_Ptr, Import => True;
+         begin
+            S.Party_Joined := True;
+            S.Doctrine := (case S.Doctrine is
+                             when Hold_And_Ambush => Kite_Max_Range,
+                             when Kite_Max_Range  => Peel_For_Player,
+                             when Peel_For_Player => Cast_Threshold,
+                             when Cast_Threshold  => Hold_And_Ambush);
+            Get_Entity (Companion_Ent, Comp, Ok);
+            if Ok then
+               Comp.Doctrine := S.Doctrine;
+               Set_Entity (Companion_Ent, Comp, Ok);
+            end if;
+            S.Hud_Dirty := S.Hud_Dirty + 1;
+            if Last_Ctx_Addr /= System.Null_Address then
+               declare
+                  Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+               begin
+                  Ctx.Hud_Dirty_Gen := S.Hud_Dirty;
+               end;
+            end if;
+         end;
+      end if;
+   end Cycle_Companion_Doctrine;
+
+   function Current_Doctrine return Companion_Doctrine is
+   begin
+      if Save_Ptr = System.Null_Address then
+         return Hold_And_Ambush;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         return S.Doctrine;
+      end;
+   end Current_Doctrine;
+
+   function Active_Cnv_VM return Cnv_VM_State is
+   begin
+      return Cnv_State;
+   end Active_Cnv_VM;
+
+   function Hero_Combat_Stats return Combat_State is
+      Zero_C : Combat_State;
+   begin
+      if Save_Ptr = System.Null_Address then
+         return Zero_C;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         return S.Combat;
+      end;
+   end Hero_Combat_Stats;
+
+   function Hero_Campaign return Campaign_State is
+      Zero_M : Campaign_State;
+   begin
+      if Save_Ptr = System.Null_Address then
+         return Zero_M;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         return S.Campaign;
+      end;
+   end Hero_Campaign;
+
+   procedure Get_Active_Gear (Out_Gear : out Hero_Gear_State) is
+   begin
+      if Save_Ptr = System.Null_Address then
+         Init_Hero_Gear (Out_Gear);
+         return;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         Out_Gear := S.Gear;
+      end;
+   end Get_Active_Gear;
+
+   procedure Set_Active_Gear (G : Hero_Gear_State) is
+   begin
+      if Save_Ptr /= System.Null_Address and then Last_Ctx_Addr /= System.Null_Address then
+         declare
+            S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+            Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         begin
+            S.Gear := G;
+            Refresh_Hero_Stats (Ctx, S);
+            S.Hud_Dirty := S.Hud_Dirty + 1;
+            Ctx.Hud_Dirty_Gen := S.Hud_Dirty;
+         end;
+      end if;
+   end Set_Active_Gear;
+
+   procedure Dump_HUD_Text_EN_DE
+     (Lang    : Lang_Kind;
+      Out_Buf : out String;
+      Out_Len : out Natural)
+   is
+      Msg_EN : constant String := "Siege of Avalon - Char Sheet / Reliquary / Breakpoints";
+      Msg_DE : constant String := "Belagerung von Avalon - Charakterbögen / Reliquiar / Schwellenwerte";
+      N      : Natural;
+   begin
+      Out_Buf := (others => ' ');
+      if Lang = Lang_DE then
+         N := (if Msg_DE'Length <= Out_Buf'Length then Msg_DE'Length else Out_Buf'Length);
+         for I in 1 .. N loop
+            Out_Buf (Out_Buf'First + I - 1) := Msg_DE (Msg_DE'First + I - 1);
+         end loop;
+      else
+         N := (if Msg_EN'Length <= Out_Buf'Length then Msg_EN'Length else Out_Buf'Length);
+         for I in 1 .. N loop
+            Out_Buf (Out_Buf'First + I - 1) := Msg_EN (Msg_EN'First + I - 1);
+         end loop;
+      end if;
+      Out_Len := N;
+   end Dump_HUD_Text_EN_DE;
+
+   function Has_Non_Ascii (S : String; Len : Natural) return Boolean is
+   begin
+      for I in 1 .. Len loop
+         if Character'Pos (S (S'First + I - 1)) >= 128 then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Has_Non_Ascii;
+
+   function Slices_Distinct
+     (A     : String;
+      A_Len : Natural;
+      B     : String;
+      B_Len : Natural) return Boolean
+   is
+   begin
+      if A_Len /= B_Len then
+         return True;
+      end if;
+      for I in 1 .. A_Len loop
+         if A (A'First + I - 1) /= B (B'First + I - 1) then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Slices_Distinct;
+
+   function BStr_Distinct (A, B : BStr) return Boolean is
+   begin
+      if A.Len = 0 or else B.Len = 0 then
+         return False;
+      end if;
+      return Slices_Distinct (A.Data, Natural (A.Len), B.Data, Natural (B.Len));
+   end BStr_Distinct;
+
+   function BStr_Has_Non_Ascii (B : BStr) return Boolean is
+   begin
+      return Has_Non_Ascii (B.Data, Natural (B.Len));
+   end BStr_Has_Non_Ascii;
+
+   procedure Find_Test_Gear_Ids
+     (Pak_Base     : System.Address;
+      Pak_Size     : U64;
+      Header       : Pak_Header;
+      Weap_Id      : out U16;
+      Best_Dmg_Idx : out Dmg_Index;
+      Armor_Id     : out U16;
+      Best_Res_Idx : out Res_Index;
+      Found        : out Boolean)
+   is
+      Rec     : Item_Record;
+      Ok      : Boolean;
+      Found_W : Boolean := False;
+      Found_A : Boolean := False;
+   begin
+      Weap_Id := 0;
+      Best_Dmg_Idx := 0;
+      Armor_Id := 0;
+      Best_Res_Idx := 0;
+      Found := False;
+      if Header.Items_Count = 0 then
+         return;
+      end if;
+      for I in 0 .. Header.Items_Count - 1 loop
+         Read_Item_Record (Pak_Base, Pak_Size, Header, I, Rec, Ok);
+         exit when not Ok;
+         if not Found_W and then Rec.Item_Type = 1 then
+            for D in Dmg_Index loop
+               if Rec.Dmg_Max (Integer (D)) >= 10 then
+                  Weap_Id := U16 (I);
+                  Best_Dmg_Idx := D;
+                  Found_W := True;
+                  exit;
+               end if;
+            end loop;
+         end if;
+         if not Found_A and then Rec.Item_Type = 2 then
+            for R in Res_Index loop
+               if Rec.Res_Inv (Integer (R)) >= 5 then
+                  Armor_Id := U16 (I);
+                  Best_Res_Idx := R;
+                  Found_A := True;
+                  exit;
+               end if;
+            end loop;
+         end if;
+         exit when Found_W and then Found_A;
+      end loop;
+      Found := Found_W and then Found_A;
+   end Find_Test_Gear_Ids;
+
+   function Try_Open_Bilingual_Cnv
+     (Pak_Base : System.Address;
+      Pak_Size : U64;
+      Header   : Pak_Header;
+      Name     : String) return Boolean
+   is
+      VM        : Cnv_VM_State;
+      Ok        : Boolean;
+      Say_EN    : String (1 .. 512);
+      Say_DE    : String (1 .. 512);
+      C0_EN     : String (1 .. 256);
+      C0_DE     : String (1 .. 256);
+      Len_EN    : Natural;
+      Len_DE    : Natural;
+      C0_Len_EN : Natural;
+      C0_Len_DE : Natural;
+   begin
+      Open_Conversation (Pak_Base, Pak_Size, Header, Name, VM, 1, 0, Ok);
+      if not Ok or else not VM.Active then
+         return False;
+      end if;
+      Render_Node_Text (Pak_Base, Pak_Size, Header, VM, Lang_EN, Say_EN, Len_EN, C0_EN, C0_Len_EN);
+      Render_Node_Text (Pak_Base, Pak_Size, Header, VM, Lang_DE, Say_DE, Len_DE, C0_DE, C0_Len_DE);
+      return Len_EN > 0
+        and then Len_DE > 0
+        and then Slices_Distinct (Say_EN, Len_EN, Say_DE, Len_DE)
+        and then Has_Non_Ascii (Say_DE, Len_DE)
+        and then (if C0_Len_EN > 0 then C0_EN (1) /= ASCII.NUL else True)
+        and then (if C0_Len_DE > 0 then C0_DE (1) /= ASCII.NUL else True);
+   end Try_Open_Bilingual_Cnv;
+
+   function C_Get_Lang return U8 is
+   begin
+      return U8 (Lang_Kind'Pos (Current_Lang));
+   end C_Get_Lang;
+
+   function C_Get_Ruleset return U8 is
+   begin
+      return U8 (Ruleset_Mode'Pos (Current_Ruleset));
+   end C_Get_Ruleset;
+
+   function C_Get_Hud_Dirty_Gen return U16 is
+   begin
+      return Current_Hud_Dirty_Gen;
+   end C_Get_Hud_Dirty_Gen;
+
+   function C_Is_Paused return Interfaces.C.Extensions.bool is
+   begin
+      return Interfaces.C.Extensions.bool (Current_Paused);
+   end C_Is_Paused;
+
+   function C_Get_Doctrine return U8 is
+   begin
+      return U8 (Companion_Doctrine'Pos (Current_Doctrine));
+   end C_Get_Doctrine;
+
+   procedure C_Load_Map (Map_Idx : U32) is
+   begin
+      Load_Map_By_Id (System.Null_Address, 0, Map_Idx);
+   end C_Load_Map;
+
+   function C_Get_Hud_Banner
+     (Lang    : U8;
+      Out_Buf : System.Address;
+      Cap     : U32) return U32
+   is
+      Buf : String (1 .. 256);
+      Len : Natural;
+      L   : constant Lang_Kind := (if Lang = 1 then Lang_DE else Lang_EN);
+      N   : Natural;
+   begin
+      if Out_Buf = System.Null_Address or else Cap = 0 then
+         return 0;
+      end if;
+      Dump_HUD_Text_EN_DE (L, Buf, Len);
+      N := (if Len < Natural (Cap) then Len else Natural (Cap) - 1);
+      declare
+         Dst : Storage_Array (0 .. Storage_Offset (Cap - 1))
+           with Address => Out_Buf, Import => True;
+      begin
+         for I in 0 .. N - 1 loop
+            Dst (Storage_Offset (I)) := Storage_Element (Character'Pos (Buf (1 + I)));
+         end loop;
+         Dst (Storage_Offset (N)) := 0;
+      end;
+      return U32 (N);
+   end C_Get_Hud_Banner;
+
+   procedure C_Get_Breakpoints
+     (Out_Atk_Rec  : System.Address;
+      Out_Hit_Rec  : System.Address;
+      Out_Cast_Rec : System.Address;
+      Out_Restr    : System.Address)
+   is
+      CS : constant Combat_State := Hero_Combat_Stats;
+   begin
+      if Out_Atk_Rec /= System.Null_Address then
+         declare
+            V : I32 with Address => Out_Atk_Rec, Import => True;
+         begin
+            V := CS.Breakpoints.Attack_Recovery_Ticks;
+         end;
+      end if;
+      if Out_Hit_Rec /= System.Null_Address then
+         declare
+            V : I32 with Address => Out_Hit_Rec, Import => True;
+         begin
+            V := CS.Breakpoints.Hit_Recovery_Ticks;
+         end;
+      end if;
+      if Out_Cast_Rec /= System.Null_Address then
+         declare
+            V : I32 with Address => Out_Cast_Rec, Import => True;
+         begin
+            V := CS.Breakpoints.Cast_Recovery_Ticks;
+         end;
+      end if;
+      if Out_Restr /= System.Null_Address then
+         declare
+            V : I32 with Address => Out_Restr, Import => True;
+         begin
+            V := CS.Breakpoints.Restriction_Total;
+         end;
+      end if;
+   end C_Get_Breakpoints;
+
+   function C_Run_Phase2_Selftest return Interfaces.C.Extensions.bool is
+      Weap_Id      : U16;
+      Best_D       : Dmg_Index;
+      Armor_Id     : U16;
+      Best_R       : Res_Index;
+      Ok           : Boolean;
+      Non_Ok       : Boolean;
+      It_Classic   : Item_Instance;
+      It_Magic     : Item_Instance;
+      It_Rare      : Item_Instance;
+      Pool_Idx     : U16;
+      Pool_Out     : Item_Instance;
+      Weap_Norm    : Item_Instance;
+      Weap_Eth     : Item_Instance;
+      Arm_Norm     : Item_Instance;
+      Arm_Eth      : Item_Instance;
+      G_Norm       : Hero_Gear_State;
+      G_Eth        : Hero_Gear_State;
+      Tot_Norm     : Gear_Totals;
+      Tot_Eth      : Gear_Totals;
+      Chest        : Item_Instance;
+      Tot_Oath     : Gear_Totals;
+      Old_Seed     : U16;
+      Craft1       : Item_Instance;
+      Craft2       : Item_Instance;
+      Charm        : Item_Instance;
+      Tot_Bp       : Gear_Totals;
+      Tot_Rel      : Gear_Totals;
+      Vault_Out    : Item_Instance;
+      Cnv_Ok       : Boolean;
+      Cnv_Ent      : Pak_Cnv_Entry;
+      Name_Buf     : String (1 .. 128);
+      Name_Len     : Natural;
+      Col_Addr     : System.Address;
+      Path_Res     : SoA.Pathfinding.Path_Result;
+      Stale_H      : Entity_Handle;
+      Fresh_H      : Entity_Handle;
+      Gen0         : U16;
+      Rst0         : U32;
+   begin
+      if Last_Ctx_Addr = System.Null_Address
+        or else Save_Ptr = System.Null_Address
+        or else not Has_Pak_Cache
+        or else SoA.Arenas.Level_Addr = System.Null_Address
+        or else SoA.Arenas.Vault_Addr = System.Null_Address
+      then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      if Item_Instance'Size /= 160 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         if Ctx.Pak_Base = System.Null_Address then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Find_Test_Gear_Ids (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Weap_Id, Best_D, Armor_Id, Best_R, Ok);
+         if not Ok then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Reset_Level_Items;
+         if Level_Item_Count /= 0 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         It_Classic := Roll_Item (Weap_Id, 10, Classic_Purist);
+         if Get_Rarity (It_Classic) /= Rarity_Normal
+           or else Is_Ethereal (It_Classic)
+           or else Get_Socket_Count (It_Classic) /= 0
+           or else It_Classic.Affix_Prefix /= 0
+           or else It_Classic.Affix_Suffix /= 0
+         then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         It_Magic := Roll_Item (Weap_Id, 10, ARPG_D2);
+         if Get_Rarity (It_Magic) /= Rarity_Magic or else It_Magic.Affix_Prefix = 0 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         It_Rare := Roll_Item (Weap_Id, 40, ARPG_D2, Min_Rarity => Rarity_Rare);
+         if Get_Rarity (It_Rare) /= Rarity_Rare or else It_Rare.Affix_Extra1 = 0 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Spawn_Level_Item (It_Magic, Pool_Idx, Ok);
+         if not Ok or else Level_Item_Count /= 1 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Get_Level_Item (Pool_Idx, Pool_Out, Ok);
+         if not Ok or else Pool_Out.Base_Id /= Weap_Id or else Pool_Out.Roll_Seed /= It_Magic.Roll_Seed then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Weap_Norm := Roll_Item (Weap_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Ethereal => False);
+         Weap_Eth  := Roll_Item (Weap_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Ethereal => True);
+         Arm_Norm  := Roll_Item (Armor_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Ethereal => False);
+         Arm_Eth   := Roll_Item (Armor_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Ethereal => True);
+         if Is_Ethereal (Weap_Norm) or else not Is_Ethereal (Weap_Eth) or else not Is_Ethereal (Arm_Eth) then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Repair_Item (Weap_Eth, Non_Ok);
+         if Non_Ok then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Repair_Item (Weap_Norm, Ok);
+         if not Ok then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Init_Hero_Gear (G_Norm);
+         G_Norm.Equip (Slot_Weapon) := Weap_Norm;
+         G_Norm.Equip_Present (Slot_Weapon) := True;
+         G_Norm.Equip (Slot_Chest1) := Arm_Norm;
+         G_Norm.Equip_Present (Slot_Chest1) := True;
+         Compute_Gear_Totals (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, G_Norm, True, Tot_Norm);
+
+         Init_Hero_Gear (G_Eth);
+         G_Eth.Equip (Slot_Weapon) := Weap_Eth;
+         G_Eth.Equip_Present (Slot_Weapon) := True;
+         G_Eth.Equip (Slot_Chest1) := Arm_Eth;
+         G_Eth.Equip_Present (Slot_Chest1) := True;
+         Compute_Gear_Totals (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, G_Eth, True, Tot_Eth);
+
+         if Tot_Eth.Dmg_Max (Best_D) <= Tot_Norm.Dmg_Max (Best_D)
+           or else Tot_Eth.Res_Inv (Best_R) <= Tot_Norm.Res_Inv (Best_R)
+         then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  Thance Runes (16, 4, 6 = Jah+El+Sol) -> Oathword 1 (Grants_Shadow)
+         Chest := Roll_Item (Armor_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Sockets => 3);
+         Insert_Socket (Chest, 16, 2, Ok);
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         Insert_Socket (Chest, 4, 2, Ok);
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         Insert_Socket (Chest, 6, 2, Ok);
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if Get_Oathword_Id (Chest) /= 1 or else Get_Rarity (Chest) /= Rarity_Oathword then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Init_Hero_Gear (G_Norm);
+         G_Norm.Equip (Slot_Chest1) := Chest;
+         G_Norm.Equip_Present (Slot_Chest1) := True;
+         Compute_Gear_Totals (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, G_Norm, True, Tot_Oath);
+         if not Tot_Oath.Grants_Shadow then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  All 5 Crucible_Recipe variants
+         Init_Hero_Gear (G_Norm);
+         G_Norm.Runes_Count (1) := 3;
+         G_Norm.Runes_Count (2) := 0;
+         Crucible_Transmute (G_Norm, Recipe_Upgrade_3_Runes, Weap_Norm, 1, 1, Ok);
+         if not Ok or else G_Norm.Runes_Count (1) /= 0 or else G_Norm.Runes_Count (2) /= 1 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         G_Norm.Crowns := 1000;
+         Crucible_Transmute (G_Norm, Recipe_Punch_Socket_Rare, It_Rare, 0, 1, Ok);
+         if not Ok or else Get_Socket_Count (It_Rare) /= 1 or else G_Norm.Crowns /= 500 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Old_Seed := It_Magic.Roll_Seed;
+         Crucible_Transmute (G_Norm, Recipe_Reroll_Magic, It_Magic, 2, 1, Ok);
+         if not Ok or else It_Magic.Roll_Seed = Old_Seed or else Get_Rarity (It_Magic) /= Rarity_Magic then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         G_Norm.Monster_Trophies := 2;
+         Craft1 := Roll_Item (Weap_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal);
+         Crucible_Transmute (G_Norm, Recipe_Blood_Craft, Craft1, 0, 1, Ok);
+         if not Ok or else Get_Rarity (Craft1) /= Rarity_Crafted or else Craft1.Affix_Prefix /= 11 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Craft2 := Roll_Item (Armor_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal);
+         Crucible_Transmute (G_Norm, Recipe_Mystic_Craft, Craft2, 0, 2, Ok);
+         if not Ok or else Get_Rarity (Craft2) /= Rarity_Crafted or else Craft2.Affix_Prefix /= 15 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  Charm in Backpack vs Reliquary (6x4)
+         Init_Hero_Gear (G_Norm);
+         Charm := Roll_Item (0, 5, ARPG_D2, Is_Charm_Item => True);
+         Add_To_Backpack (G_Norm, Charm, 1, 2, Ok);
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         Compute_Gear_Totals (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, G_Norm, True, Tot_Bp);
+         if Tot_Bp.Stat_Mods (4) /= 0 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Place_In_Reliquary (G_Norm, Weap_Norm, 1, 1, Non_Ok);
+         if Non_Ok then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Place_In_Reliquary (G_Norm, Charm, 1, 2, Ok);
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         Compute_Gear_Totals (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, G_Norm, True, Tot_Rel);
+         if Tot_Rel.Stat_Mods (4) <= 0 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  1,000-slot Shared Citadel Vault persists across Init_Hero_Gear
+         Init_Shared_Vault;
+         Vault_Deposit (999, Weap_Eth, Ok);
+         if not Ok or else not Vault_Slot_Used (999) then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Init_Hero_Gear (G_Norm);
+         if not Vault_Slot_Used (999) then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Vault_Withdraw (999, Vault_Out, Ok);
+         if not Ok or else Vault_Out.Base_Id /= Weap_Eth.Base_Id or else Vault_Out.Roll_Seed /= Weap_Eth.Roll_Seed then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  Real Ch 1 bilingual .cnv check (EN + DE UTF-8 on same active node)
+         Cnv_Ok := Try_Open_Bilingual_Cnv (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, "enthor.cnv");
+         if not Cnv_Ok then
+            Cnv_Ok := Try_Open_Bilingual_Cnv (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, "olwen.cnv");
+         end if;
+         if not Cnv_Ok and then Pak_Header_Cache.Cnv_Index_Count > 0 then
+            for I in 0 .. Pak_Header_Cache.Cnv_Index_Count - 1 loop
+               Read_Cnv_Entry (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, I, Cnv_Ent, Ok);
+               exit when not Ok;
+               Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cnv_Ent.Name_Str_Id, Lang_EN, Name_Buf, Name_Len);
+               if Name_Len > 0 then
+                  Cnv_Ok := Try_Open_Bilingual_Cnv
+                    (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Name_Buf (1 .. Name_Len));
+                  exit when Cnv_Ok;
+               end if;
+            end loop;
+         end if;
+         if not Cnv_Ok then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  Find_Path around obstacle grid (using Level_Map_Off for grid, Level_Path_Off for A* work)
+         Col_Addr := SoA.Arenas.Arena_Subptr (SoA.Arenas.Level_Addr, SoA.Arenas.Level_Map_Off);
+         SoA.Arenas.Zero_Memory (Col_Addr, 64);
+         declare
+            Col_Grid : Storage_Array (0 .. 63) with Address => Col_Addr, Import => True;
+         begin
+            for Y in 0 .. 5 loop
+               Col_Grid (Storage_Offset (Y * 8 + 3)) := 1;
+            end loop;
+         end;
+         SoA.Pathfinding.Find_Path (1, 2, 5, 2, 8, 8, Col_Addr, 64, Path_Res);
+         if not Path_Res.Found
+           or else Path_Res.Count < 5
+           or else Path_Res.X (0) /= 1
+           or else Path_Res.Y (0) /= 2
+           or else Path_Res.X (Natural (Path_Res.Count) - 1) /= 5
+           or else Path_Res.Y (Natural (Path_Res.Count) - 1) /= 2
+         then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         for K in 0 .. Natural (Path_Res.Count) - 1 loop
+            if Path_Res.X (K) = 3 and then Path_Res.Y (K) <= 5 then
+               return Interfaces.C.Extensions.bool (False);
+            end if;
+         end loop;
+
+         --  50 Reset_Level_Arena resets invalidate stale Entity_Handle
+         Alloc_Entity (Kind_Enemy, Stale_H, Ok);
+         if not Ok or else not Is_Valid (Stale_H) then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Gen0 := SoA.Arenas.Current_Level_Gen;
+         Rst0 := SoA.Arenas.Reset_Count;
+         for K in 1 .. 50 loop
+            pragma Unreferenced (K);
+            SoA.Arenas.Reset_Level_Arena;
+            Reset_Entities;
+         end loop;
+         if Is_Valid (Stale_H)
+           or else SoA.Arenas.Current_Level_Gen = Gen0
+           or else SoA.Arenas.Reset_Count /= Rst0 + 50
+         then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Alloc_Entity (Kind_Player, Fresh_H, Ok);
+         if not Ok or else not Is_Valid (Fresh_H) or else Is_Valid (Stale_H) then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Load_Map_Internal (Ctx, S, S.Cur_Map_Idx);
+         return Interfaces.C.Extensions.bool (True);
+      end;
+   end C_Run_Phase2_Selftest;
+
+   function C_Run_Phase3_Selftest return Interfaces.C.Extensions.bool is
+      Orig_Crowns  : U32;
+      Orig_Doc     : Companion_Doctrine;
+      Orig_Paused  : Boolean;
+      Orig_Stealth : Boolean;
+      Orig_Ruleset : Ruleset_Mode;
+      Orig_Dirty   : U16;
+      Orig_Map     : U32;
+      Inp          : SoA_Input_State;
+      P_Rec        : Entity_Record;
+      Ok           : Boolean;
+      Non_Ok       : Boolean;
+      Weap_Id      : U16;
+      Dummy_D      : Dmg_Index;
+      Armor_Id     : U16;
+      Dummy_R      : Res_Index;
+      G3           : Hero_Gear_State;
+      Base_Ent     : Entity_Record;
+      CS0          : Combat_State;
+      CS1          : Combat_State;
+      BP0          : Breakpoint_Summary;
+      BP1          : Breakpoint_Summary;
+      Fast_Weap    : Item_Instance;
+      Alt_Weap     : Item_Instance;
+      Stun_Ent     : Entity_Record;
+      Att          : Entity_Record;
+      Def          : Entity_Record;
+      Att_Stat     : Combat_State;
+      FDmg         : I32;
+      TCC          : I32;
+      Found_Champ  : Boolean := False;
+      Tmp_Ent      : Entity_Record;
+      Gamb_It      : Item_Instance;
+   begin
+      if Last_Ctx_Addr = System.Null_Address
+        or else Save_Ptr = System.Null_Address
+        or else not Has_Pak_Cache
+        or else SoA.Arenas.Level_Addr = System.Null_Address
+      then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+         Orig_Party_Joined : constant Boolean := S.Party_Joined;
+
+         procedure Restore_World is
+         begin
+            S.Gear.Crowns := Orig_Crowns;
+            S.Doctrine := Orig_Doc;
+            S.Paused := Orig_Paused;
+            S.Stealth_Sync := Orig_Stealth;
+            S.Campaign.Ruleset := Orig_Ruleset;
+            S.Party_Joined := Orig_Party_Joined;
+            S.Shadow_Ticks := 0;
+            S.Proj_Cd := 0;
+            S.Spell_Cd := (others => 0);
+            S.Hud_Dirty := Orig_Dirty;
+            Refresh_Hero_Stats (Ctx, S);
+            Load_Map_Internal (Ctx, S, Orig_Map);
+            Ctx.Hud_Dirty_Gen := S.Hud_Dirty;
+         end Restore_World;
+      begin
+         if Ctx.Pak_Base = System.Null_Address then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Orig_Crowns  := S.Gear.Crowns;
+         Orig_Doc     := S.Doctrine;
+         Orig_Paused  := S.Paused;
+         Orig_Stealth := S.Stealth_Sync;
+         Orig_Ruleset := S.Campaign.Ruleset;
+         Orig_Dirty   := S.Hud_Dirty;
+         Orig_Map     := S.Cur_Map_Idx;
+
+         S.Campaign.Ruleset := ARPG_D2;
+         S.Paused := False;
+         S.Stealth_Sync := False;
+         S.Doctrine := Hold_And_Ambush;
+         Load_Map_Internal (Ctx, S, Orig_Map);
+
+         --  Tactical Pause order-queueing
+         Inp := (Mouse_X => 512, Mouse_Y => 333, Buttons_Mask => 0, Pressed_Edge_Mask => In_Pause, Tick_Dt_Ms => 40);
+         Core_Tick (Last_Ctx_Addr, Inp'Address);
+         if not S.Paused then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Inp.Pressed_Edge_Mask := In_Mouse_R;
+         Core_Tick (Last_Ctx_Addr, Inp'Address);
+         Get_Entity (Player_Ent, P_Rec, Ok);
+         if not Ok
+           or else not P_Rec.Queued_Order_Valid
+           or else P_Rec.Queued_Order_X /= 512
+           or else P_Rec.Queued_Order_Y /= 333
+         then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Inp.Pressed_Edge_Mask := In_Pause;
+         Core_Tick (Last_Ctx_Addr, Inp'Address);
+         if S.Paused then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Inp.Pressed_Edge_Mask := 0;
+         Core_Tick (Last_Ctx_Addr, Inp'Address);
+         Get_Entity (Player_Ent, P_Rec, Ok);
+         if not Ok
+           or else P_Rec.Queued_Order_Valid
+           or else P_Rec.Target_X /= 512
+           or else P_Rec.Target_Y /= 333
+         then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  25 Hz Breakpoint changes before/after -Attack_Recovery & -Restriction gear
+         Find_Test_Gear_Ids (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Weap_Id, Dummy_D, Armor_Id, Dummy_R, Ok);
+         if not Ok then
+            Weap_Id := 0;
+            Armor_Id := 4;
+         elsif Dummy_D = Dmg_Index'Last and then Dummy_R = Res_Index'Last then
+            null;
+         end if;
+         Init_Hero_Gear (G3);
+         Base_Ent := (others => <>);
+         Base_Ent.Base_Stats (6) := 20;
+         Fast_Weap := Roll_Item (Weap_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal);
+         G3.Equip (Slot_Weapon) := Fast_Weap;
+         G3.Equip_Present (Slot_Weapon) := True;
+         G3.Equip (Slot_Chest1) := Roll_Item (Armor_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal);
+         G3.Equip_Present (Slot_Chest1) := True;
+         Recalculate_Stats (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Base_Ent, G3, True, CS0);
+         BP0 := Compute_Breakpoints (CS0);
+
+         Fast_Weap.Affix_Prefix := 2;
+         Fast_Weap.Affix_Suffix := 3;
+         G3.Equip (Slot_Weapon) := Fast_Weap;
+         G3.Equip (Slot_Chest1).Affix_Prefix := 5;
+         Recalculate_Stats (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Base_Ent, G3, True, CS1);
+         BP1 := Compute_Breakpoints (CS1);
+
+         if BP1.Attack_Recovery_Ticks >= BP0.Attack_Recovery_Ticks
+           or else BP1.Restriction_Total >= BP0.Restriction_Total
+         then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  1-action stun/buckle input buffer (unit + live Core_Tick decrement & execution)
+         Stun_Ent := (others => <>);
+         Stun_Ent.Recovery_Ticks := 5;
+         Buffer_Action_During_Stun (Stun_Ent, In_Cast);
+         if Consume_Buffered_Action (Stun_Ent) /= 0 then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Stun_Ent.Recovery_Ticks := 0;
+         if Consume_Buffered_Action (Stun_Ent) /= In_Cast
+           or else Consume_Buffered_Action (Stun_Ent) /= 0
+         then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Get_Entity (Player_Ent, P_Rec, Ok);
+         if not Ok then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         P_Rec.Recovery_Ticks := 2;
+         P_Rec.Cast_Cooldown_Ticks := 0;
+         P_Rec.Buffered_Input := 0;
+         Set_Entity (Player_Ent, P_Rec, Ok);
+         Inp.Pressed_Edge_Mask := In_Cast;
+         Core_Tick (Last_Ctx_Addr, Inp'Address);
+         Get_Entity (Player_Ent, P_Rec, Ok);
+         if not Ok or else P_Rec.Recovery_Ticks /= 1 or else P_Rec.Buffered_Input /= In_Cast then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Inp.Pressed_Edge_Mask := 0;
+         Core_Tick (Last_Ctx_Addr, Inp'Address);
+         Get_Entity (Player_Ent, P_Rec, Ok);
+         if not Ok
+           or else P_Rec.Recovery_Ticks /= 0
+           or else P_Rec.Buffered_Input /= 0
+           or else P_Rec.Cast_Cooldown_Ticks /= 25
+         then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  W swap (Toggle_Weapon_Swap)
+         Alt_Weap := Roll_Item (Weap_Id + 1, 90, ARPG_D2, Min_Rarity => Rarity_Normal);
+         G3.Alt_Weapon := Alt_Weap;
+         G3.Alt_Weapon_Present := True;
+         G3.Using_Alt_Set := False;
+         Toggle_Weapon_Swap (G3);
+         if not G3.Using_Alt_Set
+           or else G3.Equip (Slot_Weapon).Base_Id /= Alt_Weap.Base_Id
+           or else G3.Alt_Weapon.Base_Id /= Fast_Weap.Base_Id
+         then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Toggle_Weapon_Swap (G3);
+         if G3.Using_Alt_Set or else G3.Equip (Slot_Weapon).Base_Id /= Fast_Weap.Base_Id then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  4 Companion Doctrines cycling + Stealth Sync
+         S.Doctrine := Hold_And_Ambush;
+         Cycle_Companion_Doctrine;
+         if Current_Doctrine /= Kite_Max_Range then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Cycle_Companion_Doctrine;
+         if Current_Doctrine /= Peel_For_Player then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Cycle_Companion_Doctrine;
+         if Current_Doctrine /= Cast_Threshold then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Cycle_Companion_Doctrine;
+         if Current_Doctrine /= Hold_And_Ambush then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Inp.Pressed_Edge_Mask := In_Stealth_Sync;
+         Core_Tick (Last_Ctx_Addr, Inp'Address);
+         if not S.Stealth_Sync then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  Shadow melee alert decay, Boss diminishing CC returns (20->10->5->0), Classic_Purist gating
+         Att := (others => <>);
+         Att.Hp := 10;
+         Att.Max_Hp := 100;
+         Def := (others => <>);
+         Def.Hp := 500;
+         Def.Max_Hp := 500;
+         Def.Alert_Cone_Ticks := 0;
+         Def.Is_Unique_Boss := True;
+         Def.CC_Count := 0;
+         Att_Stat := (others => <>);
+         Att_Stat.Crushing_Blow_Pct := 100;
+         Att_Stat.Life_Leech_Pct := 50;
+
+         Apply_Hit (Classic_Purist, Att_Stat, 1, Att, Def, 10, 20, True, FDmg, TCC);
+         if FDmg /= 10 or else Att.Hp /= 10 or else Def.Alert_Cone_Ticks = 0 or else TCC /= 20 then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Apply_Hit (ARPG_D2, Att_Stat, 1, Att, Def, 10, 20, False, FDmg, TCC);
+         if FDmg <= 10 or else Att.Hp <= 10 or else TCC /= 10 then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Apply_Hit (ARPG_D2, Att_Stat, 1, Att, Def, 10, 20, False, FDmg, TCC);
+         if TCC /= 5 then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Apply_Hit (ARPG_D2, Att_Stat, 1, Att, Def, 10, 20, False, FDmg, TCC);
+         if TCC /= 0 then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  Champion Pack hardware rarity tint
+         if SoA.Affixes.Rarity_Tint_Rgb565 (Rarity_Unique, False, True, False) = 16#FFFF# then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         for I in 0 .. Max_Entities - 1 loop
+            if Slot_Is_Valid (U16 (I)) then
+               Get_Entity (Slot_Handle (U16 (I)), Tmp_Ent, Ok);
+               if Ok
+                 and then Tmp_Ent.Kind = Kind_Enemy
+                 and then Tmp_Ent.Is_Champion
+                 and then Tmp_Ent.Tint_Rgb565 /= 16#FFFF#
+               then
+                  Found_Champ := True;
+                  exit;
+               end if;
+            end if;
+         end loop;
+         if not Found_Champ then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         --  Quartermaster Black-Market Spoils gamble
+         S.Gear.Crowns := 35;
+         Quartermaster_Gamble (42, Gamb_It, Ok);
+         if not Ok or else Gamb_It.Base_Id /= 12 or else S.Gear.Crowns /= 10 then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Quartermaster_Gamble (43, Gamb_It, Non_Ok);
+         if Non_Ok then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Restore_World;
+         return Interfaces.C.Extensions.bool (True);
+      end;
+   end C_Run_Phase3_Selftest;
+
+   function C_Run_Phase5_Selftest return Interfaces.C.Extensions.bool is
+      C         : Campaign_State;
+      G         : Hero_Gear_State;
+      Weap_Id   : U16 := 19;
+      Armor_Id  : U16 := 4;
+      Dummy_D   : Dmg_Index;
+      Dummy_R   : Res_Index;
+      Ok        : Boolean;
+      Non_Ok    : Boolean;
+      HP0       : I32;
+      HP1       : I32;
+      P_Stats   : constant Stat_Mod_Array := (0 => 15, 3 => 12, others => 3);
+      Out_Stats : Stat_Mod_Array;
+      M1        : U16;
+      M2        : U16;
+      HP_Blood  : I32;
+      HP_Doom   : I32;
+      Bow_It    : Item_Instance;
+      Bow_Out   : Item_Instance;
+      EN_B      : BStr;
+      DE_B      : BStr;
+   begin
+      if Last_Ctx_Addr = System.Null_Address
+        or else Save_Ptr = System.Null_Address
+        or else not Has_Pak_Cache
+        or else SoA.Arenas.Vault_Addr = System.Null_Address
+      then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+      begin
+         if Ctx.Pak_Base = System.Null_Address then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Find_Test_Gear_Ids (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Weap_Id, Dummy_D, Armor_Id, Dummy_R, Ok);
+         if not Ok then
+            Weap_Id := 19;
+            Armor_Id := 4;
+         elsif Dummy_D = Dmg_Index'Last and then Dummy_R = Res_Index'Last then
+            null;
+         end if;
+      end;
+
+      --  Tier 1 Switch_Class + Dynamic_TP_Scaling
+      Init_Campaign (C, Lang_EN, 1, ARPG_D2, Siege);
+      if C.Hero_Class /= 0 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Switch_Class (C, 2);
+      if C.Hero_Class /= 2 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Switch_Class (C, 1);
+      if C.Hero_Class /= 1 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      HP0 := Dynamic_TP_Scaling (C, 100);
+      C.Training_Pts := 200;
+      HP1 := Dynamic_TP_Scaling (C, 100);
+      if HP1 <= HP0 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      --  Tier 2 Bridge_Imprisonment_Transition -> partial & full Recover_From_Imprisonment_Vault
+      Init_Hero_Gear (G);
+      G.Equip (Slot_Weapon) := Roll_Item (Weap_Id, 35, ARPG_D2, Min_Rarity => Rarity_Unique);
+      G.Equip_Present (Slot_Weapon) := True;
+      G.Equip (Slot_Chest1) := Roll_Item (Armor_Id, 20, ARPG_D2, Min_Rarity => Rarity_Rare);
+      G.Equip_Present (Slot_Chest1) := True;
+      Bridge_Imprisonment_Transition (C, G);
+      if not C.Imprisonment_Trauma
+        or else C.Recovery_Count /= 2
+        or else G.Equip_Present (Slot_Weapon)
+        or else C.Chapter_Id < 7
+      then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      for Fill in 1 .. 167 loop
+         pragma Unreferenced (Fill);
+         Add_To_Backpack (G, Roll_Item (Weap_Id, 90, Classic_Purist), 1, 1, Ok);
+         if not Ok then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+      end loop;
+      Recover_From_Imprisonment_Vault (C, G);
+      if not C.Imprisonment_Trauma or else C.Recovery_Count /= 1 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Init_Hero_Gear (G);
+      Recover_From_Imprisonment_Vault (C, G);
+      if C.Imprisonment_Trauma or else C.Recovery_Count /= 0 or else not G.Backpack_Used (0) then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      --  Tier 3 Enter_Library_Chronicle -> Parent_Hero + Rig_Dwarf/Rig_ShaAhoul -> Exit_Library_Chronicle
+      Enter_Library_Chronicle (C, P_Stats, Rig_Dwarf);
+      if not C.In_Chronicle or else not C.Parent_Hero.Valid or else C.Rig_Override /= Rig_Dwarf then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Exit_Library_Chronicle (C, Out_Stats);
+      if C.In_Chronicle
+        or else C.Parent_Hero.Valid
+        or else C.Rig_Override /= Rig_Human
+        or else Out_Stats (0) /= 15
+        or else Out_Stats (3) /= 12
+      then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Enter_Library_Chronicle (C, P_Stats, Rig_ShaAhoul);
+      if C.Rig_Override /= Rig_ShaAhoul then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Exit_Library_Chronicle (C, Out_Stats);
+      if C.Rig_Override /= Rig_Human then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      --  v1.2 Rotate_Overrun_Sector + Is_Overrun_Map
+      C.Ruleset := ARPG_D2;
+      Rotate_Overrun_Sector (C, 1);
+      M1 := C.Overrun_Sector_Map;
+      if not Is_Overrun_Map (C, M1) then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Rotate_Overrun_Sector (C, 2);
+      M2 := C.Overrun_Sector_Map;
+      if M2 = M1 or else not Is_Overrun_Map (C, M2) or else Is_Overrun_Map (C, M1) then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      C.Ruleset := Classic_Purist;
+      if Is_Overrun_Map (C, M2) then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      C.Ruleset := ARPG_D2;
+
+      --  Collect_Ward_Sigil x3 -> Open_Uber_Raid (Uber_Astral_Mithras & Uber_Thance_Lich_Council)
+      Open_Uber_Raid (C, Uber_Astral_Mithras, Non_Ok);
+      if Non_Ok then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Collect_Ward_Sigil (C);
+      Collect_Ward_Sigil (C);
+      Collect_Ward_Sigil (C);
+      if C.Ward_Sigils /= 3 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Open_Uber_Raid (C, Uber_Astral_Mithras, Ok);
+      if not Ok or else C.Active_Uber /= Uber_Astral_Mithras or else C.Ward_Sigils /= 0 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Collect_Ward_Sigil (C);
+      Collect_Ward_Sigil (C);
+      Collect_Ward_Sigil (C);
+      Open_Uber_Raid (C, Uber_Thance_Lich_Council, Ok);
+      if not Ok or else C.Active_Uber /= Uber_Thance_Lich_Council or else C.Ward_Sigils /= 0 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      --  Advance_Difficulty (Siege -> Blood_Siege -> Doom_Of_Avalon)
+      Advance_Difficulty (C, Ok);
+      if not Ok or else C.Difficulty /= Blood_Siege then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      HP_Blood := Dynamic_TP_Scaling (C, 100);
+      Advance_Difficulty (C, Ok);
+      if not Ok or else C.Difficulty /= Doom_Of_Avalon then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      HP_Doom := Dynamic_TP_Scaling (C, 100);
+      if HP_Doom <= HP_Blood then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Advance_Difficulty (C, Non_Ok);
+      if Non_Ok then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      --  Shared Vault cross-char transfer (Battlemage deposits, reset hero as Scout withdraws)
+      Init_Shared_Vault;
+      Switch_Class (C, 2);
+      Bow_It := Roll_Item (Weap_Id, 35, ARPG_D2, Min_Rarity => Rarity_Unique);
+      Vault_Deposit (42, Bow_It, Ok);
+      if not Ok then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Init_Hero_Gear (G);
+      Switch_Class (C, 1);
+      Vault_Withdraw (42, Bow_Out, Ok);
+      if not Ok
+        or else Bow_Out.Base_Id /= Bow_It.Base_Id
+        or else Bow_Out.Roll_Seed /= Bow_It.Roll_Seed
+        or else Get_Rarity (Bow_Out) /= Rarity_Unique
+      then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      --  Bilingual EN & DE labels
+      Get_Difficulty_Name (Doom_Of_Avalon, Lang_EN, EN_B);
+      Get_Difficulty_Name (Doom_Of_Avalon, Lang_DE, DE_B);
+      if not BStr_Distinct (EN_B, DE_B) then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      Get_Overrun_Label (C, Lang_EN, EN_B);
+      Get_Overrun_Label (C, Lang_DE, DE_B);
+      if not BStr_Distinct (EN_B, DE_B) or else not BStr_Has_Non_Ascii (DE_B) then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      Get_Uber_Name (Uber_Astral_Mithras, Lang_EN, EN_B);
+      Get_Uber_Name (Uber_Astral_Mithras, Lang_DE, DE_B);
+      if not BStr_Distinct (EN_B, DE_B) then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      Get_Uber_Name (Uber_Thance_Lich_Council, Lang_EN, EN_B);
+      Get_Uber_Name (Uber_Thance_Lich_Council, Lang_DE, DE_B);
+      if not BStr_Distinct (EN_B, DE_B) then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      Get_Rig_Name (Rig_Dwarf, Lang_EN, EN_B);
+      Get_Rig_Name (Rig_Dwarf, Lang_DE, DE_B);
+      if not BStr_Distinct (EN_B, DE_B) then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+
+      return Interfaces.C.Extensions.bool (True);
+   end C_Run_Phase5_Selftest;
+
+   procedure Touch_Hud (S : in out Save_World_Record) is
+   begin
+      S.Hud_Dirty := S.Hud_Dirty + 1;
+      if Last_Ctx_Addr /= System.Null_Address then
+         declare
+            Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         begin
+            Ctx.Hud_Dirty_Gen := S.Hud_Dirty;
+         end;
+      end if;
+   end Touch_Hud;
+
+   function Copy_Buf_To_C
+     (Src      : String;
+      Src_Len  : Natural;
+      Dst_Addr : System.Address;
+      Cap      : U32) return U32
+   is
+      N : Natural;
+   begin
+      if Dst_Addr = System.Null_Address or else Cap = 0 then
+         return 0;
+      end if;
+      N := Natural'Min (Src_Len, Natural'Min (Src'Length, Natural (Cap) - 1));
+      declare
+         Dst : Storage_Array (0 .. Storage_Offset (Cap - 1))
+           with Address => Dst_Addr, Import => True;
+      begin
+         for I in 0 .. N - 1 loop
+            Dst (Storage_Offset (I)) := Storage_Element (Character'Pos (Src (Src'First + I)));
+         end loop;
+         Dst (Storage_Offset (N)) := 0;
+      end;
+      return U32 (N);
+   end Copy_Buf_To_C;
+
+   procedure Apply_Cnv_Effects (Ctx : in out SoA_Shared_Context; S : in out Save_World_Record) is
+      Id : U32;
+      Found, Ok : Boolean;
+      Map_Idx : U32;
+      Name : String (1 .. 256);
+      Len : Natural;
+      E : Entity_Record;
+      Item : Item_Instance;
+      Stats : Stat_Mod_Array;
+   begin
+      --  Copy the VM's complete title set; effects may add and remove titles at once.
+      S.Title_Bits := Cnv_State.Owned_Titles;
+      Id := Cnv_State.Quest_Removed;
+      if Id /= 0 then
+         for I in 0 .. Natural (S.Active_Quest_Count) - 1 loop
+            if S.Active_Quests (I) = Id then
+               for J in I .. Natural (S.Active_Quest_Count) - 2 loop
+                  S.Active_Quests (J) := S.Active_Quests (J + 1);
+               end loop;
+               S.Active_Quest_Count := S.Active_Quest_Count - 1;
+               S.Active_Quests (Natural (S.Active_Quest_Count)) := 0;
+               exit;
+            end if;
+         end loop;
+      end if;
+      Id := Cnv_State.Quest_Added;
+      if Id /= 0 then
+         Found := False;
+         for I in 0 .. Natural (S.Active_Quest_Count) - 1 loop
+            if S.Active_Quests (I) = Id then Found := True; exit; end if;
+         end loop;
+         if not Found and then S.Active_Quest_Count < 32 then
+            S.Active_Quests (Natural (S.Active_Quest_Count)) := Id;
+            S.Active_Quest_Count := S.Active_Quest_Count + 1;
+         end if;
+      end if;
+      Cnv_State.Quest_Added := 0; Cnv_State.Quest_Removed := 0;
+      Cnv_State.Title_Added := 0; Cnv_State.Title_Removed := 0;
+      if Cnv_State.Open_Merchant then
+         S.Merchant_Open := True; Cnv_State.Open_Merchant := False;
+         Set_Status (S, "Quartermaster: supplies available", "Quartiermeister: Vorräte verfügbar");
+      end if;
+      if Cnv_State.Open_Train then
+         Set_Status (S, "Spend training points in Attributes", "Trainingspunkte unter Attribute ausgeben");
+         Cnv_State.Open_Train := False;
+      end if;
+      if Cnv_State.Party_Joined then S.Party_Joined := True; Cnv_State.Party_Joined := False; end if;
+      if Cnv_State.Party_Removed then S.Party_Joined := False; Cnv_State.Party_Removed := False; end if;
+      if Cnv_State.Gave_Item /= 0 then
+         Id := Cnv_State.Gave_Item;
+         if Id <= U32 (U16'Last) then
+            Item := Roll_Item (U16 (Id), S.Rng_Seed, S.Campaign.Ruleset);
+            Add_To_Backpack (S.Gear, Item, 1, 1, Ok);
+         end if;
+         Cnv_State.Gave_Item := 0;
+      end if;
+      if Cnv_State.Took_Item /= 0 then
+         for I in S.Gear.Backpack'Range loop
+            if S.Gear.Backpack_Used (I) and then U32 (S.Gear.Backpack (I).Base_Id) = Cnv_State.Took_Item then
+               S.Gear.Backpack_Used (I) := False;
+               for X in 0 .. Backpack_W - 1 loop
+                  for Y in 0 .. Backpack_H - 1 loop
+                     if S.Gear.Bp_Grid (X, Y) = U16 (I) then S.Gear.Bp_Grid (X, Y) := Invalid_Idx_U16; end if;
+                  end loop;
+               end loop;
+               exit;
+            end if;
+         end loop;
+         Cnv_State.Took_Item := 0;
+      end if;
+      if Cnv_State.Class_Switched then
+         Switch_Class (S.Campaign, (S.Campaign.Hero_Class + 1) mod 3);
+         Apply_Class_Base_Stats (S.Hero_Base, S.Campaign.Hero_Class);
+         S.Has_Hero_Base := True;
+         Get_Entity (Player_Ent, E, Ok);
+         if Ok then E.Base_Stats := S.Hero_Base; Set_Entity (Player_Ent, E, Ok); end if;
+         Cnv_State.Class_Switched := False;
+         Refresh_Hero_Stats (Ctx, S);
+      end if;
+      if Cnv_State.Bridge_Imprisoned then
+         Bridge_Imprisonment_Transition (S.Campaign, S.Gear);
+         Cnv_State.Bridge_Imprisoned := False;
+         Refresh_Hero_Stats (Ctx, S);
+      end if;
+      if Cnv_State.Chronicle_Enter then
+         Get_Entity (Player_Ent, E, Ok);
+         if Ok then
+            Enter_Library_Chronicle (S.Campaign, E.Base_Stats, Rig_Elf);
+            Set_Entity (Player_Ent, E, Ok);
+         end if;
+         Cnv_State.Chronicle_Enter := False;
+         Refresh_Hero_Stats (Ctx, S);
+      end if;
+      if Cnv_State.Chronicle_Exit then
+         Exit_Library_Chronicle (S.Campaign, Stats);
+         S.Hero_Base := Stats; S.Has_Hero_Base := True;
+         Get_Entity (Player_Ent, E, Ok);
+         if Ok then E.Base_Stats := Stats; Set_Entity (Player_Ent, E, Ok); end if;
+         Cnv_State.Chronicle_Exit := False;
+         Refresh_Hero_Stats (Ctx, S);
+      end if;
+      if Cnv_State.Show_Msg_Str_Id /= 0 then
+         declare
+            DE : String (1 .. 256);
+            DE_Len : Natural;
+         begin
+            Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cnv_State.Show_Msg_Str_Id, Lang_EN, Name, Len);
+            Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cnv_State.Show_Msg_Str_Id, Lang_DE, DE, DE_Len);
+            Set_Status (S, Name (1 .. Len), DE (1 .. DE_Len));
+         end;
+         Cnv_State.Show_Msg_Str_Id := 0;
+      end if;
+      if Cnv_State.Pending_Map_Str_Id /= 0 then
+         Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cnv_State.Pending_Map_Str_Id, Lang_EN, Name, Len);
+         Cnv_State.Pending_Map_Str_Id := 0;
+         if Len > 0 then
+            Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI (Name (1 .. Len)), Map_Idx, Found);
+            if Found then Load_Map_Internal (Ctx, S, Map_Idx); end if;
+         end if;
+      end if;
+   end Apply_Cnv_Effects;
+
+   function C_Get_Journal (Lang : U8; Out_Buf : System.Address; Cap : U32) return U32 is
+      type Pak_Quest_Entry is record
+         Quest_Id, Name_Str_Id, Desc_Str_Id, Flags : U32;
+      end record with Convention => C, Size => 128;
+      Buf : String (1 .. 8192) := (others => ' ');
+      Used : Natural := 0;
+      Txt : String (1 .. 512);
+      Len : Natural;
+      Off : U64;
+      L : constant Lang_Kind := (if Lang = 1 then Lang_DE else Lang_EN);
+      procedure Append (Value : String) is
+         N : constant Natural := Natural'Min (Value'Length, Buf'Length - Used);
+      begin
+         Buf (Used + 1 .. Used + N) := Value (Value'First .. Value'First + N - 1);
+         Used := Used + N;
+      end Append;
+   begin
+      if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
+         return Copy_Buf_To_C ("", 0, Out_Buf, Cap);
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+      begin
+         Append ((if Lang = 1 then "Tagebuch" else "Journal") & ASCII.LF);
+         if S.Active_Quest_Count = 0 then
+            Append ((if Lang = 1 then
+              "- Kapitel 1: Sprich mit deinem Bruder Corvus und melde dich bei General Roth in der Äußeren Burg."
+              else "- Chapter 1: Speak with your brother Corvus and report to General Roth in the Outer Keep.")
+              & ASCII.LF);
+         elsif Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address then
+            for I in 0 .. Natural'Min (32, Natural (S.Active_Quest_Count)) - 1 loop
+               declare
+                  Matched : Boolean := False;
+               begin
+                  if Pak_Header_Cache.Quests_Count > 0 then
+                     for Q in 0 .. Pak_Header_Cache.Quests_Count - 1 loop
+                        Off := Pak_Header_Cache.Quests_Off + U64 (Q) * 16;
+                        exit when not Span_In_Bounds (Off, 16, Ctx.Pak_Size);
+                        declare
+                           Quest : Pak_Quest_Entry with Address => Ctx.Pak_Base + Storage_Offset (Off), Import => True;
+                        begin
+                           if Quest.Quest_Id = S.Active_Quests (I)
+                             or else Quest.Name_Str_Id = S.Active_Quests (I)
+                           then
+                              Matched := True;
+                              Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Quest.Name_Str_Id, L, Txt, Len);
+                              Append (Txt (1 .. Len) & ASCII.LF);
+                              Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Quest.Desc_Str_Id, L, Txt, Len);
+                              Append (Txt (1 .. Len) & ASCII.LF);
+                              exit;
+                           end if;
+                        end;
+                     end loop;
+                  end if;
+                  if not Matched then
+                     Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, S.Active_Quests (I), L, Txt, Len);
+                     if Len > 0 then
+                        Append (Txt (1 .. Len) & ASCII.LF);
+                     end if;
+                  end if;
+               end;
+            end loop;
+         end if;
+         Append (ASCII.LF & (if Lang = 1 then "Titel & Auszeichnungen" else "Awards & Titles") & ASCII.LF);
+         if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Titles_Count > 0 then
+            declare
+               Title : Title_Record;
+               Ok : Boolean;
+               Count : Natural := 0;
+            begin
+               for I in 0 .. Pak_Header_Cache.Titles_Count - 1 loop
+                  Read_Title_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, I, Title, Ok);
+                  exit when not Ok;
+                  if Has_Title_Bit (S, U32 (Title.Title_Id)) then
+                     Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Title.Name_Str_Id, L, Txt, Len);
+                     if Len > 0 then
+                        Append ("- ");
+                        Append (Txt (1 .. Len));
+                        Append ((1 => ASCII.LF));
+                        Count := Count + 1;
+                        exit when Count = 16;
+                     end if;
+                  end if;
+               end loop;
+            end;
+         end if;
+      end;
+      return Copy_Buf_To_C (Buf, Used, Out_Buf, Cap);
+   end C_Get_Journal;
+
+   function C_Get_Merchant_Text (Lang : U8; Out_Buf : System.Address; Cap : U32) return U32 is
+      EN : constant String := "Quartermaster" & ASCII.LF & "1. Heal: 10 Crowns" & ASCII.LF
+        & "2. Restore mana: 10 Crowns" & ASCII.LF & "3. Rune: 25 Crowns (ARPG)" & ASCII.LF & "4. Equipment: 20 Crowns";
+      DE : constant String := "Quartiermeister" & ASCII.LF & "1. Heilung: 10 Kronen" & ASCII.LF
+        & "2. Mana auffüllen: 10 Kronen" & ASCII.LF & "3. Rune: 25 Kronen (ARPG)" & ASCII.LF & "4. Ausrüstung: 20 Kronen";
+   begin
+      if C_Is_Merchant_Open = 0 then return Copy_Buf_To_C ("", 0, Out_Buf, Cap); end if;
+      if Lang = 1 then return Copy_Buf_To_C (DE, DE'Length, Out_Buf, Cap); end if;
+      return Copy_Buf_To_C (EN, EN'Length, Out_Buf, Cap);
+   end C_Get_Merchant_Text;
+
+   function C_Buy_Merchant_Item (Slot_Idx : U8) return Interfaces.C.Extensions.bool is
+      Cost : U32;
+      E : Entity_Record;
+      Ok : Boolean;
+      Item : Item_Instance;
+   begin
+      if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address or else Slot_Idx > 3 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+      begin
+         Cost := (case Slot_Idx is when 0 | 1 => 10, when 2 => 25, when others => 20);
+         if not S.Merchant_Open or else S.Gear.Crowns < Cost then return Interfaces.C.Extensions.bool (False); end if;
+         Get_Entity (Player_Ent, E, Ok);
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         case Slot_Idx is
+            when 0 =>
+               if E.Hp >= E.Max_Hp then return Interfaces.C.Extensions.bool (False); end if;
+               Push_Fx (S, E.X_Px, E.Y_Px, E.Max_Hp - E.Hp, Kind => 3);
+               E.Hp := E.Max_Hp;
+               Enqueue_Audio (Ctx, Sfx_Heal_Id, 200, 0, 0);
+            when 1 =>
+               if E.Mana >= E.Max_Mana then return Interfaces.C.Extensions.bool (False); end if;
+               E.Mana := E.Max_Mana;
+            when 2 =>
+               if S.Campaign.Ruleset /= ARPG_D2 or else S.Gear.Runes_Count (1) = U16'Last then
+                  return Interfaces.C.Extensions.bool (False);
+               end if;
+               S.Gear.Runes_Count (1) := S.Gear.Runes_Count (1) + 1;
+            when others =>
+               if not Has_Pak_Cache or else Pak_Header_Cache.Items_Count = 0 then
+                  return Interfaces.C.Extensions.bool (False);
+               end if;
+               Item := Roll_Item (0, S.Rng_Seed, S.Campaign.Ruleset);
+               Add_To_Backpack (S.Gear, Item, 1, 1, Ok);
+               if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         end case;
+         S.Gear.Crowns := S.Gear.Crowns - Cost;
+         S.Rng_Seed := S.Rng_Seed + 17;
+         Set_Entity (Player_Ent, E, Ok);
+         Set_Status (S, "Purchase complete", "Kauf abgeschlossen");
+         Touch_Hud (S);
+      end;
+      return Interfaces.C.Extensions.bool (True);
+   end C_Buy_Merchant_Item;
+
+   function C_Is_Merchant_Open return U8 is
+   begin
+      if Save_Ptr = Null_Address then return 0; end if;
+      declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+         return (if S.Merchant_Open then 1 else 0);
+      end;
+   end C_Is_Merchant_Open;
+
+   procedure C_Close_Merchant is
+   begin
+      if Save_Ptr = Null_Address then return; end if;
+      declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+         if S.Merchant_Open then S.Merchant_Open := False; Touch_Hud (S); end if;
+      end;
+   end C_Close_Merchant;
+
+   function C_Get_Door_Mask return U64 is
+   begin
+      if Save_Ptr = Null_Address then return 0; end if;
+      declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+         return S.Door_Open_Mask;
+      end;
+   end C_Get_Door_Mask;
+
+   procedure C_Get_State (Out_Ptr : System.Address) is
+      P_Rec : Entity_Record;
+      Ok    : Boolean;
+      Bp    : U16 := 0;
+      Rel   : U16 := 0;
+      Vlt   : U16 := 0;
+      Rtot  : U16 := 0;
+      ST    : SoA_Core_State_C;
+   begin
+      if Out_Ptr = System.Null_Address or else Save_Ptr = System.Null_Address then
+         return;
+      end if;
+      declare
+         S   : Save_World_Record with Address => Save_Ptr, Import => True;
+         Dst : SoA_Core_State_C  with Address => Out_Ptr, Import => True;
+      begin
+         Get_Entity (Player_Ent, P_Rec, Ok);
+         if not Ok then P_Rec := (others => <>); end if;
+         for I in 0 .. Max_Backpack_Items - 1 loop
+            if S.Gear.Backpack_Used (I) then Bp := Bp + 1; end if;
+         end loop;
+         for I in 0 .. Max_Reliquary - 1 loop
+            if S.Gear.Reliquary_Used (I) then Rel := Rel + 1; end if;
+         end loop;
+         for I in 0 .. Max_Vault_Items - 1 loop
+            if Vault_Slot_Used (U16 (I)) then Vlt := Vlt + 1; end if;
+         end loop;
+         for R in 1 .. 24 loop
+            Rtot := Rtot + S.Gear.Runes_Count (R);
+         end loop;
+
+         ST.Player_X := P_Rec.X_Px;
+         ST.Player_Y := P_Rec.Y_Px;
+         ST.Target_X := P_Rec.Target_X;
+         ST.Target_Y := P_Rec.Target_Y;
+         ST.Hp := P_Rec.Hp;
+         ST.Max_Hp := S.Combat.Max_Hp;
+         ST.Mana := P_Rec.Mana;
+         ST.Max_Mana := S.Combat.Max_Mana;
+         ST.Crowns := S.Gear.Crowns;
+         ST.Training_Pts := S.Campaign.Training_Pts;
+         ST.Atk_Rec := S.Combat.Breakpoints.Attack_Recovery_Ticks;
+         ST.Hit_Rec := S.Combat.Breakpoints.Hit_Recovery_Ticks;
+         ST.Cast_Rec := S.Combat.Breakpoints.Cast_Recovery_Ticks;
+         ST.Restr := S.Combat.Breakpoints.Restriction_Total;
+         ST.Atk_Next := S.Combat.Breakpoints.Attack_Speed_Next;
+         ST.Hit_Next := S.Combat.Breakpoints.Hit_Recovery_Next;
+         ST.Cast_Next := S.Combat.Breakpoints.Cast_Speed_Next;
+         ST.Attack_Bonus := S.Combat.Attack_Bonus;
+         ST.Defense := S.Combat.Defense;
+         ST.Str_Val := S.Combat.Strength;
+         ST.Coord_Val := S.Combat.Coordination;
+         ST.Const_Val := S.Combat.Constitution;
+         ST.Perc_Val := S.Combat.Perception;
+         ST.Charm_Val := S.Combat.Charm;
+         ST.Myst_Val := S.Combat.Mysticism;
+         ST.Combat_Val := S.Combat.Combat;
+         ST.Stealth_Val := S.Combat.Stealth;
+         ST.Cur_Map_Idx := S.Cur_Map_Idx;
+         ST.Lvl_Asset_Id := S.Cur_Lvl_Asset;
+         ST.Cur_Map_Name_Str := S.Cur_Map_Name_Str;
+         ST.Map_Width := S.Cur_Map_W;
+         ST.Map_Height := S.Cur_Map_H;
+         ST.Chapter_Id := S.Campaign.Chapter_Id;
+         ST.Queued_Order_X := U16 (I32'Max (0, I32'Min (65535, P_Rec.Queued_Order_X)));
+         ST.Queued_Order_Y := U16 (I32'Max (0, I32'Min (65535, P_Rec.Queued_Order_Y)));
+         ST.Player_Frame := P_Rec.Frame_Idx;
+         ST.Player_Tint := P_Rec.Tint_Rgb565;
+         ST.Overrun_Map_Idx := S.Campaign.Overrun_Sector_Map;
+         ST.Recovery_Count := S.Campaign.Recovery_Count;
+         ST.Backpack_Count := Bp;
+         ST.Reliquary_Count := Rel;
+         ST.Vault_Used_Count := Vlt;
+         ST.Screen_Mode := S.Screen_Mode;
+         ST.Lang := U8 (Lang_Kind'Pos (S.Campaign.Language));
+         ST.Ruleset := U8 (Ruleset_Mode'Pos (S.Campaign.Ruleset));
+         ST.Difficulty := U8 (Difficulty_Tier'Pos (S.Campaign.Difficulty));
+         ST.Hero_Class := S.Campaign.Hero_Class;
+         ST.Rig_Kind_Val := U8 (Rig_Kind'Pos (S.Campaign.Rig_Override));
+         ST.Paused := (if S.Paused then 1 else 0);
+         ST.Queued_Order_Valid := (if P_Rec.Queued_Order_Valid then 1 else 0);
+         ST.Weapon_Swapped := (if S.Gear.Using_Alt_Set then 1 else 0);
+         ST.Doctrine := U8 (Companion_Doctrine'Pos (S.Doctrine));
+         ST.Stealth_Sync := (if S.Stealth_Sync then 1 else 0);
+         ST.Combat_On := (if S.Combat_On then 1 else 0);
+         ST.Stun_Ticks := U8 (I32'Min (255, P_Rec.Recovery_Ticks));
+         ST.Buffered_Action := (if P_Rec.Buffered_Input /= 0 then 1 else 0);
+         ST.Player_Facing := P_Rec.Facing;
+         ST.Cnv_Active := (if Cnv_State.Active then 1 else 0);
+         ST.Cnv_Choices := Cnv_State.Choice_Count;
+         ST.Ward_Sigils := S.Campaign.Ward_Sigils;
+         ST.Active_Uber := U8 (Uber_Kind'Pos (S.Campaign.Active_Uber));
+         ST.In_Chronicle := (if S.Campaign.In_Chronicle then 1 else 0);
+         ST.Imprison_Trauma := (if S.Campaign.Imprisonment_Trauma then 1 else 0);
+         ST.Oathword_Id := (if S.Has_Oathword then Get_Oathword_Id (S.Oathword_Item) else 0);
+         ST.Oath_Sockets := (if S.Has_Oathword then Get_Socket_Count (S.Oathword_Item) else 0);
+         ST.Trophies := U8 (U16'Min (255, S.Gear.Monster_Trophies));
+         ST.Runes_Total := U8 (U16'Min (255, Rtot));
+         ST.Shadow_Active := (if S.Shadow_Ticks > 0 or else S.Combat.Grants_Shadow then 1 else 0);
+         ST.Flame_Thorns := (if S.Combat.Grants_Flame_Thorns then 1 else 0);
+         ST.Pad0 := S.Active_Charm_Mask;
+         Dst := ST;
+      end;
+   end C_Get_State;
+
+   function C_Get_Entities (Out_Arr : System.Address; Cap : U32) return U32 is
+   begin
+      return C_Get_Entities_With_Ids (Out_Arr, System.Null_Address, Cap);
+   end C_Get_Entities;
+
+   function C_Get_Entities_With_Ids
+     (Out_Arr : System.Address;
+      Out_Ids : System.Address;
+      Cap     : U32) return U32
+   is
+      Count     : U32 := 0;
+      H         : Entity_Handle;
+      Rec       : Entity_Record;
+      Ok        : Boolean;
+      Show_Comp : Boolean := False;
+   begin
+      if Out_Arr = System.Null_Address or else Cap = 0 then return 0; end if;
+      if Save_Ptr /= System.Null_Address then
+         declare
+            S : Save_World_Record with Address => Save_Ptr, Import => True;
+         begin
+            Show_Comp := S.Campaign.Ruleset = ARPG_D2 or else S.Party_Joined;
+         end;
+      end if;
+      declare
+         type Snap_Arr is array (0 .. 511) of SoA_Entity_Snap_C;
+         type Ids_Arr is array (0 .. 511) of U32;
+         Dst : Snap_Arr with Address => Out_Arr, Import => True;
+         Ids_Dst : Ids_Arr with Address => Out_Ids, Import => True;
+      begin
+         for Slot in 0 .. Max_Entities - 1 loop
+            exit when Count >= Cap or else Count >= 512;
+            if Slot_Is_Valid (U16 (Slot)) then
+               H := Slot_Handle (U16 (Slot));
+               if H.Idx /= Player_Ent.Idx then
+                  Get_Entity (H, Rec, Ok);
+                  if Ok and then Rec.Active
+                    and then (Rec.Kind /= Kind_Companion or else Show_Comp)
+                  then
+                     Dst (Integer (Count)) :=
+                       (X => Rec.X_Px, Y => Rec.Y_Px, Hp => Rec.Hp, Max_Hp => Rec.Max_Hp,
+                        Asset_Id => Rec.Pox_Asset_Id, Frame_Idx => Rec.Frame_Idx,
+                        Tint_Rgb565 => Rec.Tint_Rgb565, Cnv_Id => Rec.Cnv_Id,
+                        Kind => U8 (Entity_Kind'Pos (Rec.Kind)), Facing => Rec.Facing,
+                        Is_Champion => (if Rec.Is_Champion then 1 else 0),
+                        Champ_Trait => U8 (Champion_Mod'Pos (Rec.Champ_Trait)),
+                        Doctrine => U8 (Companion_Doctrine'Pos (Rec.Doctrine)),
+                        Alert_Ticks => U8 (U16'Min (255, Rec.Alert_Cone_Ticks)));
+                     if Out_Ids /= System.Null_Address then
+                        Ids_Dst (Integer (Count)) := Shift_Left (U32 (H.Gen), 16) or U32 (H.Idx);
+                     end if;
+                     Count := Count + 1;
+                  end if;
+               end if;
+            end if;
+         end loop;
+      end;
+      return Count;
+   end C_Get_Entities_With_Ids;
+
+   function C_Get_Cnv_Texts
+     (Lang        : U8;
+      Say_Buf     : System.Address;
+      Say_Cap     : U32;
+      Choices_Buf : System.Address;
+      C_Stride    : U32;
+      Out_Cnt     : System.Address) return U32
+   is
+      L       : constant Lang_Kind := (if Lang = 1 then Lang_DE else Lang_EN);
+      S_Buf   : String (1 .. 512) := (others => ' ');
+      S_Len   : Natural := 0;
+      C_Buf   : String (1 .. 256) := (others => ' ');
+      C_Len   : Natural := 0;
+      Dummy_U : U32 := 0;
+      Cnt     : U32 := 0;
+   begin
+      if Out_Cnt /= System.Null_Address then
+         declare OC : U32 with Address => Out_Cnt, Import => True; begin OC := 0; end;
+      end if;
+      if not Cnv_State.Active or else Last_Ctx_Addr = System.Null_Address or else not Has_Pak_Cache then
+         return 0;
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+      begin
+         Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cnv_State.Say_Str_Id, L, S_Buf, S_Len);
+         if Cnv_Speaker_Name_Id /= 0 then
+            declare
+               N_Buf : String (1 .. 64) := (others => ' ');
+               N_Len : Natural := 0;
+            begin
+               Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache,
+                            Cnv_Speaker_Name_Id, L, N_Buf, N_Len);
+               if N_Len > 0 and then S_Len > 0 then
+                  declare
+                     Full_Buf : String (1 .. 580) := (others => ' ');
+                     K : constant Natural := Natural'Min (N_Len, 64);
+                     M : constant Natural := Natural'Min (S_Len, 512);
+                  begin
+                     Full_Buf (1 .. K) := N_Buf (1 .. K);
+                     Full_Buf (K + 1 .. K + 3) := ":  ";
+                     Full_Buf (K + 4 .. K + 3 + M) := S_Buf (1 .. M);
+                     Dummy_U := Copy_Buf_To_C (Full_Buf, K + 3 + M, Say_Buf, Say_Cap);
+                  end;
+               else
+                  Dummy_U := Copy_Buf_To_C (S_Buf, S_Len, Say_Buf, Say_Cap);
+               end if;
+            end;
+         else
+            Dummy_U := Copy_Buf_To_C (S_Buf, S_Len, Say_Buf, Say_Cap);
+         end if;
+         Cnt := U32 (Cnv_State.Choice_Count);
+         if Out_Cnt /= System.Null_Address then
+            declare OC : U32 with Address => Out_Cnt, Import => True; begin OC := Cnt; end;
+         end if;
+         if Choices_Buf /= System.Null_Address and then C_Stride > 0 and then Cnv_State.Choice_Count > 0 then
+            for I in 0 .. Natural (Cnv_State.Choice_Count) - 1 loop
+               exit when I >= 4;
+               C_Buf := (others => ' ');
+               C_Len := 0;
+               Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cnv_State.Choice_Text_Ids (I), L, C_Buf, C_Len);
+               declare Tmp : U32; pragma Unreferenced (Tmp); begin
+                  Tmp := Copy_Buf_To_C (C_Buf, C_Len, Choices_Buf + Storage_Offset (U32 (I) * C_Stride), C_Stride);
+               end;
+            end loop;
+         end if;
+         return Dummy_U;
+      end;
+   end C_Get_Cnv_Texts;
+
+   procedure C_Set_Screen (Screen : U8) is
+   begin
+      if Save_Ptr /= System.Null_Address then
+         declare
+            S : Save_World_Record with Address => Save_Ptr, Import => True;
+         begin
+            S.Screen_Mode := Screen;
+            Touch_Hud (S);
+         end;
+      end if;
+   end C_Set_Screen;
+
+   procedure C_Start_New_Game
+     (Hero_Class : U8;
+      Ruleset    : U8;
+      Difficulty : U8;
+      Lang       : U8)
+   is
+      L       : constant Lang_Kind := (if Lang = 1 then Lang_DE else Lang_EN);
+      R       : constant Ruleset_Mode := (if Ruleset = 1 then ARPG_D2 else Classic_Purist);
+      D       : constant Difficulty_Tier := (case Difficulty is when 1 => Blood_Siege, when 2 => Doom_Of_Avalon, when others => Siege);
+      Start_M : U32 := 0;
+      Found_M : Boolean;
+      P0      : Entity_Record;
+   begin
+      if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then return; end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         Init_Campaign (S.Campaign, L, 1, R, D);
+         S.Campaign.Hero_Class := (if Hero_Class <= 2 then Hero_Class else 0);
+         S.Campaign.Training_Pts := 10;
+         Init_Hero_Gear (S.Gear);
+         if R = ARPG_D2 then
+            S.Gear.Crowns := 150;
+            S.Gear.Runes_Count (1) := 3;
+            S.Gear.Runes_Count (16) := 1;
+            S.Gear.Runes_Count (4) := 1;
+            S.Gear.Runes_Count (6) := 1;
+            S.Gear.Monster_Trophies := 2;
+         else
+            S.Gear.Crowns := 5;
+         end if;
+         S.Paused := False;
+         S.Combat_On := False;
+         S.Party_Joined := False;
+         S.Has_Oathword := False;
+         S.Active_Charm_Mask := 0;
+         S.Screen_Mode := 2;
+         S.Active_Quest_Count := 0;
+         S.Active_Quests := (others => 0);
+         S.Title_Bits := (others => 0);
+         S.Spell_Cd := (others => 0);
+         S.Proj_Cd := 0;
+         S.Shadow_Ticks := 0;
+         S.Direct_Move_X := 0; S.Direct_Move_Y := 0;
+         S.Fx_Head := 0; S.Fx_Count := 0;
+         if Has_Pak_Cache and then Ctx.Pak_Base /= System.Null_Address then
+            Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("okeepl2"), Start_M, Found_M);
+            if not Found_M then Start_M := 0; end if;
+         end if;
+         P0 := (others => <>);
+         Apply_Class_Base_Stats (P0.Base_Stats, S.Campaign.Hero_Class);
+         S.Hero_Base := P0.Base_Stats; S.Has_Hero_Base := True;
+         Recalculate_Stats (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, P0, S.Gear, S.Combat_On, S.Combat);
+         Load_Map_Internal (Ctx, S, Start_M);
+         Set_Status (S, "Chapter 1: Outer Keep Level 2", "Kapitel 1: Äußere Burg Ebene 2");
+         Touch_Hud (S);
+      end;
+   end C_Start_New_Game;
+
+   procedure C_Set_Lang (Lang : U8) is
+   begin
+      if Save_Ptr /= System.Null_Address then
+         declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+            S.Campaign.Language := (if Lang = 1 then Lang_DE else Lang_EN);
+            Touch_Hud (S);
+         end;
+      end if;
+   end C_Set_Lang;
+
+   procedure C_Set_Ruleset (Ruleset : U8) is
+   begin
+      if Save_Ptr /= System.Null_Address and then Last_Ctx_Addr /= System.Null_Address then
+         declare
+            Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+            S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+         begin
+            S.Campaign.Ruleset := (if Ruleset = 1 then ARPG_D2 else Classic_Purist);
+            if S.Campaign.Ruleset = ARPG_D2 and then S.Gear.Crowns < 150 then
+               S.Gear.Crowns := 150;
+               S.Gear.Runes_Count (1) := 3;
+               S.Gear.Runes_Count (16) := 1;
+               S.Gear.Runes_Count (4) := 1;
+               S.Gear.Runes_Count (6) := 1;
+               S.Gear.Monster_Trophies := 2;
+            end if;
+            Load_Map_Internal (Ctx, S, S.Cur_Map_Idx);
+            Set_Status (S, "Ruleset Updated", "Regelwerk aktualisiert");
+            Touch_Hud (S);
+         end;
+      end if;
+   end C_Set_Ruleset;
+
+   procedure C_Set_Difficulty (Diff : U8) is
+   begin
+      if Save_Ptr /= System.Null_Address then
+         declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+            S.Campaign.Difficulty := (case Diff is when 1 => Blood_Siege, when 2 => Doom_Of_Avalon, when others => Siege);
+            Touch_Hud (S);
+         end;
+      end if;
+   end C_Set_Difficulty;
+
+   procedure C_Move_Dir (DX : I8; DY : I8) is
+      Hero : Entity_Record;
+      Ok : Boolean;
+   begin
+      if Save_Ptr = Null_Address then return; end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         --  Releasing the stick stops at the current position immediately.
+         if DX = 0 and then DY = 0
+           and then (S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0)
+         then
+            Get_Entity (Player_Ent, Hero, Ok);
+            if Ok then
+               Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px;
+               Hero.Sub_X := 0; Hero.Sub_Y := 0;
+               Set_Entity (Player_Ent, Hero, Ok);
+            end if;
+            S.Path_Len := 0; S.Path_Idx := 0;
+         end if;
+         S.Direct_Move_X := DX; S.Direct_Move_Y := DY;
+      end;
+   end C_Move_Dir;
+
+   procedure C_Set_Auto_Pickup (Enabled : Interfaces.C.Extensions.bool) is
+   begin
+      if Save_Ptr = Null_Address then return; end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         S.Auto_Pickup := Boolean (Enabled);
+      end;
+   end C_Set_Auto_Pickup;
+
+   function C_Get_Auto_Pickup return Interfaces.C.Extensions.bool is
+   begin
+      if Save_Ptr = Null_Address then return Interfaces.C.Extensions.bool (True); end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         return Interfaces.C.Extensions.bool (S.Auto_Pickup);
+      end;
+   end C_Get_Auto_Pickup;
+
+   function C_Pop_Fx (Out_Arr : System.Address; Cap : U32) return U32 is
+      Count : U32;
+   begin
+      if Save_Ptr = Null_Address or else Out_Arr = Null_Address or else Cap = 0 then
+         return 0;
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         Count := (if Cap < U32 (S.Fx_Count) then Cap else U32 (S.Fx_Count));
+         for I in 1 .. Count loop
+            declare
+               Fx : SoA_Combat_Fx_C with Address =>
+                 Out_Arr + Storage_Offset ((I - 1) * 12), Import => True;
+            begin
+               Fx := S.Fx (Natural (S.Fx_Head));
+            end;
+            S.Fx_Head := (S.Fx_Head + 1) mod 32;
+            S.Fx_Count := S.Fx_Count - 1;
+         end loop;
+      end;
+      return Count;
+   end C_Pop_Fx;
+
+   procedure C_Move_To (World_X : I32; World_Y : I32) is
+      Rec : Entity_Record;
+      Ok  : Boolean;
+      E : Entity_Record;
+      Trig : Lvl_Trigger;
+      TX : I32 := World_X;
+      TY : I32 := World_Y;
+   begin
+      if Save_Ptr = System.Null_Address then return; end if;
+      declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+         S.Direct_Move_X := 0; S.Direct_Move_Y := 0;
+         Get_Entity (Player_Ent, Rec, Ok);
+         if not Ok then return; end if;
+         if S.Paused then
+            Rec.Queued_Order_Valid := True;
+            Rec.Queued_Order_X := World_X;
+            Rec.Queued_Order_Y := World_Y;
+            Set_Status (S, "Queued Tactical Order", "Taktischer Befehl vorgemerkt");
+         else
+            S.Target_Enemy_Slot := Invalid_Idx_U16;
+            S.Target_Door_Idx := Invalid_Idx_U16;
+            S.Target_Npc_Slot := Invalid_Idx_U16;
+            S.Target_Chest_Slot := Invalid_Idx_U16;
+            --  Select by interaction priority, independent of entity slot order.
+            for Priority in 1 .. 3 loop
+               for Slot in 0 .. Max_Entities - 1 loop
+                  if Slot_Is_Valid (U16 (Slot)) then
+                     Get_Entity (Slot_Handle (U16 (Slot)), E, Ok);
+                     if Ok and then Near (World_X, World_Y, E.X_Px, E.Y_Px, 42)
+                       and then ((Priority = 1 and then E.Kind = Kind_Enemy and then E.Hp > 0)
+                         or else (Priority = 2 and then E.Kind = Kind_Chest)
+                         or else (Priority = 3 and then E.Kind = Kind_Npc))
+                     then
+                        case Priority is
+                           when 1 => S.Target_Enemy_Slot := U16 (Slot);
+                           when 2 => S.Target_Chest_Slot := U16 (Slot);
+                           when 3 => S.Target_Npc_Slot := U16 (Slot);
+                        end case;
+                        TX := E.X_Px; TY := E.Y_Px;
+                        exit;
+                     end if;
+                  end if;
+               end loop;
+               exit when S.Target_Enemy_Slot /= Invalid_Idx_U16
+                 or else S.Target_Chest_Slot /= Invalid_Idx_U16 or else S.Target_Npc_Slot /= Invalid_Idx_U16;
+            end loop;
+            if Last_Ctx_Addr /= Null_Address then
+               declare
+                  Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+               begin
+                  if S.Target_Enemy_Slot = Invalid_Idx_U16 and then S.Target_Chest_Slot = Invalid_Idx_U16
+                    and then S.Target_Npc_Slot = Invalid_Idx_U16
+                  then
+                     for I in 0 .. 63 loop
+                        exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
+                        if Trig.Kind = 2 and then Near (World_X, World_Y,
+                          I32 (Trig.Tile_X0) * Tile_W + Tile_W / 2,
+                          I32 (Trig.Tile_Y0) * Tile_H + Tile_H / 2, 42)
+                        then
+                           S.Target_Door_Idx := U16 (I);
+                           TX := I32 (Trig.Tile_X0) * Tile_W + Tile_W / 2;
+                           TY := I32 (Trig.Tile_Y0) * Tile_H + Tile_H / 2;
+                           exit;
+                        end if;
+                     end loop;
+                  end if;
+                  Plan_Path (Ctx, S, Rec, TX, TY);
+               end;
+            else
+               Rec.Target_X := TX; Rec.Target_Y := TY;
+               S.Path_Len := 0; S.Path_Idx := 0;
+            end if;
+         end if;
+         Set_Entity (Player_Ent, Rec, Ok);
+         Touch_Hud (S);
+      end;
+   end C_Move_To;
+
+   function C_Interact_Nearest return Interfaces.C.Extensions.bool is
+      P_Rec    : Entity_Record;
+      N_Rec    : Entity_Record;
+      H        : Entity_Handle;
+      Ok       : Boolean;
+      Best_D2  : Integer_64 := Integer_64'Last;
+      Best_Cnv : U16 := Invalid_Idx_U16;
+      Best_Name_Id : U32 := 0;
+      D2       : Integer_64;
+      Trig     : Lvl_Trigger;
+   begin
+      if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address or else not Has_Pak_Cache then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      Get_Entity (Player_Ent, P_Rec, Ok);
+      if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         for I in 0 .. 63 loop
+            exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
+            if Trig.Kind = 2 and then Near (P_Rec.X_Px, P_Rec.Y_Px,
+              I32 (Trig.Tile_X0) * Tile_W + Tile_W / 2,
+              I32 (Trig.Tile_Y0) * Tile_H + Tile_H / 2, 64)
+            then
+               if Trig.Req_Title_Id /= 0 and then not Has_Title_Bit (S, U32 (Trig.Req_Title_Id)) then
+                  Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
+               else
+                  if Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Trig.Set_Title_Id)); end if;
+                  S.Door_Open_Mask := S.Door_Open_Mask xor Shift_Left (U64 (1), I);
+                  Enqueue_Audio (Ctx, Sfx_Door_Id, 200,
+                    Stereo_Pan (P_Rec.X_Px, I32 (Trig.Tile_X0) * Tile_W + Tile_W / 2), 0);
+                  Set_Status (S, "Door toggled", "Tür umgeschaltet");
+               end if;
+               S.Target_Door_Idx := Invalid_Idx_U16;
+               P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px;
+               S.Path_Len := 0; S.Path_Idx := 0;
+               Set_Entity (Player_Ent, P_Rec, Ok);
+               Touch_Hud (S);
+               return Interfaces.C.Extensions.bool (True);
+            end if;
+         end loop;
+         for Slot in 0 .. Max_Entities - 1 loop
+            if Slot_Is_Valid (U16 (Slot)) then
+               H := Slot_Handle (U16 (Slot));
+               Get_Entity (H, N_Rec, Ok);
+               if Ok and then N_Rec.Kind = Kind_Npc and then N_Rec.Cnv_Id /= Invalid_Idx_U16 then
+                  D2 := Integer_64 (N_Rec.X_Px - P_Rec.X_Px) * Integer_64 (N_Rec.X_Px - P_Rec.X_Px) +
+                        Integer_64 (N_Rec.Y_Px - P_Rec.Y_Px) * Integer_64 (N_Rec.Y_Px - P_Rec.Y_Px);
+                  if D2 < Best_D2 then
+                     Best_D2 := D2;
+                     Best_Name_Id := N_Rec.Name_Str_Id;
+                     Best_Cnv := N_Rec.Cnv_Id;
+                  end if;
+               end if;
+            end if;
+         end loop;
+         Cnv_Speaker_Name_Id :=
+           (if Best_Cnv /= Invalid_Idx_U16 and then Best_D2 <= 250_000 then Best_Name_Id else 0);
+         if Best_Cnv /= Invalid_Idx_U16 and then Best_D2 <= 250_000 then
+            Open_Conversation_By_Id_With_Titles (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Best_Cnv), Cnv_State, S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
+         else
+            Open_Conversation_With_Titles (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, "corvus1.cnv", Cnv_State, S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
+         end if;
+         Apply_Cnv_Effects (Ctx, S);
+         if Ok and then Cnv_State.Active then
+            Set_Status (S, "Dialogue Opened", "Gespräch geöffnet");
+            Touch_Hud (S);
+            return Interfaces.C.Extensions.bool (True);
+         end if;
+         return Interfaces.C.Extensions.bool (False);
+      end;
+   end C_Interact_Nearest;
+
+   function C_Cnv_Choose (Idx : U8) return Interfaces.C.Extensions.bool is
+      Ok : Boolean := False;
+   begin
+      if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address or else not Has_Pak_Cache then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         Select_Choice_With_Titles (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cnv_State, Idx, S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
+         Apply_Cnv_Effects (Ctx, S);
+         if Cnv_State.Party_Joined then
+            S.Party_Joined := True;
+            Cnv_State.Party_Joined := False;
+         end if;
+         if Cnv_State.Party_Removed then
+            S.Party_Joined := False;
+            Cnv_State.Party_Removed := False;
+         end if;
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (Ok);
+      end;
+   end C_Cnv_Choose;
+
+   procedure C_Cnv_Close is
+   begin
+      Cnv_State.Active := False;
+      Cnv_Speaker_Name_Id := 0;
+      if Save_Ptr /= System.Null_Address then
+         declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin Touch_Hud (S); end;
+      end if;
+   end C_Cnv_Close;
+
+   function C_Spend_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool is
+      Rec  : Entity_Record;
+      Ok   : Boolean;
+      Slot : Stat_Index;
+   begin
+      if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         if S.Campaign.Training_Pts = 0 then
+            Set_Status (S, "Not enough Training Points", "Nicht genug Trainingspunkte");
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Get_Entity (Player_Ent, Rec, Ok);
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         case Stat_Idx is
+            when 0 => Slot := 0;
+            when 1 => Slot := 1;
+            when 2 => Slot := 2;
+            when 3 => Slot := 9;
+            when 4 => Slot := 10;
+            when 5 => Slot := 3;
+            when 6 => Slot := 4;
+            when others => Slot := 5;
+         end case;
+         Rec.Base_Stats (Slot) := Rec.Base_Stats (Slot) + 1;
+         S.Hero_Base := Rec.Base_Stats; S.Has_Hero_Base := True;
+         S.Campaign.Training_Pts := S.Campaign.Training_Pts - 1;
+         Set_Entity (Player_Ent, Rec, Ok);
+         Refresh_Hero_Stats (Ctx, S);
+         Set_Status (S, "Trained Attribute (+1 TP spent)", "Attribut gesteigert (-1 TP)");
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (True);
+      end;
+   end C_Spend_TP;
+
+   function C_Socket_Oathword (Which_Oath : U8) return Interfaces.C.Extensions.bool is
+      Weap_Id, Arm_Id : U16;
+      Dummy_D         : Dmg_Index;
+      Dummy_R         : Res_Index;
+      Ok              : Boolean;
+      Chest           : Item_Instance;
+   begin
+      if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         Find_Test_Gear_Ids (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Weap_Id, Dummy_D, Arm_Id, Dummy_R, Ok);
+         if not Ok then Arm_Id := 4; end if;
+         if Which_Oath = 2 then
+            Chest := Roll_Item (Arm_Id, S.Rng_Seed, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Sockets => 2);
+            Insert_Socket (Chest, 2, 2, Ok);
+            Insert_Socket (Chest, 3, 2, Ok);
+            Set_Status (S, "Oathword Forged: Ral+Tir (Flame Thorns)", "Eidwort geschmiedet: Ral+Tir (Flammendornen)");
+         else
+            Chest := Roll_Item (Arm_Id, S.Rng_Seed, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Sockets => 3);
+            Insert_Socket (Chest, 16, 2, Ok);
+            Insert_Socket (Chest, 4, 2, Ok);
+            Insert_Socket (Chest, 6, 2, Ok);
+            Set_Status (S, "Oathword Forged: Jah+El+Sol (Shadow Cloak)", "Eidwort geschmiedet: Jah+El+Sol (Schattenmantel)");
+         end if;
+         S.Gear.Equip (Slot_Chest1) := Chest;
+         S.Gear.Equip_Present (Slot_Chest1) := True;
+         S.Oathword_Item := Chest;
+         S.Has_Oathword := True;
+         Refresh_Hero_Stats (Ctx, S);
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (True);
+      end;
+   end C_Socket_Oathword;
+
+   function Has_Backpack_Space (Gear : Hero_Gear_State; W, H : U16) return Boolean is
+      IW       : constant Natural := (if W = 0 then 1 elsif W > Backpack_W then Backpack_W else Natural (W));
+      IH       : constant Natural := (if H = 0 then 1 elsif H > Backpack_H then Backpack_H else Natural (H));
+      Has_Slot : Boolean := False;
+      Fits     : Boolean;
+   begin
+      for I in Gear.Backpack_Used'Range loop
+         if not Gear.Backpack_Used (I) then
+            Has_Slot := True;
+            exit;
+         end if;
+      end loop;
+      if not Has_Slot then
+         return False;
+      end if;
+      for GY in 0 .. Backpack_H - IH loop
+         for GX in 0 .. Backpack_W - IW loop
+            Fits := True;
+            for DY in 0 .. IH - 1 loop
+               for DX in 0 .. IW - 1 loop
+                  if Gear.Bp_Grid (GX + DX, GY + DY) /= Invalid_Idx_U16 then
+                     Fits := False;
+                  end if;
+               end loop;
+            end loop;
+            if Fits then
+               return True;
+            end if;
+         end loop;
+      end loop;
+      return False;
+   end Has_Backpack_Space;
+
+   function C_Crucible_Craft (Recipe_Id : U8) return Interfaces.C.Extensions.bool is
+      Target : Item_Instance;
+      Rec    : Crucible_Recipe := Recipe_Upgrade_3_Runes;
+      Ok     : Boolean := False;
+   begin
+      if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         case Recipe_Id is
+            when 1 =>
+               Rec := Recipe_Punch_Socket_Rare;
+               Target := Roll_Item (4, S.Rng_Seed, ARPG_D2, Min_Rarity => Rarity_Rare);
+            when 2 =>
+               Rec := Recipe_Reroll_Magic;
+               Target := Roll_Item (1, S.Rng_Seed, ARPG_D2, Min_Rarity => Rarity_Magic);
+            when 3 =>
+               Rec := Recipe_Blood_Craft;
+               Target := Roll_Item (1, S.Rng_Seed, ARPG_D2, Min_Rarity => Rarity_Normal);
+            when 4 =>
+               Rec := Recipe_Mystic_Craft;
+               Target := Roll_Item (4, S.Rng_Seed, ARPG_D2, Min_Rarity => Rarity_Normal);
+            when others =>
+               Rec := Recipe_Upgrade_3_Runes;
+               Target := Roll_Item (1, S.Rng_Seed, ARPG_D2, Min_Rarity => Rarity_Normal);
+         end case;
+         if Rec /= Recipe_Upgrade_3_Runes and then not Has_Backpack_Space (S.Gear, 1, 2) then
+            Set_Status (S, "Backpack Full - Craft Cancelled", "Rucksack voll - Schmieden abgebrochen");
+            Touch_Hud (S);
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Crucible_Transmute (S.Gear, Rec, Target, 1, 1, Ok);
+         if Ok and then Rec /= Recipe_Upgrade_3_Runes then
+            Add_To_Backpack (S.Gear, Target, 1, 2, Ok);
+         end if;
+         if Ok then
+            Set_Status (S, "Elerath's Crucible Transmutation Succeeded!", "Eleraths Tiegel-Transmutation erfolgreich!");
+         else
+            Set_Status (S, "Crucible Needs Runes / Crowns / Trophies", "Tiegel benötigt Runen / Kronen / Trophäen");
+         end if;
+         Refresh_Hero_Stats (Ctx, S);
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (Ok);
+      end;
+   end C_Crucible_Craft;
+
+   function C_Toggle_Reliquary_Charm (Charm_Idx : U8) return Interfaces.C.Extensions.bool is
+      C_Item : Item_Instance;
+      Ok     : Boolean := False;
+      W      : constant U16 := 1;
+      H      : U16 := 1;
+      Mask   : constant U8 := (case Charm_Idx is when 1 => 2, when 2 => 4, when others => 1);
+   begin
+      if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         if Charm_Idx = 1 then H := 2; elsif Charm_Idx = 2 then H := 3; end if;
+         C_Item := Roll_Item (0, U16 (Charm_Idx) + 5, ARPG_D2, Is_Charm_Item => True);
+         if (S.Active_Charm_Mask and Mask) = 0 then
+            Place_In_Reliquary (S.Gear, C_Item, W, H, Ok);
+            if Ok then
+               S.Active_Charm_Mask := S.Active_Charm_Mask or Mask;
+               Set_Status (S, "Relic Activated in 6x4 Reliquary", "Relikt im 6x4-Reliquiar aktiviert");
+            end if;
+         else
+            S.Gear.Reliquary_Used := (others => False);
+            S.Gear.Rel_Grid := (others => (others => 255));
+            S.Active_Charm_Mask := S.Active_Charm_Mask and (not Mask);
+            for Idx in U8 range 0 .. 2 loop
+               declare
+                  Bit   : constant U8 := (case Idx is when 1 => 2, when 2 => 4, when others => 1);
+                  Re_H  : constant U16 := (case Idx is when 1 => 2, when 2 => 3, when others => 1);
+                  Re_Ok : Boolean := False;
+                  Re_C  : Item_Instance;
+               begin
+                  if (S.Active_Charm_Mask and Bit) /= 0 then
+                     Re_C := Roll_Item (0, U16 (Idx) + 5, ARPG_D2, Is_Charm_Item => True);
+                     Place_In_Reliquary (S.Gear, Re_C, 1, Re_H, Re_Ok);
+                     if not Re_Ok then
+                        S.Active_Charm_Mask := S.Active_Charm_Mask and (not Bit);
+                     end if;
+                  end if;
+               end;
+            end loop;
+            Ok := True;
+            Set_Status (S, "Reliquary Updated", "Reliquiar aktualisiert");
+         end if;
+         Refresh_Hero_Stats (Ctx, S);
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (Ok);
+      end;
+   end C_Toggle_Reliquary_Charm;
+
+   function C_Vault_Deposit_First return Interfaces.C.Extensions.bool is
+      Ok  : Boolean := False;
+      Dst : U16 := 0;
+   begin
+      if Save_Ptr = System.Null_Address then return Interfaces.C.Extensions.bool (False); end if;
+      declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+         for I in 0 .. Max_Vault_Items - 1 loop
+            if not Vault_Slot_Used (U16 (I)) then Dst := U16 (I); Ok := True; exit; end if;
+         end loop;
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         for B in 0 .. Max_Backpack_Items - 1 loop
+            if S.Gear.Backpack_Used (B) then
+               Vault_Deposit (Dst, S.Gear.Backpack (B), Ok);
+               if Ok then
+                  S.Gear.Backpack_Used (B) := False;
+                  for GY in 0 .. Backpack_H - 1 loop
+                     for GX in 0 .. Backpack_W - 1 loop
+                        if S.Gear.Bp_Grid (GX, GY) = U16 (B) then
+                           S.Gear.Bp_Grid (GX, GY) := Invalid_Idx_U16;
+                        end if;
+                     end loop;
+                  end loop;
+                  Set_Status (S, "Deposited Item into Citadel Vault", "Gegenstand im Zitadellen-Tresor gelagert");
+                  Touch_Hud (S);
+                  return Interfaces.C.Extensions.bool (True);
+               end if;
+            end if;
+         end loop;
+         if S.Has_Oathword then
+            Vault_Deposit (Dst, S.Oathword_Item, Ok);
+            if Ok then
+               Set_Status (S, "Deposited Oathword Clone into Citadel Vault", "Eidwort im Zitadellen-Tresor gelagert");
+               Touch_Hud (S);
+               return Interfaces.C.Extensions.bool (True);
+            end if;
+         end if;
+         return Interfaces.C.Extensions.bool (False);
+      end;
+   end C_Vault_Deposit_First;
+
+   function C_Vault_Withdraw_Last return Interfaces.C.Extensions.bool is
+      Item : Item_Instance;
+      Ok   : Boolean := False;
+   begin
+      if Save_Ptr = System.Null_Address then return Interfaces.C.Extensions.bool (False); end if;
+      declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+         for I in reverse 0 .. Max_Vault_Items - 1 loop
+            if Vault_Slot_Used (U16 (I)) then
+               Vault_Withdraw (U16 (I), Item, Ok);
+               if Ok then
+                  Add_To_Backpack (S.Gear, Item, 1, 1, Ok);
+                  if Ok then
+                     Set_Status (S, "Withdrew Item from Citadel Vault", "Gegenstand aus Zitadellen-Tresor entnommen");
+                     Touch_Hud (S);
+                     return Interfaces.C.Extensions.bool (True);
+                  else
+                     Vault_Deposit (U16 (I), Item, Ok);
+                     Set_Status (S,
+                       (if Ok then "Backpack Full - Vault Item Preserved" else "Vault Withdraw Failed"),
+                       (if Ok then "Rucksack voll - Gegenstand bleibt im Tresor" else "Entnahme fehlgeschlagen"));
+                     Touch_Hud (S);
+                     return Interfaces.C.Extensions.bool (False);
+                  end if;
+               end if;
+            end if;
+         end loop;
+         return Interfaces.C.Extensions.bool (False);
+      end;
+   end C_Vault_Withdraw_Last;
+
+   function C_Gamble_Once
+     (Out_Base_Id : System.Address;
+      Out_Rarity  : System.Address;
+      Out_Tint    : System.Address) return Interfaces.C.Extensions.bool
+   is
+      It : Item_Instance;
+      Ok : Boolean := False;
+      R  : Rarity_Kind;
+   begin
+      if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+         if not Has_Backpack_Space (S.Gear, 1, 1) then
+            Set_Status (S, "Backpack Full - Need Room to Gamble", "Rucksack voll - Kein Platz für Beute");
+            Touch_Hud (S);
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         S.Rng_Seed := S.Rng_Seed + 31;
+         Quartermaster_Gamble (S.Rng_Seed, It, Ok);
+         if not Ok then
+            Set_Status (S, "Need 25 Crowns to Gamble", "25 Kronen für Glücksspiel nötig");
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Add_To_Backpack (S.Gear, It, 1, 1, Ok);
+         if not Ok then
+            Set_Status (S, "Backpack Full - Roll Aborted", "Rucksack voll - Beute abgebrochen");
+            Touch_Hud (S);
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         R := Get_Rarity (It);
+         if Out_Base_Id /= System.Null_Address then
+            declare V : U16 with Address => Out_Base_Id, Import => True; begin V := It.Base_Id; end;
+         end if;
+         if Out_Rarity /= System.Null_Address then
+            declare V : U8 with Address => Out_Rarity, Import => True; begin V := U8 (Rarity_Kind'Pos (R)); end;
+         end if;
+         if Out_Tint /= System.Null_Address then
+            declare V : U16 with Address => Out_Tint, Import => True; begin
+               V := SoA.Affixes.Rarity_Tint_Rgb565 (R, Is_Ethereal (It), False, False);
+            end;
+         end if;
+         Set_Status (S, "Quartermaster Spoils Rolled!", "Quartiermeister-Beute erwürfelt!");
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (True);
+      end;
+   end C_Gamble_Once;
+
+   function C_Trigger_Campaign_Action
+     (Act_Id : U8;
+      Arg    : U32) return Interfaces.C.Extensions.bool
+   is
+      Ok    : Boolean := True;
+      Found : Boolean;
+      M_Idx : U32 := 0;
+      P_Rec : Entity_Record;
+      E_Rec : Entity_Record;
+      H     : Entity_Handle;
+      FDmg  : I32;
+      TCC   : I32;
+      Tmp_S : Stat_Mod_Array;
+   begin
+      if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+         Next_Rig : Rig_Kind := S.Campaign.Rig_Override;
+      begin
+         case Act_Id is
+            when 0 =>
+               Load_Map_Internal (Ctx, S, Arg);
+               Set_Status (S, "Warped to Map Sector", "Kartenbereich gewechselt");
+            when 1 =>
+               if Has_Pak_Cache then
+                  case Arg is
+                     when 0 =>
+                        Next_Rig := Rig_Human;
+                        Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("6ikeep01"), M_Idx, Found);
+                     when 1 =>
+                        Next_Rig := Rig_Human;
+                        Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("okeepl2"), M_Idx, Found);
+                     when 2 =>
+                        Next_Rig := Rig_Human;
+                        Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("7ikeep01"), M_Idx, Found);
+                     when 3 =>
+                        Next_Rig := Rig_Human;
+                        Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("ashes:southgate2"), M_Idx, Found);
+                     when 4 =>
+                        Next_Rig := Rig_Human;
+                        Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("pillars:strafkolonie"), M_Idx, Found);
+                     when 5 =>
+                        Next_Rig := Rig_ShaAhoul;
+                        Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("days:village08"), M_Idx, Found);
+                     when 6 =>
+                        Next_Rig := Rig_Human;
+                        Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("kingdoms:catheahome"), M_Idx, Found);
+                     when 7 =>
+                        Next_Rig := Rig_Human;
+                        Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("caves:start"), M_Idx, Found);
+                     when 8 =>
+                        Next_Rig := Rig_Dwarf;
+                        Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("rise:cavecell"), M_Idx, Found);
+                     when others =>
+                        Find_Map_By_Hash32 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Arg, M_Idx, Found);
+                  end case;
+                  if Found then
+                     S.Campaign.Rig_Override := Next_Rig;
+                     Load_Map_Internal (Ctx, S, M_Idx);
+                     Set_Status (S, "Loaded Mod/Campaign Map", "Mod-/Kampagnenkarte geladen");
+                  else
+                     Ok := False;
+                  end if;
+               else
+                  Ok := False;
+               end if;
+            when 2 =>
+               Switch_Class (S.Campaign, U8 (Arg mod 3));
+               Apply_Class_Base_Stats (S.Hero_Base, S.Campaign.Hero_Class);
+               S.Has_Hero_Base := True;
+               Get_Entity (Player_Ent, P_Rec, Ok);
+               if Ok then
+                  P_Rec.Base_Stats := S.Hero_Base;
+                  Set_Entity (Player_Ent, P_Rec, Ok);
+               end if;
+               Refresh_Hero_Stats (Ctx, S);
+               Set_Status (S, "Class Switched via Trainer Mod", "Klasse über Mod gewechselt");
+            when 3 =>
+               Bridge_Imprisonment_Transition (S.Campaign, S.Gear);
+               Refresh_Hero_Stats (Ctx, S);
+               Set_Status (S, "Tier 2 Bridge: Gear Sealed in Imprisonment Vault", "Tier-2-Brücke: Ausrüstung im Kerker-Tresor");
+            when 4 =>
+               Recover_From_Imprisonment_Vault (S.Campaign, S.Gear);
+               Refresh_Hero_Stats (Ctx, S);
+               Set_Status (S, "Recovered Gear from Imprisonment Vault", "Ausrüstung aus Kerker-Tresor zurückerhalten");
+            when 5 =>
+               Get_Entity (Player_Ent, P_Rec, Ok);
+               if not S.Campaign.In_Chronicle then
+                  if Ok then
+                     S.Hero_Base := P_Rec.Base_Stats;
+                     S.Has_Hero_Base := True;
+                  end if;
+                  Enter_Library_Chronicle (S.Campaign, P_Rec.Base_Stats, Rig_Elf);
+                  Refresh_Hero_Stats (Ctx, S);
+                  Set_Status (S, "Tier 3 Chronicle: Descendant Elf Rig Active", "Tier-3-Chronik: Elfen-Erbe aktiv");
+               else
+                  Exit_Library_Chronicle (S.Campaign, Tmp_S);
+                  S.Hero_Base := Tmp_S;
+                  S.Has_Hero_Base := True;
+                  if Ok then
+                     P_Rec.Base_Stats := Tmp_S;
+                     Set_Entity (Player_Ent, P_Rec, Ok);
+                  end if;
+                  Refresh_Hero_Stats (Ctx, S);
+                  Set_Status (S, "Exited Library Chronicle to Parent Hero", "Bibliotheks-Chronik verlassen");
+               end if;
+            when 6 =>
+               Rotate_Overrun_Sector (S.Campaign, S.Rng_Seed);
+               Set_Status (S, "Overrun Sector Rotated", "Überrannten Sektor rotiert");
+            when 7 =>
+               Load_Map_Internal (Ctx, S, U32 (S.Campaign.Overrun_Sector_Map));
+               Set_Status (S, "Entered Sha'ahoul Overrun Sector!", "Überrannten Sha'ahoul-Sektor betreten!");
+            when 8 =>
+               Collect_Ward_Sigil (S.Campaign);
+               if S.Campaign.Ward_Sigils >= 3 and then Arg > 0 then
+                  Open_Uber_Raid (S.Campaign, (if Arg = 2 then Uber_Thance_Lich_Council else Uber_Astral_Mithras), Ok);
+                  Set_Status (S, "3-Sigil Uber Raid Opened!", "3-Siegel-Über-Schlachtzug geöffnet!");
+               else
+                  Set_Status (S, "Ward Sigil Collected (3 opens Uber Raid)", "Wachtsiegel gesammelt (3 für Über-Raid)");
+               end if;
+            when 9 =>
+               Advance_Difficulty (S.Campaign, Ok);
+               if not Ok then
+                  S.Campaign.Difficulty := Siege;
+                  Ok := True;
+               end if;
+               Set_Status (S, "Difficulty Tier Changed", "Schwierigkeitsgrad gewechselt");
+            when others =>
+               Get_Entity (Player_Ent, P_Rec, Ok);
+               if Ok then
+                  Buffer_Action_During_Stun (P_Rec, In_Skill_1);
+                  P_Rec.Recovery_Ticks := 2;
+                  for Slot in 0 .. Max_Entities - 1 loop
+                     if Slot_Is_Valid (U16 (Slot)) then
+                        H := Slot_Handle (U16 (Slot));
+                        Get_Entity (H, E_Rec, Found);
+                        if Found and then E_Rec.Kind = Kind_Enemy and then E_Rec.Hp > 0 then
+                           Apply_Hit (S.Campaign.Ruleset, S.Combat, S.Rng_Seed, P_Rec, E_Rec, 18, 4, True, FDmg, TCC);
+                           Push_Fx (S, E_Rec.X_Px, E_Rec.Y_Px, FDmg,
+                             Kind => (if TCC /= 0 or else FDmg >= 18 then 1 else 0));
+                           E_Rec.Tint_Rgb565 := 16#FA42#;
+                           Set_Entity (H, E_Rec, Found);
+                           S.Gear.Crowns := S.Gear.Crowns + 15;
+                           S.Gear.Monster_Trophies := S.Gear.Monster_Trophies + 1;
+                           exit;
+                        end if;
+                     end if;
+                  end loop;
+                  Set_Entity (Player_Ent, P_Rec, Ok);
+                  Set_Status (S, "Combat Strike + Stun Buffer Engaged!", "Kampfschlag + Betäubungspuffer aktiv!");
+               end if;
+         end case;
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (Ok);
+      end;
+   end C_Trigger_Campaign_Action;
+
+   function C_Get_Status_Msg
+     (Lang    : U8;
+      Out_Buf : System.Address;
+      Cap     : U32) return U32
+   is
+   begin
+      if Save_Ptr = System.Null_Address then return 0; end if;
+      declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
+         if Lang = 1 then
+            return Copy_Buf_To_C (S.Status_DE, S.Status_DE_Len, Out_Buf, Cap);
+         else
+            return Copy_Buf_To_C (S.Status_EN, S.Status_EN_Len, Out_Buf, Cap);
+         end if;
+      end;
+   end C_Get_Status_Msg;
+
+   procedure C_Get_Vault_Span (Out_Ptr : System.Address; Out_Bytes : System.Address) is
+   begin
+      if Out_Ptr /= System.Null_Address then
+         declare P : System.Address with Address => Out_Ptr, Import => True; begin P := SoA.Arenas.Vault_Addr; end;
+      end if;
+      if Out_Bytes /= System.Null_Address then
+         declare B : U32 with Address => Out_Bytes, Import => True; begin B := U32 (Max_Vault_Items * 20); end;
+      end if;
+   end C_Get_Vault_Span;
+
+   procedure C_Get_Save_Span (Out_Ptr : System.Address; Out_Bytes : System.Address) is
+   begin
+      if Out_Ptr /= System.Null_Address then
+         declare P : System.Address with Address => Out_Ptr, Import => True; begin P := Save_Ptr; end;
+      end if;
+      if Out_Bytes /= System.Null_Address then
+         declare B : U32 with Address => Out_Bytes, Import => True; begin B := U32 (Save_World_Record'Size / 8); end;
+      end if;
+   end C_Get_Save_Span;
+
+   procedure C_Post_Load_Refresh is
+   begin
+      if Save_Ptr /= System.Null_Address and then Last_Ctx_Addr /= System.Null_Address then
+         declare
+            Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+            S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+         begin
+            if not S.Status_EN_Len'Valid or else S.Status_EN_Len > S.Status_EN'Length then
+               S.Status_EN_Len := 0;
+            end if;
+            if not S.Status_DE_Len'Valid or else S.Status_DE_Len > S.Status_DE'Length then
+               S.Status_DE_Len := 0;
+            end if;
+            if not S.Campaign.Language'Valid then S.Campaign.Language := Lang_EN; end if;
+            if not S.Campaign.Ruleset'Valid then S.Campaign.Ruleset := Classic_Purist; end if;
+            if not S.Campaign.Difficulty'Valid then S.Campaign.Difficulty := Siege; end if;
+            if not S.Campaign.Rig_Override'Valid then S.Campaign.Rig_Override := Rig_Human; end if;
+            if not S.Campaign.Active_Uber'Valid then S.Campaign.Active_Uber := Uber_None; end if;
+            if not S.Doctrine'Valid then S.Doctrine := Hold_And_Ambush; end if;
+            if S.Campaign.Hero_Class > 2 then S.Campaign.Hero_Class := 0; end if;
+            if S.Screen_Mode > 2 then S.Screen_Mode := 2; end if;
+            S.Player_Pox_Id := Resolve_Hero_Pox (Ctx);
+            Load_Map_Internal (Ctx, S, S.Cur_Map_Idx);
+            Refresh_Hero_Stats (Ctx, S);
+            Touch_Hud (S);
+         end;
+      end if;
+   end C_Post_Load_Refresh;
+
+end SoA.World;

@@ -1,0 +1,290 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Mega-Avalon v1.0.0: native engine only; the user supplies all game data.
+set -eu
+# Never use a RAM-backed /tmp for extracted game data.
+TMPDIR=${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/avalon-native-tmp}
+export TMPDIR
+PKG_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+INSTALL_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/avalon-native-port"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/avalon-native-port"
+SAVE_DIR="$INSTALL_ROOT/saves"
+PAK_PATH="$INSTALL_ROOT/avalon.pak"
+BIN_DIR="$HOME/.local/bin"
+GOG_EXE= ORIG_DIR= MODS_DIR= GAME_DIR=
+LANG_CODE=en RULESET=arpg VISUAL=crt ASPECT=4:3 FULLSCREEN=off
+MAKE_LAUNCHER=1 COVER_OVERWRITE=0 FORCE=0
+STAGE= COVER_DL= ATOMIC_TMP= PAK_TMP=
+
+say() { printf '%s\n' "$*"; }
+die() { say "ERROR: $*"; exit 1; }
+cleanup() {
+    result=$?
+    trap - 0
+    [ -z "$STAGE" ] || rm -rf -- "$STAGE" 2>/dev/null || :
+    [ -z "$COVER_DL" ] || rm -f -- "$COVER_DL" 2>/dev/null || :
+    [ -z "$ATOMIC_TMP" ] || rm -f -- "$ATOMIC_TMP" 2>/dev/null || :
+    [ -z "$PAK_TMP" ] || rm -f -- "$PAK_TMP" 2>/dev/null || :
+    if [ "$result" -ne 0 ]; then
+        say 'Installation did not complete; check permissions and available disk space.'
+    fi
+    exit "$result"
+}
+trap cleanup 0
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+usage() {
+    cat <<'HELP'
+Mega-Avalon v1.0.0 (ships zero game data)
+Usage: ./install --gog-installer <game-exe> | --original <data-dir>
+  --data-dir <data-dir>     Alias for --original (ArtLib + Maps, or app/)
+  --mods-dir <data-dir>     Optional staged SoAmigos Anthology mods
+  --lang en|de             Default: en
+  --ruleset classic|arpg    Default: arpg
+  --visual linear|sharp|integer|crt  Default: crt
+  --aspect 4:3|16:10|16:9   Default: 4:3
+  --fullscreen on|off      Default: off
+  --no-launcher            Skip desktop shortcuts; retain command launcher
+  --game-dir <game-dir>    Write console launch.sh and optional cover.png
+  --cover-overwrite        Replace an existing console cover (never follow links)
+  --yes                    Noninteractive compatibility option
+  --force                  Permit replacement of an existing <pak-file>
+  -h, --help               Show this help
+Requires your own GOG Siege of Avalon: Anthology.
+HELP
+}
+
+# Match directory names without assuming the source filesystem's case rules.
+has_data() {
+    [ -d "$1" ] || return 1
+    art=0 maps=0
+    for entry in "$1"/*; do
+        [ -d "$entry" ] || continue
+        leaf=${entry##*/}
+        case "$leaf" in [Aa][Rr][Tt][Ll][Ii][Bb]) art=1 ;; esac
+        case "$leaf" in [Mm][Aa][Pp][Ss]) maps=1 ;; esac
+    done
+    [ "$art$maps" = 11 ]
+}
+find_data() {
+    if has_data "$1"; then printf '%s\n' "$1"; return; fi
+    for entry_app in "$1"/[Aa][Pp][Pp]; do
+        if has_data "$entry_app"; then printf '%s\n' "$entry_app"; return; fi
+    done
+    return 1
+}
+# Emit a complete POSIX shell word, including its delimiters.
+shell_word() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+write_launcher() {
+    printf '#!/bin/sh\nset -eu\nAVALON_BIN='
+    shell_word "$INSTALL_ROOT/bin/avalon"
+    printf '\nPAK_PATH='; shell_word "$PAK_PATH"
+    printf '\nSAVE_DIR='; shell_word "$SAVE_DIR"
+    printf '\nLANG_CODE='; shell_word "$LANG_CODE"
+    printf '\nRULESET='; shell_word "$RULESET"
+    printf '\nmkdir -p "$SAVE_DIR"\n'
+    printf 'exec "$AVALON_BIN" --pak "$PAK_PATH" --save-dir "$SAVE_DIR" --lang "$LANG_CODE" --ruleset "$RULESET"'
+    [ "$1" = console ] && printf ' --fullscreen'
+    printf ' "$@"\n'
+}
+publish_copy() {
+    src=$1 dest=$2 mode=$3
+    dest_dir=${dest%/*}
+    [ ! -L "$dest" ] && [ ! -d "$dest" ] || die 'Refusing symlink or directory install target.'
+    ATOMIC_TMP=$(mktemp "$dest_dir/.install.XXXXXX")
+    cp "$src" "$ATOMIC_TMP"
+    chmod "$mode" "$ATOMIC_TMP"
+    mv -fT -- "$ATOMIC_TMP" "$dest"
+    ATOMIC_TMP=
+}
+publish_stdin() {
+    dest=$1 mode=$2
+    dest_dir=${dest%/*}
+    [ ! -L "$dest" ] && [ ! -d "$dest" ] || die 'Refusing symlink or directory install target.'
+    ATOMIC_TMP=$(mktemp "$dest_dir/.install.XXXXXX")
+    cat > "$ATOMIC_TMP"
+    chmod "$mode" "$ATOMIC_TMP"
+    mv -fT -- "$ATOMIC_TMP" "$dest"
+    ATOMIC_TMP=
+}
+install_cover() {
+    cover_dest=$1
+    cover_guard=$2
+    if [ -L "$cover_dest/cover.png" ] && [ "$COVER_OVERWRITE" -eq 0 ]; then
+        say 'Kept symlink cover.png in <game-dir>.'; return
+    fi
+    if [ "$cover_guard" -eq 1 ] && [ "$COVER_OVERWRITE" -eq 0 ] &&
+       [ -e "$cover_dest/cover.png" ]; then
+        say 'Kept existing cover.png in <game-dir> (use --cover-overwrite to replace).'
+        return
+    fi
+    [ ! -d "$cover_dest/cover.png" ] || { say 'Warning: cover destination is a directory; kept it.'; return; }
+    ATOMIC_TMP=$(mktemp "$cover_dest/.cover.XXXXXX")
+    cp "$COVER_SRC" "$ATOMIC_TMP"
+    chmod 0644 "$ATOMIC_TMP"
+    if [ "$cover_guard" -eq 1 ] && [ "$COVER_OVERWRITE" -eq 0 ]; then
+        # Hard-link publication is atomic and cannot clobber a concurrent writer.
+        ln -T "$ATOMIC_TMP" "$cover_dest/cover.png" || say 'Kept concurrently installed cover in <game-dir>.'
+        rm -f -- "$ATOMIC_TMP"
+    else
+        # -T replaces a symlink itself, never its referent (native Linux tools).
+        mv -fT -- "$ATOMIC_TMP" "$cover_dest/cover.png"
+    fi
+    ATOMIC_TMP=
+}
+main() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --gog-installer|--original|--data-dir|--mods-dir|--lang|--ruleset|--visual|--aspect|--fullscreen|--game-dir)
+                [ "$#" -ge 2 ] && [ -n "$2" ] || die 'Missing option value; see --help.'
+                case "$1" in
+                    --gog-installer) GOG_EXE=$2 ;;
+                    --original|--data-dir) ORIG_DIR=$2 ;;
+                    --mods-dir) MODS_DIR=$2 ;;
+                    --lang) LANG_CODE=$2 ;;
+                    --ruleset) RULESET=$2 ;;
+                    --visual) VISUAL=$2 ;;
+                    --aspect) ASPECT=$2 ;;
+                    --fullscreen) FULLSCREEN=$2 ;;
+                    --game-dir) GAME_DIR=$2 ;;
+                esac
+                shift 2 ;;
+            --no-launcher) MAKE_LAUNCHER=0; shift ;;
+            --cover-overwrite) COVER_OVERWRITE=1; shift ;;
+            --yes) shift ;;
+            --force) FORCE=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die 'Unknown option; see --help.' ;;
+        esac
+    done
+    case "$LANG_CODE" in en) LANG_HINT=0 ;; de) LANG_HINT=1 ;; *) die 'Language must be en or de.' ;; esac
+    case "$RULESET" in classic|arpg) ;; *) die 'Ruleset must be classic or arpg.' ;; esac
+    case "$VISUAL" in linear) VISUAL_MODE=0 ;; sharp) VISUAL_MODE=1 ;; integer) VISUAL_MODE=2 ;; crt) VISUAL_MODE=3 ;; *) die 'Invalid visual filter.' ;; esac
+    case "$ASPECT" in 4:3) ASPECT_MODE=0 ;; 16:10) ASPECT_MODE=1 ;; 16:9) ASPECT_MODE=2 ;; *) die 'Invalid aspect ratio.' ;; esac
+    case "$FULLSCREEN" in on) FS=1 ;; off) FS=0 ;; *) die 'Fullscreen must be on or off.' ;; esac
+    [ -z "$GOG_EXE" ] || [ -z "$ORIG_DIR" ] || die 'Choose one source: <game-exe> or <data-dir>.'
+    [ -n "$GOG_EXE$ORIG_DIR" ] || die 'Supply --gog-installer <game-exe> or --original <data-dir>.'
+    [ -z "$MODS_DIR" ] || [ -d "$MODS_DIR" ] || die 'Mod <data-dir> is not a directory.'
+    if [ -e "$PAK_PATH" ] && [ "$FORCE" -eq 0 ]; then
+        die '<pak-file> already exists; use --force to rebuild it.'
+    fi
+    if [ -n "$GOG_EXE" ]; then
+        [ -f "$GOG_EXE" ] || die 'Cannot find <game-exe>.'
+        command -v innoextract >/dev/null || die 'Install innoextract to unpack <game-exe>.'
+        mkdir -p "$TMPDIR"
+        STAGE=$(mktemp -d "$TMPDIR/avalon-extract.XXXXXX")
+        say 'Extracting <game-exe> with innoextract...'
+        innoextract -s -d "$STAGE" -- "$GOG_EXE" >/dev/null 2>&1 || die 'Could not extract <game-exe>.'
+        SRC_DATA_DIR=$(find_data "$STAGE") || die 'ArtLib and Maps missing from <game-exe>.'
+    else
+        SRC_DATA_DIR=$(find_data "$ORIG_DIR") || die '<data-dir> must contain ArtLib and Maps (or app/).'
+    fi
+    # Absolute source paths also handle relative paths beginning with a dash.
+    SRC_DATA_DIR=$(CDPATH='' cd -- "$SRC_DATA_DIR" && pwd -P)
+    if [ -n "$MODS_DIR" ]; then MODS_DIR=$(CDPATH='' cd -- "$MODS_DIR" && pwd -P); fi
+    say 'Installing native Mega-Avalon v1.0.0 binaries...'
+    mkdir -p "$INSTALL_ROOT/bin" "$CONFIG_DIR" "$BIN_DIR" "$SAVE_DIR"
+    for binary in avalon soa-pack avalon-setup-gui; do
+        [ -f "$PKG_DIR/bin/$binary" ] || die 'A required native binary is missing from the package.'
+        publish_copy "$PKG_DIR/bin/$binary" "$INSTALL_ROOT/bin/$binary" 0755
+    done
+    for doc in README.md LICENSE LEGAL.md THIRD_PARTY.md CHANGELOG.md CREDITS.md VERSION mods_soamigos.toml; do
+        if [ -f "$PKG_DIR/$doc" ]; then publish_copy "$PKG_DIR/$doc" "$INSTALL_ROOT/$doc" 0644; fi
+    done
+    PAK_TMP=$(mktemp "$INSTALL_ROOT/.avalon.pak.XXXXXX")
+    set -- --input "$SRC_DATA_DIR" --output "$PAK_TMP"
+    if [ -n "$MODS_DIR" ]; then
+        if [ -d "$MODS_DIR/01_basis_patch120_ch7" ]; then
+            [ -f "$PKG_DIR/mods_soamigos.toml" ] || die 'SoAmigos mod configuration is missing.'
+            set -- "$@" --mods-config "$PKG_DIR/mods_soamigos.toml"
+        fi
+        set -- "$@" --mods-dir "$MODS_DIR"
+    fi
+    say 'Packing <data-dir> into <pak-file>...'
+    "$INSTALL_ROOT/bin/soa-pack" "$@" >/dev/null 2>&1 || die 'Could not create <pak-file> from <data-dir>.'
+    say 'Verifying <pak-file>...'
+    "$INSTALL_ROOT/bin/soa-pack" --verify "$PAK_TMP" >/dev/null 2>&1 || die '<pak-file> verification failed.'
+    [ ! -L "$PAK_PATH" ] && [ ! -d "$PAK_PATH" ] || die 'Refusing symlink or directory <pak-file>.'
+    mv -fT -- "$PAK_TMP" "$PAK_PATH"
+    PAK_TMP=
+    say 'Writing display settings and save directory...'
+    publish_stdin "$CONFIG_DIR/avalon_display.cfg" 0644 <<CFG
+visual_mode=$VISUAL_MODE
+aspect_mode=$ASPECT_MODE
+stretch=0
+fullscreen=$FS
+touch_overlay=0
+show_minimap=0
+auto_pickup=1
+lang_hint=$LANG_HINT
+CFG
+    # F10 saves here. Never reset an existing player's in-game display choices.
+    if [ ! -e "$SAVE_DIR/avalon_display.cfg" ] && [ ! -L "$SAVE_DIR/avalon_display.cfg" ]; then
+        publish_copy "$CONFIG_DIR/avalon_display.cfg" "$SAVE_DIR/avalon_display.cfg" 0644
+    fi
+    write_launcher normal | publish_stdin "$BIN_DIR/avalon-native" 0755
+    if [ -n "$GAME_DIR" ]; then
+        mkdir -p "$GAME_DIR"
+        [ ! -L "$GAME_DIR/launch.sh" ] || die 'Refusing symlink <game-dir>/launch.sh.'
+        if [ -e "$GAME_DIR/launch.sh" ] && [ "$FORCE" -eq 0 ]; then
+            say 'Kept existing <game-dir>/launch.sh (use --force to replace).'
+        else
+            write_launcher console | publish_stdin "$GAME_DIR/launch.sh" 0755
+            say 'Created <game-dir>/launch.sh.'
+        fi
+    fi
+    # Network cover fetching is opt-in. Only a pinned PNG may replace the bundle.
+    COVER_SRC=
+    [ ! -f "$PKG_DIR/cover.png" ] || COVER_SRC="$PKG_DIR/cover.png"
+    if [ -n "${AVALON_COVER_URL:-}" ] && [ -n "${AVALON_COVER_SHA256:-}" ]; then
+        mkdir -p "$TMPDIR"
+        COVER_DL=$(mktemp "$TMPDIR/avalon-cover.XXXXXX")
+        if curl -fsSL --proto =https --proto-redir =https --connect-timeout 5 --max-time 10 --max-filesize 524288 \
+            -o "$COVER_DL" -- "$AVALON_COVER_URL" >/dev/null 2>&1; then
+            cover_hash=$(sha256sum < "$COVER_DL") || cover_hash=
+            cover_hash=${cover_hash%% *}
+            cover_magic=$(od -An -tx1 -N8 "$COVER_DL" | tr -d ' \n')
+            if [ "$cover_hash" = "$AVALON_COVER_SHA256" ] && [ "$cover_magic" = 89504e470d0a1a0a ]; then
+                COVER_SRC=$COVER_DL
+            fi
+        fi
+    fi
+    if [ -n "$COVER_SRC" ]; then
+        install_cover "$INSTALL_ROOT" 0
+        if [ -n "$GAME_DIR" ]; then install_cover "$GAME_DIR" 1; fi
+        say 'Installed clean-room cover artwork.'
+    else
+        say 'Optional cover unavailable; continuing without artwork.'
+    fi
+    say 'Created <launcher-dir>/avalon-native.'
+    if [ "$MAKE_LAUNCHER" -eq 1 ]; then
+        APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+        mkdir -p "$APP_DIR"
+        # Desktop Exec uses both key-value and command-line escaping layers.
+        DESKTOP_EXEC=$(printf '%s' "$BIN_DIR/avalon-native" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/`/\\\\`/g; s/\$/\\\\$/g; s/%/%%/g')
+        publish_stdin "$APP_DIR/avalon-native-port.desktop" 0755 <<DESKTOP
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Siege of Avalon - Mega-Avalon
+Comment=Native 64-bit Siege of Avalon: Anthology
+Exec="$DESKTOP_EXEC"
+Terminal=false
+Categories=Game;RolePlaying;
+StartupNotify=true
+DESKTOP
+        if [ -d "$HOME/Desktop" ]; then
+            publish_copy "$APP_DIR/avalon-native-port.desktop" "$HOME/Desktop/avalon-native-port.desktop" 0755
+        fi
+        say 'Created desktop shortcuts in <launcher-dir>.'
+    fi
+    say 'Mega-Avalon v1.0.0 installed successfully.'
+}
+# Raw utility errors can contain proprietary filenames or build/user paths.
+# Emit only the controlled, generic messages above.
+main "$@"
