@@ -343,7 +343,8 @@ package body SoA.Items is
       Ok := False;
       case Recipe is
          when Recipe_Upgrade_3_Runes =>
-            if Rune_Or_Gem_Id >= 1 and then Rune_Or_Gem_Id < 24 and then
+            if ((Rune_Or_Gem_Id >= 1 and then Rune_Or_Gem_Id <= 15)
+                or else (Rune_Or_Gem_Id >= 17 and then Rune_Or_Gem_Id <= 23)) and then
                Integer (Rune_Or_Gem_Id) in Gear.Runes_Count'Range and then
                Gear.Runes_Count (Integer (Rune_Or_Gem_Id)) >= 3
             then
@@ -355,37 +356,41 @@ package body SoA.Items is
             end if;
          when Recipe_Punch_Socket_Rare =>
             Socks := Get_Socket_Count (Target);
-            if Get_Rarity (Target) = Rarity_Rare and then Socks < 4 and then Gear.Crowns >= 500 then
+            if not Is_Charm (Target) and then Get_Rarity (Target) = Rarity_Rare and then Socks < 4 and then Gear.Crowns >= 500 then
                Gear.Crowns := Gear.Crowns - 500;
                Target.Rarity_Flags := Pack_Rarity_Flags
                  (Rarity_Rare, True, Is_Ethereal (Target), False, Socks + 1, 0);
                Ok := True;
             end if;
          when Recipe_Reroll_Magic =>
-            if Get_Rarity (Target) = Rarity_Magic then
+            if not Is_Charm (Target) and then Get_Rarity (Target) = Rarity_Magic then
                Target.Roll_Seed := Target.Roll_Seed + 17 + U16 (Rune_Or_Gem_Id) + U16 (Target_Mask);
                Target.Affix_Prefix := U16 ((Target.Roll_Seed mod SoA.Affixes.Max_Prefixes) + 1);
                Target.Affix_Suffix := U16 (((Target.Roll_Seed / 3) mod SoA.Affixes.Max_Suffixes) + 1);
+               Target.Affix_Extra1 := 0;
+               Target.Affix_Extra2 := 0;
                Ok := True;
             end if;
          when Recipe_Blood_Craft =>
-            if Gear.Monster_Trophies >= 1 and then Gear.Crowns >= 250 then
+            if not Is_Charm (Target) and then Gear.Monster_Trophies >= 1 and then Gear.Crowns >= 250 then
                Gear.Monster_Trophies := Gear.Monster_Trophies - 1;
                Gear.Crowns := Gear.Crowns - 250;
                Target.Affix_Prefix := 11;
                Target.Affix_Suffix := 9;
                Target.Affix_Extra1 := 14;
+               Target.Affix_Extra2 := 0;
                Target.Rarity_Flags := Pack_Rarity_Flags
                  (Rarity_Crafted, True, False, False, Get_Socket_Count (Target), 0);
                Ok := True;
             end if;
          when Recipe_Mystic_Craft =>
-            if Gear.Monster_Trophies >= 1 and then Gear.Crowns >= 250 then
+            if not Is_Charm (Target) and then Gear.Monster_Trophies >= 1 and then Gear.Crowns >= 250 then
                Gear.Monster_Trophies := Gear.Monster_Trophies - 1;
                Gear.Crowns := Gear.Crowns - 250;
                Target.Affix_Prefix := 15;
                Target.Affix_Suffix := 12;
                Target.Affix_Extra1 := 5;
+               Target.Affix_Extra2 := 0;
                Target.Rarity_Flags := Pack_Rarity_Flags
                  (Rarity_Crafted, True, False, False, Get_Socket_Count (Target), 0);
                Ok := True;
@@ -535,7 +540,9 @@ package body SoA.Items is
       end loop;
 
       for I in Gear.Reliquary_Used'Range loop
-         if Gear.Reliquary_Used (I) and then Is_Charm (Gear.Reliquary (I)) then
+         if Gear.Reliquary_Used (I) and then Is_Charm (Gear.Reliquary (I))
+           and then Gear.Reliquary (I).Affix_Prefix <= U16 (U8'Last)
+         then
             CDef := SoA.Affixes.Get_Charm (U8 (Gear.Reliquary (I).Affix_Prefix));
             if CDef.Charm_Id > 0 then
                Out_Tot.Stat_Mods (CDef.Stat_Idx) :=

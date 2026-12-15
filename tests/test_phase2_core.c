@@ -100,6 +100,12 @@ int main(int argc, char **argv) {
     CHECK(strcmp(en_banner, de_banner) != 0);
     CHECK(has_non_ascii(de_banner, de_len));
 
+    char cnv_choices[6 * 128];
+    uint32_t cnv_cnt = 99u;
+    memset(cnv_choices, 0, sizeof(cnv_choices));
+    soa_core_get_cnv_texts(SOA_LANG_EN, en_banner, sizeof(en_banner), cnv_choices, 128u, &cnv_cnt);
+    CHECK(cnv_cnt == 0u);
+
     int32_t atk = 0, hit = 0, cast = 0, restr = -1;
     soa_core_get_breakpoints(&atk, &hit, &cast, &restr);
     CHECK(atk > 0 && hit > 0 && cast > 0 && restr >= 0);

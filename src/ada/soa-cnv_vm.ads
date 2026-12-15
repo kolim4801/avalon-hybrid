@@ -5,7 +5,7 @@ with SoA.ABI;   use SoA.ABI;
 package SoA.Cnv_VM is
    pragma Preelaborate;
 
-   Max_Choices : constant := 4;
+   Max_Choices : constant := 6;
 
    type U32_Choices is array (0 .. Max_Choices - 1) of U32;
    type Title_Bitset is array (0 .. 511) of U8;

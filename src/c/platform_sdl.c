@@ -203,10 +203,16 @@ int32_t soa_aspect_width(uint8_t aspect_mode) {
            aspect_mode == SOA_ASPECT_16_9 ? 1064 : 800;
 }
 
+int32_t soa_display_canvas_width(const SoaDisplayConfig *cfg) {
+    if (cfg && cfg->aspect_mode == SOA_ASPECT_4_3 && cfg->borders_43 && !cfg->stretch)
+        return 1064;
+    return soa_aspect_width(cfg ? cfg->aspect_mode : SOA_ASPECT_4_3);
+}
+
 void soa_display_cfg_defaults(SoaDisplayConfig *cfg) {
     if (cfg) *cfg = (SoaDisplayConfig){
         .visual_mode = SOA_VISUAL_LINEAR, .aspect_mode = SOA_ASPECT_4_3,
-        .show_minimap = false, .auto_pickup = true
+        .borders_43 = true, .show_minimap = false, .auto_pickup = true
     };
 }
 
@@ -236,6 +242,7 @@ static const struct {
 } soa_cfg_fields[] = {
     {"visual_mode", offsetof(SoaDisplayConfig, visual_mode), 3, false},
     {"aspect_mode", offsetof(SoaDisplayConfig, aspect_mode), 2, false},
+    {"borders_43", offsetof(SoaDisplayConfig, borders_43), 1, true},
     {"stretch", offsetof(SoaDisplayConfig, stretch), 1, true},
     {"fullscreen", offsetof(SoaDisplayConfig, fullscreen), 1, true},
     {"touch_overlay", offsetof(SoaDisplayConfig, touch_overlay), 2, false},
@@ -307,9 +314,9 @@ bool soa_display_cfg_save(const char *save_dir, const SoaDisplayConfig *cfg) {
     char path[4096], temporary[4096], data[256];
     if (!soa_cfg_valid(cfg) || !soa_cfg_path(path, sizeof(path), save_dir, "")) return false;
     int n = snprintf(data, sizeof(data),
-        "visual_mode=%u\naspect_mode=%u\nstretch=%u\nfullscreen=%u\n"
+        "visual_mode=%u\naspect_mode=%u\nborders_43=%u\nstretch=%u\nfullscreen=%u\n"
         "touch_overlay=%u\nshow_minimap=%u\nauto_pickup=%u\nlang_hint=%u\n",
-        (unsigned)cfg->visual_mode, (unsigned)cfg->aspect_mode,
+        (unsigned)cfg->visual_mode, (unsigned)cfg->aspect_mode, (unsigned)cfg->borders_43,
         (unsigned)cfg->stretch, (unsigned)cfg->fullscreen, (unsigned)cfg->touch_overlay,
         (unsigned)cfg->show_minimap, (unsigned)cfg->auto_pickup, (unsigned)cfg->lang_hint);
     if (n < 0 || (size_t)n >= sizeof(data)) return false;
@@ -530,7 +537,7 @@ static void soa_mouse_pointer(SoaSdlPlatform *p, int x, int y) {
 static void soa_touch_sync(SoaSdlPlatform *p, uint32_t now, uint32_t *edges) {
     int w = p->width, h = p->height;
     bool iscale = false, stretch = true;
-    if (!p->renderer) {
+    if (p->window) {
         SDL_GetWindowSize((SDL_Window *)p->window, &w, &h);
         stretch = p->disp.stretch;
         iscale = p->disp.visual_mode == SOA_VISUAL_INTEGER && !stretch;

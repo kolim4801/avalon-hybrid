@@ -541,10 +541,24 @@ int main(int argc, char **argv) {
                     if (sub_cnt >= sub_cap) {
                         sub_cap = sub_cap ? sub_cap * 2 : 8;
                         char **ns = realloc(subdirs, sub_cap * sizeof(char *));
-                        if (!ns) break;
+                        if (!ns) {
+                            for (size_t fi = 0; fi < sub_cnt; fi++) free(subdirs[fi]);
+                            free(subdirs);
+                            subdirs = NULL;
+                            sub_cnt = 0;
+                            break;
+                        }
                         subdirs = ns;
                     }
-                    subdirs[sub_cnt++] = strdup(full);
+                    char *dup = strdup(full);
+                    if (!dup) {
+                        for (size_t fi = 0; fi < sub_cnt; fi++) free(subdirs[fi]);
+                        free(subdirs);
+                        subdirs = NULL;
+                        sub_cnt = 0;
+                        break;
+                    }
+                    subdirs[sub_cnt++] = dup;
                 }
             }
             closedir(d);

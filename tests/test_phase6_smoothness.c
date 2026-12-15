@@ -189,7 +189,7 @@ static int check_display_config(void) {
     const char *dir = "/srv/storage/tmp/p6_cfg";
     CHECK(mkdir(dir, 0755) == 0);
     const SoaDisplayConfig saved = {
-        .visual_mode = 3, .aspect_mode = 2, .stretch = true, .fullscreen = false,
+        .visual_mode = 3, .aspect_mode = 2, .borders_43 = true, .stretch = true, .fullscreen = false,
         .touch_overlay = 1, .show_minimap = true, .auto_pickup = false,
         .lang_hint = SOA_LANG_DE
     };
@@ -202,6 +202,7 @@ static int check_display_config(void) {
     CHECK(removed_file == 0 && removed_dir == 0);
     CHECK(loaded.visual_mode == saved.visual_mode);
     CHECK(loaded.aspect_mode == saved.aspect_mode);
+    CHECK(loaded.borders_43 == saved.borders_43);
     CHECK(loaded.stretch == saved.stretch);
     CHECK(loaded.fullscreen == saved.fullscreen);
     CHECK(loaded.touch_overlay == saved.touch_overlay);
@@ -336,8 +337,9 @@ static int check_core_audio(const char *pak_path) {
     return 0;
 }
 
-static int check_aspect_render(const char *pak_path, const char *avalon_bin,
-                               const char *aspect, const char *header, size_t pixels) {
+static int check_aspect_render_ex(const char *pak_path, const char *avalon_bin,
+                                  const char *aspect, bool with_borders, const char *touch_opt,
+                                  const char *header, size_t pixels) {
     char path[] = "/srv/storage/tmp/p6_aspect_XXXXXX";
     int fd = mkstemp(path);
     CHECK(fd >= 0);
@@ -347,11 +349,25 @@ static int check_aspect_render(const char *pak_path, const char *avalon_bin,
     }
     pid_t pid = fork();
     if (pid == 0) {
-        char *const args[] = {
-            (char *)avalon_bin, (char *)"--headless", (char *)"--pak", (char *)pak_path,
-            (char *)"--screen", (char *)"game", (char *)"--minimap",
-            (char *)"--aspect", (char *)aspect, (char *)"--dump-ppm", path, NULL
-        };
+        char *args[16];
+        int ai = 0;
+        args[ai++] = (char *)avalon_bin;
+        args[ai++] = (char *)"--headless";
+        args[ai++] = (char *)"--pak";
+        args[ai++] = (char *)pak_path;
+        args[ai++] = (char *)"--screen";
+        args[ai++] = (char *)"game";
+        args[ai++] = (char *)"--minimap";
+        args[ai++] = (char *)"--aspect";
+        args[ai++] = (char *)aspect;
+        if (with_borders) args[ai++] = (char *)"--borders";
+        if (touch_opt) {
+            args[ai++] = (char *)"--touch-overlay";
+            args[ai++] = (char *)touch_opt;
+        }
+        args[ai++] = (char *)"--dump-ppm";
+        args[ai++] = path;
+        args[ai++] = NULL;
         execv(avalon_bin, args);
         _exit(127);
     }
@@ -401,9 +417,11 @@ int main(int argc, char **argv) {
     CHECK(check_touch_gestures() == 0);
     CHECK(check_display_config() == 0);
     CHECK(check_core_audio(pak_path) == 0);
-    CHECK(check_aspect_render(pak_path, avalon_bin, "4:3", "P6\n800 600\n255\n", 800u * 600u) == 0);
-    CHECK(check_aspect_render(pak_path, avalon_bin, "16:10", "P6\n960 600\n255\n", 960u * 600u) == 0);
-    CHECK(check_aspect_render(pak_path, avalon_bin, "16:9", "P6\n1064 600\n255\n", 1064u * 600u) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", false, NULL, "P6\n800 600\n255\n", 800u * 600u) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", true, "off", "P6\n1064 600\n255\n", 1064u * 600u) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", true, "on", "P6\n1064 600\n255\n", 1064u * 600u) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:10", true, NULL, "P6\n960 600\n255\n", 960u * 600u) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:9", true, NULL, "P6\n1064 600\n255\n", 1064u * 600u) == 0);
     printf("PHASE6_SMOOTHNESS_OK\n");
     return 0;
 }

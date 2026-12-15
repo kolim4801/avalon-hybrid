@@ -589,13 +589,13 @@ void soa_ui_render_panel_overlay(
                 de ? "Shift+F11: Filter | Alt+F11: Format" : "Shift+F11: Filter | Alt+F11: Aspect", 0xBDF7);
             txt(fb_rgb565, fb_w, fb_h, 40, 96,
                 de ? "Ctrl+F11: Skalierung | F11: Vollbild" : "Ctrl+F11: Scaling | F11: Fullscreen", 0xBDF7);
-            static const char *const labels_en[8] = {
-                "Visual Filter", "Aspect Ratio", "Scaling Fit", "Fullscreen",
-                "Touch Bar", "Minimap (N)", "Auto-Pickup", "Close [Esc]"
+            static const char *const labels_en[9] = {
+                "Visual Filter", "Aspect Ratio", "4:3 Borders", "Scaling Fit", "Fullscreen",
+                "Touch Controls", "Minimap (N)", "Auto-Pickup", "Close [Esc]"
             };
-            static const char *const labels_de[8] = {
-                "Bildfilter", "Seitenverhältnis", "Skalierung", "Vollbild",
-                "Touch-Leiste", "Minikarte (N)", "Auto-Aufheben", "Zurück [Esc]"
+            static const char *const labels_de[9] = {
+                "Bildfilter", "Seitenverhältnis", "4:3-Rahmen", "Skalierung", "Vollbild",
+                "Touch-Steuerung", "Minikarte (N)", "Auto-Aufheben", "Zurück [Esc]"
             };
             static const char *const visual_en[4] = {"Linear", "Sharp", "Integer", "CRT"};
             static const char *const visual_de[4] = {"Linear", "Scharf", "Ganzzahlig", "CRT"};
@@ -604,23 +604,31 @@ void soa_ui_render_panel_overlay(
             static const char *const touch_de[3] = {"Auto", "Ein", "Aus"};
             const char *on = de ? "Ein" : "On";
             const char *off = de ? "Aus" : "Off";
-            const char *values[8] = {
+            const char *b_val = (ui->disp_aspect == 0 && !ui->disp_stretch)
+                ? (ui->disp_borders_43 ? on : off)
+                : (de ? "nur 4:3" : "4:3 only");
+            const char *values[9] = {
                 (de ? visual_de : visual_en)[ui->disp_visual < 4 ? ui->disp_visual : 0],
                 aspects[ui->disp_aspect < 3 ? ui->disp_aspect : 0],
+                b_val,
                 ui->disp_stretch ? (de ? "Strecken" : "Stretch") : (de ? "Einpassen" : "Fit"),
                 ui->disp_fullscreen ? on : off,
                 (de ? touch_de : touch_en)[ui->disp_touch_bar < 3 ? ui->disp_touch_bar : 0],
                 ui->disp_minimap ? on : off, ui->disp_auto_pickup ? on : off, ""
             };
-            for (int32_t i = 0; i < 8; ++i) {
-                int32_t y = 140 + i * 30;
+            for (int32_t i = 0; i < 9; ++i) {
+                int32_t y = 136 + i * 28;
                 bool hover = ui->mouse_x >= 40 && ui->mouse_x < vp_w - 40 &&
-                             ui->mouse_y >= y && ui->mouse_y < y + 26;
-                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 40, y, vp_w - 80, 26,
+                             ui->mouse_y >= y && ui->mouse_y < y + 24;
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 40, y, vp_w - 80, 24,
                                            0x2104, hover ? 0xFFE0 : 0x7BEF);
-                snprintf(line, sizeof(line), "[%d] %s%s%s", i + 1,
-                         (de ? labels_de : labels_en)[i], i < 7 ? ": " : "", values[i]);
-                soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, 48, y + 5, line, 0xFFFF, 0x2104);
+                if (i < 8) {
+                    snprintf(line, sizeof(line), "[%d] %s: %s", i + 1,
+                             (de ? labels_de : labels_en)[i], values[i]);
+                } else {
+                    snprintf(line, sizeof(line), "[Esc] %s", (de ? labels_de : labels_en)[i]);
+                }
+                soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, 48, y + 4, line, 0xFFFF, 0x2104);
             }
             break;
         }

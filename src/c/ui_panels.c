@@ -26,7 +26,7 @@ static int32_t in_game_bb_x(int32_t fb_w) {
 
 static int touch_bar_btn_hit(const SoaUiState *ui, int32_t vp_w,
                              int32_t vp_h, int32_t mx, int32_t my) {
-    if (!ui->touch_bar_visible || ui->active_panel != SOA_PANEL_NONE ||
+    if (ui->border_active || !ui->touch_bar_visible || ui->active_panel != SOA_PANEL_NONE ||
         ui->fb_w < 640 || ui->fb_h < 480) return -1;
     int32_t x = mx - (vp_w - (7 * 56 + 6 * 6)) / 2;
     if (my < vp_h - 32 || my >= vp_h - 6 || x < 0 || x >= 7 * 62 - 6 ||
@@ -35,13 +35,20 @@ static int touch_bar_btn_hit(const SoaUiState *ui, int32_t vp_w,
 }
 
 /* Feed button actions through the normal platform/core input path next poll. */
-static void ui_post_action(uint32_t action) {
+void soa_ui_post_action(uint32_t action) {
     SDL_Keycode key = SDLK_UNKNOWN;
     if (action == SOA_IN_PAUSE) key = SDLK_SPACE;
     else if (action == SOA_IN_COMBAT) key = SDLK_c;
     else if (action == SOA_IN_WEAPON_SWAP) key = SDLK_w;
     else if (action == SOA_IN_INTERACT) key = SDLK_e;
     else if (action == SOA_IN_CAST) key = SDLK_q;
+    else if (action == SOA_IN_DOCTRINE) key = SDLK_d;
+    else if (action == SOA_IN_SKILL_1) key = SDLK_5;
+    else if (action == SOA_IN_SKILL_2) key = SDLK_6;
+    else if (action == SOA_IN_SKILL_3) key = SDLK_7;
+    else if (action == SOA_IN_SKILL_4) key = SDLK_8;
+    else if (action == SOA_IN_SAVE) key = SDLK_F5;
+    else if (action == SOA_IN_ESCAPE) key = SDLK_ESCAPE;
     if (key == SDLK_UNKNOWN) return;
     SDL_Event event = {0};
     event.type = SDL_KEYDOWN;
@@ -57,21 +64,22 @@ static void display_row(SoaUiState *ui, int row) {
     switch (row) {
         case 0: ui->disp_visual = (ui->disp_visual + 1) % 4; break;
         case 1: ui->disp_aspect = (ui->disp_aspect + 1) % 3; break;
-        case 2: ui->disp_stretch = !ui->disp_stretch; break;
-        case 3:
+        case 2: ui->disp_borders_43 = !ui->disp_borders_43; break;
+        case 3: ui->disp_stretch = !ui->disp_stretch; break;
+        case 4:
             ui->disp_fullscreen = !ui->disp_fullscreen;
             ui->fs_dirty = true;
             break;
-        case 4: ui->disp_touch_bar = (ui->disp_touch_bar + 1) % 3; break;
-        case 5:
+        case 5: ui->disp_touch_bar = (ui->disp_touch_bar + 1) % 3; break;
+        case 6:
             ui->disp_minimap = !ui->disp_minimap;
             ui->minimap_dirty = true;
             break;
-        case 6:
+        case 7:
             ui->disp_auto_pickup = !ui->disp_auto_pickup;
             ui->autopickup_dirty = true;
             break;
-        case 7: ui->active_panel = SOA_PANEL_NONE; return;
+        case 8: ui->active_panel = SOA_PANEL_NONE; return;
         default: return;
     }
     ui->disp_dirty = true;
@@ -108,7 +116,9 @@ static void draw_hud_flank(const SoaUiState *ui, const SoaPakMapping *pak, uint8
         }
     }
     if (width >= 100) {
-        static const char *const sources[3] = {"KBM", "PAD", "TOUCH"};
+        static const char *const sources_en[3] = {"Mouse", "Pad", "Touch"};
+        static const char *const sources_de[3] = {"Maus", "Pad", "Touch"};
+        const char *const *sources = (lang == 1) ? sources_de : sources_en;
         static const char *const aspects[3] = {"4:3", "16:10", "16:9"};
         char line[32];
         snprintf(line, sizeof(line), "%s   %s",
@@ -325,7 +335,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
         else if (click && mx >= 40 &&
                  mx < (st->screen_mode == SOA_SCREEN_IN_GAME
                        ? in_game_vp_w(ui->fb_w) : ui->fb_w) - 40)
-            row = click_row(my, 140, 30, 8);
+            row = click_row(my, 136, 28, 9);
         else if (!click && (edge & SOA_IN_CONFIRM)) row = 0;
         display_row(ui, row);
         return true;
@@ -458,7 +468,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             int32_t lmx = mx - bb_x;
             uint8_t p = SOA_PANEL_NONE;
             if (lmx >= 332 && lmx <= 376 && my >= 540 && my <= 584) {
-                ui_post_action(SOA_IN_CAST);
+                soa_ui_post_action(SOA_IN_CAST);
                 return true;
             } else if (lmx >= 600 && lmx <= 656 && my >= 510 && my <= 584) p = SOA_PANEL_STATS;
             else if (lmx >= 658 && lmx <= 726 && my >= 510 && my <= 582) p = SOA_PANEL_JOURNAL;
@@ -590,7 +600,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 if (click && ((mx >= pan_x + 410 && mx < pan_x + 656 && my >= 290 && my < 402) ||
                               (mx >= pan_x + 330 && mx < pan_x + 400 && my >= 190 && my < 290) ||
                               (mx >= pan_x + 26 && mx < pan_x + 270 && my >= 448 && my < 468))) {
-                    ui_post_action(SOA_IN_WEAPON_SWAP);
+                    soa_ui_post_action(SOA_IN_WEAPON_SWAP);
                     return true;
                 }
                 if (edge & SOA_IN_WEAPON_SWAP) return false;
@@ -602,7 +612,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 static const uint32_t actions[5] = {
                     SOA_IN_PAUSE, SOA_IN_COMBAT, SOA_IN_WEAPON_SWAP, SOA_IN_INTERACT, SOA_IN_CAST
                 };
-                if (touch < 5) ui_post_action(actions[touch]);
+                if (touch < 5) soa_ui_post_action(actions[touch]);
                 else ui->active_panel = touch == 5 ? SOA_PANEL_INVENTORY : SOA_PANEL_DISPLAY;
                 return true;
             }
@@ -820,10 +830,15 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
                                  0xFFFF, fb_rgb565, fb_w, fb_h, bb_x + 396, 504, bb_x + 596, 582);
         soa_bmp_font_set_alpha(255);
         if (st->ruleset != 0) {
-            static const char *const tabs[8] = {
+            static const char *const tabs_en[8] = {
                 "Rel", "Cru", "Vlt", "Gmb",
-                "Mod", "Ubr", "F5Sv", "F9Ld"
+                "Mod", "End", "Save", "Load"
             };
+            static const char *const tabs_de[8] = {
+                "Rel", "Cru", "Vlt", "Gmb",
+                "Mod", "End", "Sp.", "Lad."
+            };
+            const char *const *tabs = (st->lang == 1) ? tabs_de : tabs_en;
             static const uint8_t panels[8] = {
                 SOA_PANEL_RELIQUARY, SOA_PANEL_CRUCIBLE, SOA_PANEL_VAULT,
                 SOA_PANEL_GAMBLE, SOA_PANEL_MODS, SOA_PANEL_ENDGAME,
@@ -841,7 +856,7 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
         }
     }
 
-    if (ui->touch_bar_visible && ui->active_panel == SOA_PANEL_NONE && !st->cnv_active &&
+    if (!ui->border_active && ui->touch_bar_visible && ui->active_panel == SOA_PANEL_NONE && !st->cnv_active &&
         fb_w >= 640 && fb_h >= 480) {
         static const char *const labels[7] = {"Pause", "Cbt", "Swap", "Act", "Cast", "Inv", "Disp"};
         for (int32_t i = 0; i < 7; ++i) {
@@ -919,7 +934,7 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
     }
 
 draw_cursor:
-    if (ui->hide_sw_cursor) return;
+    if (ui->hide_sw_cursor || ui->border_active) return;
     if (!soa_bmp_blit_subrect(pak, "interface/siegecursorsheet.bmp", 0, 0, 32, 32,
                               ui->mouse_x, ui->mouse_y, fb_rgb565, fb_w, fb_h,
                               0, 0, fb_w, fb_h, false, 0xF81F)) {

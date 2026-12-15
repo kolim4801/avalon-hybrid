@@ -398,41 +398,43 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
             case 16: // mbRectResourceList
                 if (plen >= 4) {
                     int32_t slen = rd_i32(pl);
-                    if (slen > 0 && (size_t)(4 + slen) <= plen) {
+                    if (slen > 0 && plen >= 4 && (size_t)slen <= plen - 4) {
                         const char *sdata = (const char *)(pl + 4);
-                        char *linebuf = malloc(slen + 1);
-                        memcpy(linebuf, sdata, slen);
-                        linebuf[slen] = '\0';
+                        char *linebuf = malloc((size_t)slen + 1);
+                        if (linebuf) {
+                            memcpy(linebuf, sdata, slen);
+                            linebuf[slen] = '\0';
 
-                        char *saveptr = NULL;
-                        char *line = strtok_r(linebuf, "\r\n", &saveptr);
-                        while (line) {
-                            while (*line && isspace((unsigned char)*line)) line++;
-                            if (*line) {
-                                normalize_path_slashes(line);
-                                char full_path[512];
-                                const SoaFileEntry *tfe = NULL;
-                                if (res_dir[0]) {
-                                    snprintf(full_path, sizeof(full_path), "%s/tiles/%s", res_dir, line);
-                                    tfe = soa_ctx_resolve_pox_file(ctx, full_path);
+                            char *saveptr = NULL;
+                            char *line = strtok_r(linebuf, "\r\n", &saveptr);
+                            while (line) {
+                                while (*line && isspace((unsigned char)*line)) line++;
+                                if (*line) {
+                                    normalize_path_slashes(line);
+                                    char full_path[512];
+                                    const SoaFileEntry *tfe = NULL;
+                                    if (res_dir[0]) {
+                                        snprintf(full_path, sizeof(full_path), "%s/tiles/%s", res_dir, line);
+                                        tfe = soa_ctx_resolve_pox_file(ctx, full_path);
+                                    }
+                                    if (!tfe) {
+                                        snprintf(full_path, sizeof(full_path), "artlib/tiles/%s", line);
+                                        tfe = soa_ctx_resolve_pox_file(ctx, full_path);
+                                    }
+                                    uint32_t asset_id = SOA_INVALID_ASSET_ID;
+                                    if (tfe) {
+                                        asset_id = soa_ctx_find_asset(ctx, tfe->rel_norm);
+                                    }
+                                    if (asset_id == SOA_INVALID_ASSET_ID) {
+                                        asset_id = soa_ctx_find_asset(ctx, full_path);
+                                    }
+                                    SoaLvlTileRef tr = { .asset_id = asset_id, .frame_idx = 0, .flags = 0 };
+                                    soa_buf_append(&tile_refs_buf, &tr, sizeof(tr));
                                 }
-                                if (!tfe) {
-                                    snprintf(full_path, sizeof(full_path), "artlib/tiles/%s", line);
-                                    tfe = soa_ctx_resolve_pox_file(ctx, full_path);
-                                }
-                                uint32_t asset_id = SOA_INVALID_ASSET_ID;
-                                if (tfe) {
-                                    asset_id = soa_ctx_find_asset(ctx, tfe->rel_norm);
-                                }
-                                if (asset_id == SOA_INVALID_ASSET_ID) {
-                                    asset_id = soa_ctx_find_asset(ctx, full_path);
-                                }
-                                SoaLvlTileRef tr = { .asset_id = asset_id, .frame_idx = 0, .flags = 0 };
-                                soa_buf_append(&tile_refs_buf, &tr, sizeof(tr));
+                                line = strtok_r(NULL, "\r\n", &saveptr);
                             }
-                            line = strtok_r(NULL, "\r\n", &saveptr);
+                            free(linebuf);
                         }
-                        free(linebuf);
                     }
                 }
                 break;
@@ -440,52 +442,56 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                 diag_tile_base = (uint32_t)(tile_refs_buf.size / sizeof(SoaLvlTileRef));
                 if (plen >= 4) {
                     int32_t slen = rd_i32(pl);
-                    if (slen > 0 && (size_t)(4 + slen) <= plen) {
+                    if (slen > 0 && plen >= 4 && (size_t)slen <= plen - 4) {
                         const char *sdata = (const char *)(pl + 4);
-                        char *linebuf = malloc(slen + 1);
-                        memcpy(linebuf, sdata, slen);
-                        linebuf[slen] = '\0';
+                        char *linebuf = malloc((size_t)slen + 1);
+                        if (linebuf) {
+                            memcpy(linebuf, sdata, slen);
+                            linebuf[slen] = '\0';
 
-                        char *saveptr = NULL;
-                        char *line = strtok_r(linebuf, "\r\n", &saveptr);
-                        while (line) {
-                            while (*line && isspace((unsigned char)*line)) line++;
-                            if (*line) {
-                                normalize_path_slashes(line);
-                                char full_path[512];
-                                const SoaFileEntry *tfe = NULL;
-                                if (res_dir[0]) {
-                                    snprintf(full_path, sizeof(full_path), "%s/tiles/%s", res_dir, line);
-                                    tfe = soa_ctx_resolve_pox_file(ctx, full_path);
-                                }
-                                if (!tfe) {
-                                    snprintf(full_path, sizeof(full_path), "artlib/tiles/%s", line);
-                                    tfe = soa_ctx_resolve_pox_file(ctx, full_path);
-                                }
-                                uint32_t asset_id = SOA_INVALID_ASSET_ID;
-                                if (tfe) {
-                                    asset_id = soa_ctx_find_asset(ctx, tfe->rel_norm);
-                                }
-                                if (asset_id == SOA_INVALID_ASSET_ID) {
-                                    asset_id = soa_ctx_find_asset(ctx, full_path);
-                                }
-                                SoaLvlTileRef tr = { .asset_id = asset_id, .frame_idx = 0, .flags = 0 };
-                                soa_buf_append(&tile_refs_buf, &tr, sizeof(tr));
+                            char *saveptr = NULL;
+                            char *line = strtok_r(linebuf, "\r\n", &saveptr);
+                            while (line) {
+                                while (*line && isspace((unsigned char)*line)) line++;
+                                if (*line) {
+                                    normalize_path_slashes(line);
+                                    char full_path[512];
+                                    const SoaFileEntry *tfe = NULL;
+                                    if (res_dir[0]) {
+                                        snprintf(full_path, sizeof(full_path), "%s/tiles/%s", res_dir, line);
+                                        tfe = soa_ctx_resolve_pox_file(ctx, full_path);
+                                    }
+                                    if (!tfe) {
+                                        snprintf(full_path, sizeof(full_path), "artlib/tiles/%s", line);
+                                        tfe = soa_ctx_resolve_pox_file(ctx, full_path);
+                                    }
+                                    uint32_t asset_id = SOA_INVALID_ASSET_ID;
+                                    if (tfe) {
+                                        asset_id = soa_ctx_find_asset(ctx, tfe->rel_norm);
+                                    }
+                                    if (asset_id == SOA_INVALID_ASSET_ID) {
+                                        asset_id = soa_ctx_find_asset(ctx, full_path);
+                                    }
+                                    SoaLvlTileRef tr = { .asset_id = asset_id, .frame_idx = 0, .flags = 0 };
+                                    soa_buf_append(&tile_refs_buf, &tr, sizeof(tr));
 
-                                diag_shapes = realloc(diag_shapes, (diag_shapes_cnt + 1) * sizeof(DiagTileShapes));
-                                DiagTileShapes *ds = &diag_shapes[diag_shapes_cnt];
-                                for (int s = 0; s < 13; s++) {
-                                    ds->count[s] = 0;
-                                    ds->frame[s][0] = (uint8_t)s;
+                                    DiagTileShapes *nds = realloc(diag_shapes, (diag_shapes_cnt + 1) * sizeof(DiagTileShapes));
+                                    if (!nds) break;
+                                    diag_shapes = nds;
+                                    DiagTileShapes *ds = &diag_shapes[diag_shapes_cnt];
+                                    for (int s = 0; s < 13; s++) {
+                                        ds->count[s] = 0;
+                                        ds->frame[s][0] = (uint8_t)s;
+                                    }
+                                    if (tfe) {
+                                        parse_diag_pox_imagelist(tfe->abs_path, ds);
+                                    }
+                                    diag_shapes_cnt++;
                                 }
-                                if (tfe) {
-                                    parse_diag_pox_imagelist(tfe->abs_path, ds);
-                                }
-                                diag_shapes_cnt++;
+                                line = strtok_r(NULL, "\r\n", &saveptr);
                             }
-                            line = strtok_r(NULL, "\r\n", &saveptr);
+                            free(linebuf);
                         }
-                        free(linebuf);
                     }
                 }
                 break;
@@ -493,54 +499,56 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
             case 15: // mbObjResourceList
                 if (plen >= 4) {
                     int32_t slen = rd_i32(pl);
-                    if (slen > 0 && (size_t)(4 + slen) <= plen) {
+                    if (slen > 0 && plen >= 4 && (size_t)slen <= plen - 4) {
                         const char *sdata = (const char *)(pl + 4);
-                        char *linebuf = malloc(slen + 1);
-                        memcpy(linebuf, sdata, slen);
-                        linebuf[slen] = '\0';
+                        char *linebuf = malloc((size_t)slen + 1);
+                        if (linebuf) {
+                            memcpy(linebuf, sdata, slen);
+                            linebuf[slen] = '\0';
 
-                        char *saveptr = NULL;
-                        char *line = strtok_r(linebuf, "\r\n", &saveptr);
-                        while (line) {
-                            while (*line && isspace((unsigned char)*line)) line++;
-                            if (*line) {
-                                normalize_path_slashes(line);
-                                char full_path[512];
-                                const SoaFileEntry *ofe = NULL;
-                                if (res_dir[0]) {
-                                    snprintf(full_path, sizeof(full_path), "%s/%s", res_dir, line);
-                                    ofe = soa_ctx_resolve_pox_file(ctx, full_path);
+                            char *saveptr = NULL;
+                            char *line = strtok_r(linebuf, "\r\n", &saveptr);
+                            while (line) {
+                                while (*line && isspace((unsigned char)*line)) line++;
+                                if (*line) {
+                                    normalize_path_slashes(line);
+                                    char full_path[512];
+                                    const SoaFileEntry *ofe = NULL;
+                                    if (res_dir[0]) {
+                                        snprintf(full_path, sizeof(full_path), "%s/%s", res_dir, line);
+                                        ofe = soa_ctx_resolve_pox_file(ctx, full_path);
+                                    }
+                                    if (!ofe) {
+                                        snprintf(full_path, sizeof(full_path), "artlib/resources/%s", line);
+                                        ofe = soa_ctx_resolve_pox_file(ctx, full_path);
+                                    }
+                                    uint32_t asset_id = SOA_INVALID_ASSET_ID;
+                                    if (ofe) {
+                                        asset_id = soa_ctx_find_asset(ctx, ofe->rel_norm);
+                                    }
+                                    if (asset_id == SOA_INVALID_ASSET_ID) {
+                                        asset_id = soa_ctx_find_asset(ctx, full_path);
+                                    }
+                                    uint8_t oflag = 0;
+                                    if (strncasecmp(line, "editor/", 7) == 0) oflag |= 1u;
+                                    if ((contains_ci(line, "bricks") || contains_ci(line, "stone") ||
+                                         contains_ci(line, "noblewall") || contains_ci(line, "tables") ||
+                                         contains_ci(line, "beds") || contains_ci(line, "bookcase") ||
+                                         contains_ci(line, "barrels") || contains_ci(line, "footlocker") ||
+                                         contains_ci(line, "scrollcase")) &&
+                                        !contains_ci(line, "door") && !contains_ci(line, "archway") &&
+                                        !contains_ci(line, "window") && !contains_ci(line, "rug") &&
+                                        !contains_ci(line, "carpet") && !contains_ci(line, "floor")) {
+                                        oflag |= 2u;
+                                    }
+                                    soa_buf_append(&obj_ids_buf, &asset_id, sizeof(asset_id));
+                                    soa_buf_append(&obj_entries_buf, &ofe, sizeof(ofe));
+                                    soa_buf_append(&obj_flags_buf, &oflag, sizeof(oflag));
                                 }
-                                if (!ofe) {
-                                    snprintf(full_path, sizeof(full_path), "artlib/resources/%s", line);
-                                    ofe = soa_ctx_resolve_pox_file(ctx, full_path);
-                                }
-                                uint32_t asset_id = SOA_INVALID_ASSET_ID;
-                                if (ofe) {
-                                    asset_id = soa_ctx_find_asset(ctx, ofe->rel_norm);
-                                }
-                                if (asset_id == SOA_INVALID_ASSET_ID) {
-                                    asset_id = soa_ctx_find_asset(ctx, full_path);
-                                }
-                                uint8_t oflag = 0;
-                                if (strncasecmp(line, "editor/", 7) == 0) oflag |= 1u;
-                                if ((contains_ci(line, "bricks") || contains_ci(line, "stone") ||
-                                     contains_ci(line, "noblewall") || contains_ci(line, "tables") ||
-                                     contains_ci(line, "beds") || contains_ci(line, "bookcase") ||
-                                     contains_ci(line, "barrels") || contains_ci(line, "footlocker") ||
-                                     contains_ci(line, "scrollcase")) &&
-                                    !contains_ci(line, "door") && !contains_ci(line, "archway") &&
-                                    !contains_ci(line, "window") && !contains_ci(line, "rug") &&
-                                    !contains_ci(line, "carpet") && !contains_ci(line, "floor")) {
-                                    oflag |= 2u;
-                                }
-                                soa_buf_append(&obj_ids_buf, &asset_id, sizeof(asset_id));
-                                soa_buf_append(&obj_entries_buf, &ofe, sizeof(ofe));
-                                soa_buf_append(&obj_flags_buf, &oflag, sizeof(oflag));
+                                line = strtok_r(NULL, "\r\n", &saveptr);
                             }
-                            line = strtok_r(NULL, "\r\n", &saveptr);
+                            free(linebuf);
                         }
-                        free(linebuf);
                     }
                 }
                 break;
@@ -611,10 +619,12 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                         obj_flag = obj_flags_buf.data[obj_idx];
                     }
 
-                    char *attrs = malloc(alen + 1);
-                    size_t copy_len = (size_t)alen;
-                    if (24 + copy_len > plen) copy_len = plen > 24 ? plen - 24 : 0;
-                    memcpy(attrs, pl + 24, copy_len);
+                    size_t avail = (plen > 24) ? (plen - 24) : 0;
+                    size_t copy_len = (alen > 0) ? (size_t)alen : 0;
+                    if (copy_len > avail) copy_len = avail;
+                    char *attrs = malloc(copy_len + 1);
+                    if (!attrs) break;
+                    if (copy_len > 0) memcpy(attrs, pl + 24, copy_len);
                     attrs[copy_len] = '\0';
 
                     char base_class[64] = "";

@@ -10,9 +10,14 @@ package body SoA.Combat is
       B.Hit_Recovery_Ticks    := C.Hit_Recovery;
       B.Cast_Recovery_Ticks   := C.Cast_Recovery;
       B.Restriction_Total     := C.Restriction;
-      B.Attack_Speed_Next     := 10 - (Sum_CS mod 10);
-      B.Hit_Recovery_Next     := 4 - (C.Constitution mod 4);
-      B.Cast_Speed_Next       := (if C.Recharge_Rate >= 20 then 0 else 20 - C.Recharge_Rate);
+      B.Attack_Speed_Next :=
+        (if C.Attack_Recovery <= 4 then 0 else 10 - (Sum_CS mod 10));
+      B.Hit_Recovery_Next :=
+        (if C.Hit_Recovery <= 2 then 0 else 4 - (C.Constitution mod 4));
+      B.Cast_Speed_Next :=
+        (if C.Cast_Recovery <= 4 then 0
+         elsif C.Recharge_Rate < 10 then 10 - C.Recharge_Rate
+         else 5 - ((C.Recharge_Rate - 10) mod 5));
       B.IAS_Tier := U8 (I32'Max (0, 12 - C.Attack_Recovery));
       B.FHR_Tier := U8 (I32'Max (0, 15 - C.Hit_Recovery));
       B.FCR_Tier := U8 (I32'Max (0, 10 - C.Cast_Recovery));
@@ -67,6 +72,8 @@ package body SoA.Combat is
       S.Hit_Recovery := 15 + I32 (Tot.Stat_Mods (8)) - (S.Constitution / 4);
       if S.Hit_Recovery < 2 then
          S.Hit_Recovery := 2;
+      elsif S.Hit_Recovery > 63 then
+         S.Hit_Recovery := 63;
       end if;
 
       S.Cast_Recovery := I32'Max (4, 10 - ((S.Recharge_Rate - 10) / 5) + (S.Restriction / 25));
@@ -123,11 +130,11 @@ package body SoA.Combat is
       Final_Dmg := Dmg;
 
       if Ruleset = ARPG_D2 and then Dmg > 0 then
-         if Attacker_Stat.Life_Leech_Pct > 0 then
+         if Attacker.Hp > 0 and then Attacker_Stat.Life_Leech_Pct > 0 then
             Attacker.Hp := I32'Min
               (Attacker.Max_Hp, Attacker.Hp + I32'Max (1, (Dmg * Attacker_Stat.Life_Leech_Pct) / 100));
          end if;
-         if Attacker_Stat.Mana_Leech_Pct > 0 then
+         if Attacker.Hp > 0 and then Attacker_Stat.Mana_Leech_Pct > 0 then
             Attacker.Mana := I32'Min
               (Attacker.Max_Mana, Attacker.Mana + I32'Max (1, (Dmg * Attacker_Stat.Mana_Leech_Pct) / 100));
          end if;
@@ -173,7 +180,7 @@ package body SoA.Combat is
    function Consume_Buffered_Action (E : in out Entity_Record) return U32 is
       V : constant U32 := E.Buffered_Input;
    begin
-      if E.Recovery_Ticks <= 0 and then V /= 0 then
+      if E.Recovery_Ticks <= 0 and then E.CC_Ticks = 0 and then V /= 0 then
          E.Buffered_Input := 0;
          return V;
       end if;

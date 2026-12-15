@@ -821,25 +821,56 @@ package body SoA.World is
 
       --  Ensure ARPG_D2 / Overrun / Phase3 test Champion patrol exists even on peaceful interiors
       if Enemies_Seen = 0 and then (S.Campaign.Ruleset = ARPG_D2 or else not Has_Lvl_Hdr) then
-         for K in 0 .. (if Is_Overrun then 3 else 1) loop
-            Alloc_Entity (Kind_Enemy, H_Spawn, Ent_Ok);
-            if Ent_Ok then
-               Get_Entity (H_Spawn, Rec, Ent_Ok);
-               Rec.X_Px := Start_X + 180 + I32 (K) * 32;
-               Rec.Y_Px := Start_Y - 32 + I32 (K) * 16;
-               Rec.Target_X := Rec.X_Px;
-               Rec.Target_Y := Rec.Y_Px;
-               Rec.Pox_Asset_Id := S.Player_Pox_Id;
-               Rec.Hp := Dynamic_TP_Scaling (S.Campaign, 35);
-               Rec.Max_Hp := Rec.Hp;
-               if S.Campaign.Ruleset = ARPG_D2 and then (K = 0 or else Is_Overrun) then
-                  Rec.Is_Champion := True;
-                  Rec.Champ_Trait := Champ_Extra_Fast;
-                  Rec.Tint_Rgb565 := SoA.Affixes.Rarity_Tint_Rgb565 (Rarity_Unique, False, True, False);
+         declare
+            type Off_Pair is record
+               DX, DY : I32;
+            end record;
+            type Off_Arr is array (0 .. 15) of Off_Pair;
+            Cands : constant Off_Arr :=
+              ((160, 80), (192, 64), (128, 96), (96, 128),
+               (-160, 80), (-192, 64), (-140, 96), (224, 32),
+               (-224, 32), (0, 160), (0, -160), (180, -96),
+               (-180, -96), (240, 80), (-240, 80), (180, -32));
+            Used : array (Cands'Range) of Boolean := (others => False);
+            SX   : I32;
+            SY   : I32;
+         begin
+            for K in 0 .. (if Is_Overrun then 3 else 1) loop
+               Alloc_Entity (Kind_Enemy, H_Spawn, Ent_Ok);
+               if Ent_Ok then
+                  Get_Entity (H_Spawn, Rec, Ent_Ok);
+                  SX := Start_X + 180 + I32 (K) * 32;
+                  SY := Start_Y - 32 + I32 (K) * 16;
+                  if Has_Lvl_Hdr then
+                     for CI in Cands'Range loop
+                        if not Used (CI)
+                          and then Is_Walkable_Px (Ctx, S, Start_X + Cands (CI).DX, Start_Y + Cands (CI).DY)
+                        then
+                           SX := Start_X + Cands (CI).DX;
+                           SY := Start_Y + Cands (CI).DY;
+                           Used (CI) := True;
+                           exit;
+                        end if;
+                     end loop;
+                  end if;
+                  Rec.X_Px := SX;
+                  Rec.Y_Px := SY;
+                  Rec.Target_X := Rec.X_Px;
+                  Rec.Target_Y := Rec.Y_Px;
+                  Rec.Pox_Asset_Id := S.Player_Pox_Id;
+                  Rec.Facing := 5;
+                  Rec.Frame_Idx := Idle_Frame_For (Ctx, Rec.Pox_Asset_Id, Rec.Facing);
+                  Rec.Hp := Dynamic_TP_Scaling (S.Campaign, 35);
+                  Rec.Max_Hp := Rec.Hp;
+                  if S.Campaign.Ruleset = ARPG_D2 and then (K = 0 or else Is_Overrun) then
+                     Rec.Is_Champion := True;
+                     Rec.Champ_Trait := Champ_Extra_Fast;
+                     Rec.Tint_Rgb565 := SoA.Affixes.Rarity_Tint_Rgb565 (Rarity_Unique, False, True, False);
+                  end if;
+                  Set_Entity (H_Spawn, Rec, Ent_Ok);
                end if;
-               Set_Entity (H_Spawn, Rec, Ent_Ok);
-            end if;
-         end loop;
+            end loop;
+         end;
       end if;
    end Load_Map_Internal;
 
@@ -958,7 +989,7 @@ package body SoA.World is
             S.Has_Oathword := False;
             S.Active_Charm_Mask := 0;
             S.Player_Pox_Id := Resolve_Hero_Pox (Ctx);
-            Set_Status (S, "Siege of Avalon v1.2 Ready", "Belagerung von Avalon v1.2 Bereit");
+            Set_Status (S, "Siege of Avalon v1.0.1 Ready", "Belagerung von Avalon v1.0.1 Bereit");
 
             if Has_Cfg and then Cfg.Start_Map_Hash /= 0 and then Ctx.Pak_Base /= System.Null_Address and then Has_Pak_Cache then
                Find_Map_By_Hash32 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cfg.Start_Map_Hash, Start_M, Found_M);
@@ -2666,6 +2697,50 @@ package body SoA.World is
             return Interfaces.C.Extensions.bool (False);
          end if;
 
+         --  Regression checks: CC blocks buffered action, dead leech never revives, Jah->Gem & charm Crucible guards
+         Stun_Ent := (others => <>);
+         Stun_Ent.Recovery_Ticks := 0;
+         Stun_Ent.CC_Ticks := 3;
+         Buffer_Action_During_Stun (Stun_Ent, In_Cast);
+         if Consume_Buffered_Action (Stun_Ent) /= 0 then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Stun_Ent.CC_Ticks := 0;
+         if Consume_Buffered_Action (Stun_Ent) /= In_Cast then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Att := (others => <>);
+         Att.Hp := 0;
+         Att.Max_Hp := 50;
+         Def := (others => <>);
+         Def.Hp := 50;
+         Def.Max_Hp := 50;
+         Att_Stat := (others => <>);
+         Att_Stat.Life_Leech_Pct := 50;
+         Apply_Hit (ARPG_D2, Att_Stat, 1, Att, Def, 10, 0, False, FDmg, TCC);
+         if Att.Hp /= 0 then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Init_Hero_Gear (G3);
+         G3.Runes_Count (16) := 3;
+         Gamb_It := Roll_Item (1, 1, ARPG_D2, Min_Rarity => Rarity_Magic);
+         Crucible_Transmute (G3, Recipe_Upgrade_3_Runes, Gamb_It, 16, 1, Non_Ok);
+         if Non_Ok or else G3.Runes_Count (16) /= 3 or else G3.Runes_Count (17) /= 0 then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Gamb_It.Rarity_Flags := Pack_Rarity_Flags (Rarity_Magic, True, False, True, 0, 1);
+         Crucible_Transmute (G3, Recipe_Reroll_Magic, Gamb_It, 1, 1, Non_Ok);
+         if Non_Ok then
+            Restore_World;
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
          Restore_World;
          return Interfaces.C.Extensions.bool (True);
       end;
@@ -3457,7 +3532,7 @@ package body SoA.World is
          end if;
          if Choices_Buf /= System.Null_Address and then C_Stride > 0 and then Cnv_State.Choice_Count > 0 then
             for I in 0 .. Natural (Cnv_State.Choice_Count) - 1 loop
-               exit when I >= 4;
+               exit when I >= Natural (SoA.Cnv_VM.Max_Choices);
                C_Buf := (others => ' ');
                C_Len := 0;
                Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cnv_State.Choice_Text_Ids (I), L, C_Buf, C_Len);

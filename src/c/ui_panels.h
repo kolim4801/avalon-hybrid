@@ -44,8 +44,13 @@ typedef struct SoaUiState {
     int32_t cam_x, cam_y;
     bool has_cam_override;
     uint8_t disp_visual, disp_aspect, disp_touch_bar;
-    bool disp_stretch, disp_fullscreen, disp_minimap, disp_auto_pickup;
+    bool disp_borders_43, disp_stretch, disp_fullscreen, disp_minimap, disp_auto_pickup;
     bool disp_dirty, fs_dirty, minimap_dirty, autopickup_dirty;
+    bool border_active;
+    bool touch_loot_labels;
+    int8_t touch_stick_dx, touch_stick_dy;
+    int32_t touch_stick_px, touch_stick_py;
+    bool touch_stick_active;
     uint8_t input_source; /* 0=KBM, 1=PAD, 2=TOUCH */
     bool hide_sw_cursor;
     bool touch_bar_visible;
@@ -63,6 +68,7 @@ typedef struct SoaUiState {
 } SoaUiState;
 
 void soa_ui_init(SoaUiState *ui, const char *save_dir);
+void soa_ui_post_action(uint32_t action);
 bool soa_ui_save_game(SoaUiState *ui, uint8_t lang);
 bool soa_ui_load_game(SoaUiState *ui, uint8_t lang);
 bool soa_ui_save_vault(const SoaUiState *ui);

@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.0.1 — 2026-12-15
+
+### 4:3 Citadel Parchment Borders & Pillarbox Touchscreen Controls
+
+- Added original-style **4:3 Citadel Parchment Borders & Pillarbox Touchscreen Controls** (`src/c/ui_borders.h`, `src/c/ui_borders.c`), framing the centered `800×600` game area inside `1064×600` with `132px` left/right `bottombar.bmp` parchment panels, checkered trims, and engraved sepia plaques.
+- Implemented automatic **Decorative Folio mode** (for mouse, gamepad, and menus) and **Touch Bezel mode** (Left: Save, Disp, Stance, Loot, Map, Pause, Compass Rose virtual thumbstick, Touch 4:3; Right: Inv, Char, Swap, Spell 1–4, Combat, Action, Cast, Menu), plus viewport touch-bar and duplicate cursor suppression while active.
+- Preserved completely **border-free widescreen** (`16:10` `960×600` and `16:9` `1064×600`); active only when `4:3 && borders_43 && !stretch`. Configurable via the `F10` Display panel (`4:3 Borders` / `4:3-Rahmen`), `borders_43=1` in `avalon.cfg`, `--borders` / `--no-borders`, `--touch-overlay on|off|auto`, and `SOA_BORDERS`.
+
+### Bug Fixes & Hardening (Rounds 1–2 Audit + Regression Tests)
+
+- **C / SDL2 Platform (`platform_sdl.c`, `main.c`, `ui_panels.c`):** Fixed inverted renderer check in `soa_touch_sync`, clamped HUD/offscreen pointer coordinates and cleared edge bits off-world, fixed aspect texture width matching in `init_display_textures`, and updated bilingual UI labels (`Mouse`/`Maus`, `Rel`/`Cru`/`Vlt`/`Gmb`/`Mod`/`End`).
+- **Ada 2022 Engine (`soa-abi.adb`, `soa-combat.adb`, `soa-items.adb`, `soa-cnv_vm.ad[sb]`, `soa-world.adb`):** Added overflow-safe `Safe_Span` across `.pak` lookups, fixed `Compute_Breakpoints` caps & `Hit_Recovery` `63` clamp, added `Attacker.Hp > 0` leech & `CC_Ticks = 0` action-buffer guards, blocked `Rune 16 -> Gem 17` transmutes and charm transmutation in `Crucible_Transmute`, raised CNV choices from `4 -> 6` with op ordering fix, and improved walkable `>= 140px` ARPG fallback spawns.
+- **Asset Packer (`soa_pack.c`, `soa_pack_pox.c`, `soa_pack_lvl.c`):** Fixed `subdirs` OOM cleanup leak, POX `pic_cnt` / `cnt * 2` integer overflows, LVL signed length overflows, and missing allocation checks.
+- **Tests:** Expanded `test_phase2_core.c` and `test_phase6_smoothness.c` with 6-choice CNV, `borders_43` config serialization, `--borders` / `--touch-overlay on`, and border-free `16:10`/`16:9` regression checks (`make test-all` + Round 2 read-only audit `NO_BUGS_FOUND` + 8-mod ASan sweep).
+
+### Documentation & Media
+
+- Expanded `CREDITS.md` with full verbatim credits across Digital Tome (2000–2001), Steffen Nyeland, SNEG, General Arcade, Techland, Snowball, Josef Rauch (`Rucksacksepp`) and all SoAmigos.de contributors, David Reid, and Hedgehog Studios.
+- Published `@GoodOldGamesDev` YouTube Deep-Dive (`https://www.youtube.com/watch?v=9sqalR6U4nU`) and Companion Short (`https://www.youtube.com/shorts/UvNxhMheC4s`).
+
 ## v1.0.0 — 2026-12-14
 
 ### Engine and packaging

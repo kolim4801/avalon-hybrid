@@ -520,10 +520,14 @@ static void pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
             return;
         }
         parse_pox_ini(ctx, &hdr, seqs, (const char *)(bytes + 12), ini_len, fe->rel_norm, naked_dir, sizeof(naked_dir));
-        if (12 + ini_len + 10 <= fsize && bytes[12 + ini_len] == 'B' && bytes[12 + ini_len + 1] == 'B') {
-            pic_cnt = (size_t)rd_u32(bytes + 12 + ini_len + 2);
-            hdr_base = 12 + ini_len + 10;
-            rle_base = hdr_base + pic_cnt * 32;
+        if (fsize - 12 - ini_len >= 10 && bytes[12 + ini_len] == 'B' && bytes[12 + ini_len + 1] == 'B') {
+            uint32_t raw_pics = rd_u32(bytes + 12 + ini_len + 2);
+            size_t cand_hdr = 12 + ini_len + 10;
+            if ((size_t)raw_pics <= 65535u && (size_t)raw_pics <= (fsize - cand_hdr) / 32u) {
+                pic_cnt = (size_t)raw_pics;
+                hdr_base = cand_hdr;
+                rle_base = hdr_base + pic_cnt * 32;
+            }
         }
     }
 
@@ -586,10 +590,10 @@ static void pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
                 uint8_t op = bytes[rle_base + pos];
                 pos += 1;
                 if (op == 1) {
-                    if (rle_base + pos + 4 > fsize) break;
+                    if (pos > fsize - rle_base || fsize - rle_base - pos < 4u) break;
                     uint32_t cnt = rd_u32(bytes + rle_base + pos);
                     pos += 4;
-                    if (rle_base + pos + (size_t)cnt * 2 > fsize) break;
+                    if ((size_t)cnt > (fsize - rle_base - pos) / 2u) break;
 
                     if (y >= 0 && (uint32_t)y < h && slut[y].rle_byte_off == SOA_EMPTY_SCANLINE) {
                         slut[y].rle_byte_off = (uint32_t)frle.size;

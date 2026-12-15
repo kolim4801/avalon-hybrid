@@ -11,6 +11,7 @@
 #include "audio_stream.h"
 #include "lvl_render.h"
 #include "ui_panels.h"
+#include "ui_borders.h"
 #include <SDL2/SDL.h>
 #include <sys/mman.h>
 #include <stdio.h>
@@ -57,13 +58,20 @@ static void parse_display_bool(const char *value, bool *flag)
         *flag = false;
 }
 
-static void sync_ui_display(SoaUiState *ui, const SoaDisplayConfig *disp,
-                            int32_t fb_w, int32_t fb_h)
+static bool calc_border_active(bool legacy_fb, const SoaDisplayConfig *disp)
 {
-    ui->fb_w = fb_w;
+    return !legacy_fb && disp && disp->aspect_mode == SOA_ASPECT_4_3 && disp->borders_43 && !disp->stretch;
+}
+
+static void sync_ui_display(SoaUiState *ui, const SoaDisplayConfig *disp,
+                            int32_t fb_w, int32_t fb_h, bool legacy_fb)
+{
+    ui->border_active = calc_border_active(legacy_fb, disp);
+    ui->fb_w = ui->border_active ? SOA_43_GAME_W : fb_w;
     ui->fb_h = fb_h;
     ui->disp_visual = disp->visual_mode;
     ui->disp_aspect = disp->aspect_mode;
+    ui->disp_borders_43 = disp->borders_43;
     ui->disp_stretch = disp->stretch;
     ui->disp_fullscreen = disp->fullscreen;
     ui->disp_touch_bar = disp->touch_overlay;
@@ -83,7 +91,7 @@ static bool init_display_textures(SoaSdlPlatform *sdl, DisplayTextures *textures
     memset(textures, 0, sizeof(*textures));
     if (sdl->headless) return true;
     for (uint8_t i = 0; i < 3u; ++i) {
-        if (i == sdl->disp.aspect_mode) {
+        if (sdl->width == soa_aspect_width(i)) {
             textures->linear[i] = sdl->linear_tex;
             textures->sharp[i] = sdl->sharp_tex;
         } else {
@@ -118,8 +126,9 @@ static void apply_display(SoaSdlPlatform *sdl, SoaDisplayConfig *disp,
             SDL_SetWindowFullscreen((SDL_Window *)sdl->window,
                 disp->fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u) < 0)
             disp->fullscreen = sdl->disp.fullscreen;
-        sdl->linear_tex = textures->linear[disp->aspect_mode];
-        sdl->sharp_tex = textures->sharp[disp->aspect_mode];
+        uint8_t tex_idx = (w == 1064) ? SOA_ASPECT_16_9 : (w == 960 ? SOA_ASPECT_16_10 : SOA_ASPECT_4_3);
+        sdl->linear_tex = textures->linear[tex_idx];
+        sdl->sharp_tex = textures->sharp[tex_idx];
         sdl->width = w;
         sdl->height = h;
     }
@@ -137,11 +146,12 @@ static void sync_display_changes(SoaUiState *ui, SoaSdlPlatform *sdl,
     if (sdl->display_changed) {
         *disp = sdl->disp;
         sdl->display_changed = false;
-        sync_ui_display(ui, disp, *fb_w, fb_h);
+        sync_ui_display(ui, disp, *fb_w, fb_h, false);
     }
     if (ui->disp_dirty || ui->fs_dirty || ui->minimap_dirty || ui->autopickup_dirty) {
         disp->visual_mode = ui->disp_visual;
         disp->aspect_mode = ui->disp_aspect;
+        disp->borders_43 = ui->disp_borders_43;
         disp->stretch = ui->disp_stretch;
         disp->fullscreen = ui->disp_fullscreen;
         disp->touch_overlay = ui->disp_touch_bar;
@@ -151,10 +161,10 @@ static void sync_display_changes(SoaUiState *ui, SoaSdlPlatform *sdl,
         changed = true;
     }
     if (!changed) return;
-    *fb_w = soa_aspect_width(disp->aspect_mode);
+    *fb_w = soa_display_canvas_width(disp);
     (void)soa_kms_resize(kms, (uint32_t)*fb_w, (uint32_t)fb_h);
     apply_display(sdl, disp, textures, *fb_w, fb_h);
-    sync_ui_display(ui, disp, *fb_w, fb_h);
+    sync_ui_display(ui, disp, *fb_w, fb_h, false);
     if (old_pickup != disp->auto_pickup) soa_core_set_auto_pickup(disp->auto_pickup);
     (void)soa_display_cfg_save(save_dir, disp);
 }
@@ -292,10 +302,16 @@ static void render_headless_frame(
         SoaRenderView hv = {0};
         hv.interp_alpha = 1.0f;
         hv.show_minimap = ui_opt->disp_minimap;
+        hv.show_loot_labels = ui_opt->touch_loot_labels;
+        int32_t game_w = ui_opt->border_active ? SOA_43_GAME_W : fb_w;
         ui_opt->render_view = &hv;
         soa_ui_render(ui_opt, pak, &st, ent_buf, ecnt, render_scratch,
-                      render_scratch_bytes, fb_rgb565, fb_w, fb_h);
+                      render_scratch_bytes, fb_rgb565, game_w, fb_h);
         ui_opt->render_view = NULL;
+        if (ui_opt->border_active) {
+            soa_ui_compose_43_borders(ui_opt, pak, &st, fb_rgb565, fb_w, fb_h,
+                                      ui_opt->mouse_x, ui_opt->mouse_y);
+        }
         soa_kms_commit_damage(kms, 0, 0, fb_w, fb_h);
         soa_sdl_present(sdl, fb_rgb565);
         return;
@@ -347,6 +363,7 @@ int main(int argc, char **argv)
     SoaDisplayConfig disp;
     soa_display_cfg_defaults(&disp);
     bool vis_override = false, aspect_override = false;
+    bool borders_override = false, touch_override = false;
     bool stretch_override = false, fs_override = false;
     bool minimap_override = false, pickup_override = false;
 
@@ -382,6 +399,15 @@ int main(int argc, char **argv)
             vis_override = parse_visual(argv[++i], &disp.visual_mode);
         } else if (strcmp(argv[i], "--aspect") == 0 && i + 1 < argc) {
             aspect_override = parse_aspect(argv[++i], &disp.aspect_mode);
+        } else if (strcmp(argv[i], "--borders") == 0) {
+            disp.borders_43 = true; borders_override = true;
+        } else if (strcmp(argv[i], "--no-borders") == 0) {
+            disp.borders_43 = false; borders_override = true;
+        } else if (strcmp(argv[i], "--touch-overlay") == 0 && i + 1 < argc) {
+            const char *tv = argv[++i];
+            if (strcmp(tv, "on") == 0) { disp.touch_overlay = 1u; touch_override = true; }
+            else if (strcmp(tv, "off") == 0) { disp.touch_overlay = 2u; touch_override = true; }
+            else if (strcmp(tv, "auto") == 0) { disp.touch_overlay = 0u; touch_override = true; }
         } else if (strcmp(argv[i], "--stretch") == 0) {
             disp.stretch = true; stretch_override = true;
         } else if (strcmp(argv[i], "--no-stretch") == 0) {
@@ -406,6 +432,10 @@ int main(int argc, char **argv)
     else if ((env = getenv("SOA_ASPECT")) != NULL) (void)parse_aspect(env, &disp.aspect_mode);
     if (stretch_override) disp.stretch = cli_disp.stretch;
     else if ((env = getenv("SOA_STRETCH")) != NULL) parse_display_bool(env, &disp.stretch);
+    if (borders_override) disp.borders_43 = cli_disp.borders_43;
+    else if ((env = getenv("SOA_BORDERS")) != NULL) parse_display_bool(env, &disp.borders_43);
+    else if (headless || dump_ppm != NULL) disp.borders_43 = false;
+    if (touch_override) disp.touch_overlay = cli_disp.touch_overlay;
     if (fs_override) disp.fullscreen = cli_disp.fullscreen;
     else if ((env = getenv("SOA_FULLSCREEN")) != NULL) parse_display_bool(env, &disp.fullscreen);
     if (minimap_override) disp.show_minimap = true;
@@ -413,7 +443,7 @@ int main(int argc, char **argv)
     disp.lang_hint = lang_arg;
 
     bool legacy_framebuffer = (headless || dump_ppm != NULL) && !aspect_override;
-    int32_t fb_w = legacy_framebuffer ? 640 : soa_aspect_width(disp.aspect_mode);
+    int32_t fb_w = legacy_framebuffer ? 640 : soa_display_canvas_width(&disp);
     int32_t fb_h = legacy_framebuffer ? 480 : 600;
 
     if (!frames_set && (headless || dump_ppm != NULL)) max_frames = 1;
@@ -490,7 +520,8 @@ int main(int argc, char **argv)
 
     SoaUiState ui;
     soa_ui_init(&ui, save_dir);
-    sync_ui_display(&ui, &disp, fb_w, fb_h);
+    sync_ui_display(&ui, &disp, fb_w, fb_h, legacy_framebuffer);
+    ui.touch_bar_visible = (disp.touch_overlay == 1u);
 
     if (initial_screen >= 0) {
         soa_core_set_screen((uint8_t)initial_screen);
@@ -571,9 +602,10 @@ int main(int argc, char **argv)
         prev_st = st;
         uint32_t ecnt = soa_core_get_entities_with_ids(ent_buf, ent_ids, 128u);
         uint32_t prev_ecnt = soa_core_get_entities_with_ids(prev_ent_buf, prev_ent_ids, 128u);
-        int32_t vp_w = fb_w >= 800 ? fb_w - 117 : fb_w;
+        int32_t init_game_w = ui.border_active ? SOA_43_GAME_W : fb_w;
+        int32_t vp_w = init_game_w >= 800 ? init_game_w - 117 : init_game_w;
         const int32_t vp_h = fb_h >= 600 ? 486 : fb_h;
-        int32_t cam_w = fb_w >= 800 ? fb_w - 97 : fb_w;
+        int32_t cam_w = init_game_w >= 800 ? init_game_w - 97 : init_game_w;
         const int32_t cam_h = fb_h >= 600 ? 511 : fb_h;
         float cam_fx = (float)st.player_x - (float)cam_w / 2.0f;
         float cam_fy = (float)st.player_y - (float)cam_h / 2.0f;
@@ -610,7 +642,7 @@ int main(int argc, char **argv)
             bool idle = pending_edges == 0u && ctx.world_idle_can_sleep && !fx_active && !fading &&
                 !camera_settling && !interpolating && !click_ring && !touch_ring &&
                 sdl.toast_text[0] == '\0' && sdl.move_dx == 0 && sdl.move_dy == 0 &&
-                sdl.rstick_dx == 0.0f && sdl.rstick_dy == 0.0f &&
+                !ui.touch_stick_active && sdl.rstick_dx == 0.0f && sdl.rstick_dy == 0.0f &&
                 (sdl.prev_buttons_mask & SOA_IN_MOUSE_L) == 0u;
             int wait_ms = idle ? 100 : 8;
             SoaInputState input;
@@ -639,57 +671,94 @@ int main(int argc, char **argv)
                 sdl.needs_redraw = true;
             }
             sync_display_changes(&ui, &sdl, &kms, &disp, &display_textures, save_dir, &fb_w, fb_h);
-            vp_w = fb_w >= 800 ? fb_w - 117 : fb_w;
-            cam_w = fb_w >= 800 ? fb_w - 97 : fb_w;
+            int32_t border_w = ui.border_active ? SOA_43_BORDER_W : 0;
+            int32_t game_w = ui.border_active ? SOA_43_GAME_W : fb_w;
+            vp_w = game_w >= 800 ? game_w - 117 : game_w;
+            cam_w = game_w >= 800 ? game_w - 97 : game_w;
             ui.input_source = (uint8_t)sdl.input_source;
             ui.hide_sw_cursor = sdl.input_source == SOA_INPUT_SRC_MOUSE && sdl.hw_cursor != NULL;
             ui.touch_bar_visible = disp.touch_overlay == 1u ||
                 (disp.touch_overlay == 0u && sdl.input_source == SOA_INPUT_SRC_TOUCH);
             ui.now_ms = now_ms;
             bool want_quit = false;
-            bool ui_consumed = soa_ui_handle_input(&ui, input.pressed_edge_mask, (input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0, input.mouse_x, input.mouse_y, &st, &want_quit);
+            bool click_l = (input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u;
+            bool in_border = ui.border_active &&
+                (input.mouse_x < border_w || input.mouse_x >= border_w + game_w);
+            bool border_consumed = ui.border_active &&
+                soa_ui_handle_border_input(&ui, &sdl.touch, input.buttons_mask, input.pressed_edge_mask,
+                                           click_l, input.mouse_x, input.mouse_y, &st, &want_quit);
+            int32_t game_mx = input.mouse_x - border_w;
+            int32_t game_my = input.mouse_y;
+            uint32_t ui_edges = in_border ? (input.pressed_edge_mask & ~(SOA_IN_MOUSE_L | SOA_IN_MOUSE_R))
+                                          : input.pressed_edge_mask;
+            bool panel_consumed =
+                soa_ui_handle_input(&ui, ui_edges, click_l && !in_border, game_mx, game_my, &st, &want_quit);
+            bool border_interacted = border_consumed &&
+                (click_l || (input.pressed_edge_mask & SOA_IN_MOUSE_R) != 0u || ui.touch_stick_active);
+            bool ui_consumed = panel_consumed;
             if (want_quit) break;
             sync_display_changes(&ui, &sdl, &kms, &disp, &display_textures, save_dir, &fb_w, fb_h);
-            vp_w = fb_w >= 800 ? fb_w - 117 : fb_w;
-            cam_w = fb_w >= 800 ? fb_w - 97 : fb_w;
+            border_w = ui.border_active ? SOA_43_BORDER_W : 0;
+            game_w = ui.border_active ? SOA_43_GAME_W : fb_w;
+            vp_w = game_w >= 800 ? game_w - 117 : game_w;
+            cam_w = game_w >= 800 ? game_w - 97 : game_w;
+            game_mx = input.mouse_x - border_w;
+            in_border = ui.border_active &&
+                (input.mouse_x < border_w || input.mouse_x >= border_w + game_w);
             /* UI actions may have moved, loaded, paused or changed screens. */
             soa_core_get_state(&st);
             bool can_steer = st.screen_mode == SOA_SCREEN_IN_GAME &&
                 ui.active_panel == SOA_PANEL_NONE && !st.cnv_active && !st.paused;
-            bool in_world = input.mouse_x >= 0 && input.mouse_x < vp_w &&
-                input.mouse_y >= 0 && input.mouse_y < vp_h;
+            bool in_world = !in_border && game_mx >= 0 && game_mx < vp_w &&
+                game_my >= 0 && game_my < vp_h;
             bool hold_moved = false;
-            if (!ui_consumed && can_steer && in_world &&
+            if (!ui_consumed && !ui.touch_stick_active && can_steer && in_world &&
                 (input.buttons_mask & SOA_IN_MOUSE_L) != 0u &&
                 (input.pressed_edge_mask & SOA_IN_MOUSE_L) == 0u &&
                 (hold_move_next_ms == 0u || (int32_t)(now_ms - hold_move_next_ms) >= 0)) {
-                soa_core_move_to(ui.cam_x + input.mouse_x, ui.cam_y + input.mouse_y);
+                soa_core_move_to(ui.cam_x + game_mx, ui.cam_y + game_my);
                 hold_move_next_ms = now_ms + 80u;
                 hold_moved = true;
             }
             if ((input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u)
                 hold_move_next_ms = now_ms + 80u;
             if ((input.buttons_mask & SOA_IN_MOUSE_L) == 0u) hold_move_next_ms = 0u;
-            soa_core_move_dir(can_steer ? sdl.move_dx : 0, can_steer ? sdl.move_dy : 0);
+            int8_t move_dx = ui.touch_stick_active ? ui.touch_stick_dx : sdl.move_dx;
+            int8_t move_dy = ui.touch_stick_active ? ui.touch_stick_dy : sdl.move_dy;
+            soa_core_move_dir(can_steer ? move_dx : 0, can_steer ? move_dy : 0);
             SoaInputState core_in = input;
             core_in.tick_dt_ms = 40u;
             core_in.pressed_edge_mask &= ~SOA_IN_LANG_TOGGLE;
             if (ui_consumed) {
                 core_in.pressed_edge_mask = (ui.active_panel == SOA_PANEL_INVENTORY) ? (core_in.pressed_edge_mask & SOA_IN_WEAPON_SWAP) : 0u;
-            } else if (st.screen_mode == SOA_SCREEN_IN_GAME && in_world) {
-                core_in.mouse_x = ui.cam_x + input.mouse_x;
-                core_in.mouse_y = ui.cam_y + input.mouse_y;
+            } else {
+                if (in_border || border_interacted ||
+                    (st.screen_mode == SOA_SCREEN_IN_GAME && !in_world)) {
+                    core_in.pressed_edge_mask &= ~(SOA_IN_MOUSE_L | SOA_IN_MOUSE_R);
+                    core_in.buttons_mask &= ~(SOA_IN_MOUSE_L | SOA_IN_MOUSE_R);
+                }
+                if (st.screen_mode == SOA_SCREEN_IN_GAME) {
+                    int32_t clamped_mx = game_mx < 0 ? 0 : (game_mx >= vp_w ? (vp_w > 0 ? vp_w - 1 : 0) : game_mx);
+                    int32_t clamped_my = game_my < 0 ? 0 : (game_my >= vp_h ? (vp_h > 0 ? vp_h - 1 : 0) : game_my);
+                    core_in.mouse_x = ui.cam_x + clamped_mx;
+                    core_in.mouse_y = ui.cam_y + clamped_my;
+                } else {
+                    int32_t clamped_mx = game_mx < 0 ? 0 : (game_mx >= game_w ? (game_w > 0 ? game_w - 1 : 0) : game_mx);
+                    int32_t clamped_my = game_my < 0 ? 0 : (game_my >= fb_h ? (fb_h > 0 ? fb_h - 1 : 0) : game_my);
+                    core_in.mouse_x = clamped_mx;
+                    core_in.mouse_y = clamped_my;
+                }
             }
             if (core_in.pressed_edge_mask != 0u) {
                 pending_edges |= core_in.pressed_edge_mask;
                 pending_mx = core_in.mouse_x;
                 pending_my = core_in.mouse_y;
             }
-            bool moving = can_steer && (sdl.move_dx != 0 || sdl.move_dy != 0);
+            bool moving = can_steer && (move_dx != 0 || move_dy != 0);
             bool move_requested = hold_moved || moving ||
                 (can_steer && in_world && (input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u);
             bool active = !ctx.world_idle_can_sleep || moving || interpolating || pending_edges != 0u ||
-                ui_consumed || (input.buttons_mask & SOA_IN_MOUSE_L) != 0u;
+                ui_consumed || border_interacted || (input.buttons_mask & SOA_IN_MOUSE_L) != 0u;
             if (active) accum_ns += dt_ns;
             unsigned ticks = 0;
             while (accum_ns >= TICK_NS && ticks < 4u) {
@@ -812,9 +881,9 @@ int main(int argc, char **argv)
                 .entity_ids = ent_ids, .entity_id_count = ecnt,
                 .prev_entity_ids = prev_ent_ids, .prev_entity_id_count = prev_ecnt,
                 .prev_player_x = prev_st.player_x, .prev_player_y = prev_st.player_y,
-                .hover_world_x = ui.cam_x + input.mouse_x,
-                .hover_world_y = ui.cam_y + input.mouse_y,
-                .show_hover = can_steer && in_world, .show_loot_labels = sdl.alt_held,
+                .hover_world_x = ui.cam_x + game_mx,
+                .hover_world_y = ui.cam_y + game_my,
+                .show_hover = can_steer && in_world, .show_loot_labels = sdl.alt_held || ui.touch_loot_labels,
                 .show_minimap = disp.show_minimap, .now_ms = now_ms,
                 .click_world_x = ui.last_click_wx, .click_world_y = ui.last_click_wy,
                 .click_ms = ui.last_click_ms, .fx_items = fx_ring, .fx_count = 32u,
@@ -826,7 +895,10 @@ int main(int argc, char **argv)
                 camera_settling || interpolating || touch_ring || click_ring ||
                 sdl.toast_text[0] != '\0' || ctx.hud_dirty_gen != last_hud_gen ||
                 frames_done == 0 || input.pressed_edge_mask != 0u || sdl.needs_redraw) {
-                soa_ui_render(&ui, &pak, &st, ent_buf, ecnt, render_scratch, render_scratch_bytes, fb_rgb565, fb_w, fb_h);
+                soa_ui_render(&ui, &pak, &st, ent_buf, ecnt, render_scratch, render_scratch_bytes, fb_rgb565, game_w, fb_h);
+                if (ui.border_active) {
+                    soa_ui_compose_43_borders(&ui, &pak, &st, fb_rgb565, fb_w, fb_h, input.mouse_x, input.mouse_y);
+                }
                 soa_kms_commit_damage(&kms, 0, 0, fb_w, fb_h);
                 if (kms.scanout_active) soa_kms_present(&kms, fb_rgb565, fb_w, fb_h);
                 soa_sdl_present(&sdl, fb_rgb565);

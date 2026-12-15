@@ -9,6 +9,27 @@ package body SoA.ABI is
       return Off <= Total and then Len <= (Total - Off);
    end Span_In_Bounds;
 
+   function Safe_Span
+     (Base_Off, Stride, Idx, Elem_Len, Total : U64;
+      Out_Off                                : out U64) return Boolean
+   is
+      Mul : U64;
+   begin
+      Out_Off := 0;
+      if Base_Off > Total then
+         return False;
+      end if;
+      if Stride /= 0 and then Idx > U64'Last / Stride then
+         return False;
+      end if;
+      Mul := Idx * Stride;
+      if Mul > Total - Base_Off then
+         return False;
+      end if;
+      Out_Off := Base_Off + Mul;
+      return Elem_Len <= Total - Out_Off;
+   end Safe_Span;
+
    function Fnv1a64_CI (S : String) return U64 is
       H : U64 := 16#CBF2_9CE4_8422_2325#;
       P : constant U64 := 16#0000_0100_0000_01B3#;
@@ -76,8 +97,7 @@ package body SoA.ABI is
          Ok := False;
          return;
       end if;
-      Off := Header.Items_Off + U64 (Idx) * 192;
-      if not Span_In_Bounds (Off, 192, Size) then
+      if not Safe_Span (Header.Items_Off, 192, U64 (Idx), 192, Size, Off) then
          Ok := False;
          return;
       end if;
@@ -103,8 +123,7 @@ package body SoA.ABI is
          Ok := False;
          return;
       end if;
-      Off := Header.Titles_Off + U64 (Idx) * 64;
-      if not Span_In_Bounds (Off, 64, Size) then
+      if not Safe_Span (Header.Titles_Off, 64, U64 (Idx), 64, Size, Off) then
          Ok := False;
          return;
       end if;
@@ -130,8 +149,7 @@ package body SoA.ABI is
          Ok := False;
          return;
       end if;
-      Off := Header.Asset_Dir_Off + U64 (Idx) * 40;
-      if not Span_In_Bounds (Off, 40, Size) then
+      if not Safe_Span (Header.Asset_Dir_Off, 40, U64 (Idx), 40, Size, Off) then
          Ok := False;
          return;
       end if;
@@ -166,10 +184,7 @@ package body SoA.ABI is
       if Base = System.Null_Address or else Str_Id >= Header.String_Table_Count then
          return;
       end if;
-      Tab_Off := Header.String_Table_Off + U64 (Str_Id) * 16;
-      if not Span_In_Bounds (Tab_Off, 16, Size) then
-         return;
-      end if;
+      if not Safe_Span (Header.String_Table_Off, 16, U64 (Str_Id), 16, Size, Tab_Off) then return; end if;
       declare
          Src : Pak_String_Entry with Address => Base + Storage_Offset (Tab_Off), Import => True;
       begin
@@ -192,10 +207,7 @@ package body SoA.ABI is
          end if;
       end if;
 
-      Pool_Off := Header.String_Pool_Off + U64 (Rel_Off);
-      if not Span_In_Bounds (Pool_Off, U64 (Raw_Len), Size) then
-         return;
-      end if;
+      if not Safe_Span (Header.String_Pool_Off, 1, U64 (Rel_Off), U64 (Raw_Len), Size, Pool_Off) then return; end if;
 
       N := (if Natural (Raw_Len) <= Out_Buf'Length then Natural (Raw_Len) else Out_Buf'Length);
       if N > 0 then
@@ -225,8 +237,7 @@ package body SoA.ABI is
          Ok := False;
          return;
       end if;
-      Off := Header.Maps_Off + U64 (Idx) * 48;
-      if not Span_In_Bounds (Off, 48, Size) then
+      if not Safe_Span (Header.Maps_Off, 48, U64 (Idx), 48, Size, Off) then
          Ok := False;
          return;
       end if;
@@ -306,8 +317,7 @@ package body SoA.ABI is
          Ok := False;
          return;
       end if;
-      Off := Header.Cnv_Index_Off + U64 (Idx) * 32;
-      if not Span_In_Bounds (Off, 32, Size) then
+      if not Safe_Span (Header.Cnv_Index_Off, 32, U64 (Idx), 32, Size, Off) then
          Ok := False;
          return;
       end if;
@@ -360,8 +370,7 @@ package body SoA.ABI is
          Ok := False;
          return;
       end if;
-      Off := U64 (Entry_R.Node_Table_Off) + U64 (Node_Idx) * 20;
-      if not Span_In_Bounds (Off, 20, Size) then
+      if not Safe_Span (U64 (Entry_R.Node_Table_Off), 20, U64 (Node_Idx), 20, Size, Off) then
          Ok := False;
          return;
       end if;
@@ -387,8 +396,7 @@ package body SoA.ABI is
          Ok := False;
          return;
       end if;
-      Off := U64 (Entry_R.Bytecode_Off) + U64 (Instr_Idx) * 4;
-      if not Span_In_Bounds (Off, 4, Size) then
+      if not Safe_Span (U64 (Entry_R.Bytecode_Off), 4, U64 (Instr_Idx), 4, Size, Off) then
          Ok := False;
          return;
       end if;
@@ -455,8 +463,7 @@ package body SoA.ABI is
          Ok := False;
          return;
       end if;
-      Off := U64 (Pox.Action_Lut_Off) + (U64 (Action) * 8 + U64 (Dir)) * 8;
-      if not Span_In_Bounds (Off, 8, U64 (Ent.Size)) then
+      if not Safe_Span (U64 (Pox.Action_Lut_Off), 8, U64 (Action) * 8 + U64 (Dir), 8, U64 (Ent.Size), Off) then
          Ok := False;
          return;
       end if;

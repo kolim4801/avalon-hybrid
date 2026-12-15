@@ -1,4 +1,4 @@
-# avalon-hybrid — Mega-Avalon v1.0.0
+# avalon-hybrid — Mega-Avalon v1.0.1
 
 A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bilingual SoAmigos Anthology campaign set.
 
@@ -6,19 +6,21 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 
 `avalon-hybrid` is `GPL-3.0-or-later` clean-room software. It ships **zero** original game data, artwork, maps, audio, dialogue, videos, or original executables. To play, you need your own legal copy of [Siege of Avalon: Anthology on GOG](https://www.gog.com/game/siege_of_avalon_anthology). This is an independent non-commercial preservation project by **Hedgehog Studios**, unaffiliated with Digital Tome, SNEG, or GOG.com. See [LEGAL.md](LEGAL.md).
 
-## Official Links (v1.0.0)
+## Official Links (v1.0.1)
 
-- Website, Guides & Downloads (`v1.0.0`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
+- Website, Guides & Downloads (`v1.0.1`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
 - Good Old Games Dev Portal: https://goodoldgames.dev
 - Documentation Subpages: [Guides & Screenshots](https://goodoldgames.dev/en/page/siege-of-avalon-guides-and-screenshots) · [7 Bilingual Mods](https://goodoldgames.dev/en/page/siege-of-avalon-mods-and-campaigns) · [D2 ARPG & Combat](https://goodoldgames.dev/en/page/siege-of-avalon-arpg-and-mechanics) · [Engine & Controls](https://goodoldgames.dev/en/page/siege-of-avalon-architecture-and-controls) · [Changelog & Credits](https://goodoldgames.dev/en/page/siege-of-avalon-changelog-and-credits)
-- `v1.0.0` Devlog: https://goodoldgames.dev/en/post/devlog-siege-of-avalon-v100-ada2022-c23-arpg-bilingual-mods
+- YouTube Deep-Dive (9:00): https://www.youtube.com/watch?v=9sqalR6U4nU
+- YouTube Companion Short (0:47): https://www.youtube.com/shorts/UvNxhMheC4s
+- `v1.0.0 / v1.0.1` Devlog: https://goodoldgames.dev/en/post/devlog-siege-of-avalon-v100-ada2022-c23-arpg-bilingual-mods
 - Bug Forum & Community Hub: [Bug Forum (`#bugreport`)](https://goodoldgames.dev/en/social/hashtag/bugreport?content_type=thread) · [Port Forum Hub](https://goodoldgames.dev/en/social)
 - Support / Donate: [Donate & Support](https://goodoldgames.dev/en/page/donate)
 - Public Source Repository: [kolim4801/avalon-hybrid](https://github.com/kolim4801/avalon-hybrid)
 
-## Key Features (v1.0.0)
+## Key Features (v1.0.1)
 
-- **Clean-Room Ada 2022 + C23 Fixed `16 MB` Zero-Heap Engine:** Deterministic `25 Hz` Ada 2022 simulation (`SoA.Combat`, `SoA.Items`, `SoA.World`, `SoA.Campaign`) and `60/120 Hz` interpolated C23/SDL2/Vulkan/DRM-KMS renderer (`564,760` B `x86_64`, `531,288` B `aarch64`, stripped).
+- **Clean-Room Ada 2022 + C23 Fixed `16 MB` Zero-Heap Engine:** Deterministic `25 Hz` Ada 2022 simulation (`SoA.Combat`, `SoA.Items`, `SoA.World`, `SoA.Campaign`) and `60/120 Hz` interpolated C23/SDL2/Vulkan/DRM-KMS renderer (< 600 KB stripped binary on both x86_64 and aarch64).
 - **28 Chapters & All 7 Finished Bilingual DE/EN SoAmigos Anthology Mods (`mods_soamigos.toml`):** `680` maps, `1,300` `.cnv` scripts and `39,000` assets, with `story:` prefix namespacing, 7 map bridges, non-destructive 3-way `.lvl` merge, live `L` DE/EN switch and `M` mod menu.
 
   | Mod | Campaign |
@@ -33,16 +35,17 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 
 - **Combat Modernization & Toggleable Diablo II ARPG Loops (`--ruleset arpg|classic`):** Tactical Pause (`Space`), stun-frame input buffer, quick-cast `5–8`/`Q`, `W` weapon-set swap, exposed `25 Hz` `AtkRec`/`HitRec`/`CastRec`/`Restr` breakpoints (`K`), 4 Companion Doctrines (`D`) with Stealth Sync (`S`), and Shadow/Hold anti-cheese decay. All 6 D2 loops use a 20-byte `Item_Instance`: Procedural Affixes & Battle-Worn `+35%`; Thance Runes & Oathwords; Elerath's Alchemical Crucible (`U`); capped `6x4` Reliquary Pouch (`R`); Quartermaster Gambling (`G`) & Champion Packs; and Overrun Sectors / 3-Sigil Raids / Shared Citadel Vault (`V`) / Siege → Blood Siege → Doom of Avalon (`O`).
 - **JA2-Style Display Modes, Seamless Parchment Widescreen, Gamepad & Touch:** `F10` panel; `Shift+F11` for Linear, Sharp Pixel, Integer Sharp or CRT Scanlines; `Alt+F11` for `4:3` `800x600`, `16:10` `960x600` or `16:9` `1064x600`; `F11`/`Alt+Enter` fullscreen; `Ctrl+F11` stretch; `N` minimap. SDL2 controller bindings: Left Stick/D-Pad, Right Stick, A/B/X/Y, LT+A/B/X/Y, LB swap, RB/RT cast, Start pause, LB+Start display, Back inventory, LB+Back mods, L3 stats and R3 minimap. Touch supports tap, long-press, pan and pinch.
+- **Original-Style 4:3 Citadel Parchment Borders & Pillarbox Touchscreen Controls:** Centered 800x600 4:3 presentation framed inside 1064x600 with 132px bottombar.bmp parchment side panels, checkered trims, and engraved sepia plaques (Decorative Folio mode for mouse/gamepad/menus, full Compass Rose thumbstick + quick-cast/combat/action bezel for touch), toggled via F10 Display (4:3 Borders), --borders / --no-borders, --touch-overlay on|off|auto, or SOA_BORDERS. Widescreen 16:10 (960x600) and 16:9 (1064x600) stay completely border-free.
 - **Pure-C11 SDL2 Setup Wizard (`avalon-setup-gui`) & Offline `.run` / `.tar.gz` Installers:** `--cli` supports `--gog-installer`, `--original`, `--data-dir`, `--mods-dir`, `--lang`, `--ruleset`, `--visual`, `--aspect`, `--fullscreen`, `--no-launcher`, `--game-dir`, `--cover-overwrite` and `--force`.
-- **3-Round Win32 VM Parity & Platform Status:** Single-player RPG; Linux `x86_64` built, tested (`make test-all`) and isolated `.run --cli` E2E verified; Linux `ARM64 / Khadas VIM1S` cross-built and `qemu-aarch64` verified (physical VIM1S / MSI Claw thermal soak pending). Windows `x64` and macOS `arm64` are not shipped in `v1.0.0`.
+- **3-Round Win32 VM Parity & Platform Status:** Single-player RPG; Linux `x86_64` built, tested (`make test-all`) and isolated `.run --cli` E2E verified; Linux `ARM64 / Khadas VIM1S` cross-built and `qemu-aarch64` verified following Round 1–2 bug-hunt fixes, Round 2 `NO_BUGS_FOUND` audit, and 8-mod ASan + QEMU ARM64 sweep. Windows `x64` and macOS `arm64` are not shipped in `v1.0.1`.
 
 ## Quick Start (.run Setup Wizard)
 ```sh
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.0-linux-x86_64.run &&
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.0-SHA256SUMS-x86_64.txt &&
-grep '  avalon-native-port-1.0.0-linux-x86_64\.run$' avalon-native-port-1.0.0-SHA256SUMS-x86_64.txt | sha256sum -c - &&
-chmod +x avalon-native-port-1.0.0-linux-x86_64.run &&
-./avalon-native-port-1.0.0-linux-x86_64.run
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.1-linux-x86_64.run &&
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.1-SHA256SUMS-x86_64.txt &&
+grep '  avalon-native-port-1.0.1-linux-x86_64\.run$' avalon-native-port-1.0.1-SHA256SUMS-x86_64.txt | sha256sum -c - &&
+chmod +x avalon-native-port-1.0.1-linux-x86_64.run &&
+./avalon-native-port-1.0.1-linux-x86_64.run
 ```
 
 ## Build from source
@@ -82,6 +85,9 @@ The runtime accepts these exact options from `src/c/main.c`:
 | `--aspect` | `4:3`, `16:10`, or `16:9` |
 | `--fullscreen`, `--windowed` | fullscreen selection |
 | `--stretch`, `--no-stretch` | stretch selection |
+| `--borders` | enable 4:3 Citadel parchment borders (default in 4:3 non-stretch) |
+| `--no-borders` | disable 4:3 Citadel parchment borders |
+| `--touch-overlay` | touch control mode: on, off, or auto |
 | `--minimap` | enable minimap |
 | `--no-auto-pickup` | disable automatic pickup |
 | `--save-dir` | save/configuration directory |
@@ -101,7 +107,7 @@ Use `Space` to pause, `5–8`/`Q` to quick-cast, `W` to swap weapons, `K` for br
 
 ## Credits
 
-See [CREDITS.md](CREDITS.md) and [THIRD_PARTY.md](THIRD_PARTY.md): Digital Tome; [SNEG-DEV/siege-of-avalon](https://github.com/SNEG-DEV/siege-of-avalon) (LGPL-2.1); [SteveNew/Siege-of-Avalon-Open-Source](https://github.com/SteveNew/Siege-of-Avalon-Open-Source) (LGPL-2.1); SoAmigos.de authors; David Reid (`miniaudio.h` / `dr_mp3.h`); and Good Old Games Dev / Hedgehog Studios.
+See [CREDITS.md](CREDITS.md) for the full verbatim roster and [THIRD_PARTY.md](THIRD_PARTY.md): Digital Tome (R. Van Collins, Steven Davis, Bradley W. Lewis, Allen Halsted & original 2000–2001 team); Steffen Nyeland (`SteveNew/Siege-of-Avalon-Open-Source`, LGPL-2.1); SNEG (`SNEG-DEV/siege-of-avalon`, LGPL-2.1); General Arcade (Anthology refactor & QA team); Techland (Polish localization) & Snowball (Russian localization); Josef Rauch (`Rucksacksepp`) & all SoAmigos.de Anthology contributors, Falker, musicians, and Czech/Spanish/Russian translators; David Reid (`miniaudio.h` / `dr_mp3.h`); and Good Old Games Dev / Hedgehog Studios (Michael König-Weichhardt, `GPL-3.0-or-later`).
 
 ## License
 

@@ -24,6 +24,7 @@ typedef enum SoaInputSource : uint8_t {
 typedef struct SoaDisplayConfig {
     uint8_t visual_mode;
     uint8_t aspect_mode;
+    bool borders_43;
     bool stretch;
     bool fullscreen;
     uint8_t touch_overlay;
@@ -71,6 +72,7 @@ typedef struct SoaSdlPlatform {
 } SoaSdlPlatform;
 
 int32_t soa_aspect_width(uint8_t aspect_mode);
+int32_t soa_display_canvas_width(const SoaDisplayConfig *cfg);
 void soa_display_cfg_defaults(SoaDisplayConfig *cfg);
 bool soa_display_cfg_load(const char *save_dir, SoaDisplayConfig *cfg);
 bool soa_display_cfg_save(const char *save_dir, const SoaDisplayConfig *cfg);

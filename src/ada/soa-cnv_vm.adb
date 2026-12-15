@@ -322,9 +322,8 @@ package body SoA.Cnv_VM is
          if Inst_Ok and then Ins.Op = Op_Rsp_Begin and then Start_K + 1 < Node.Instr_Count then
             for K in Start_K + 1 .. Node.Instr_Count - 1 loop
                Read_Cnv_Instr (Base, Size, VM.Entry_Rec, Node.Instr_Start + K, Ins, Inst_Ok);
-               exit when not Inst_Ok or else Ins.Op = Op_Rsp_Begin;
+               exit when not Inst_Ok or else Ins.Op = Op_Rsp_Begin or else Ins.Op = Op_Rsp_Next_Node;
                Run_Script_Op (VM, Ins);
-               exit when Ins.Op = Op_Rsp_Next_Node;
             end loop;
          end if;
       end if;

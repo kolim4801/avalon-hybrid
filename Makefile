@@ -37,7 +37,7 @@ CORE_C_PHASE1 := src/c/pak_mmap.c src/c/pox_blit.c src/c/platform_soc2d.c \
 RUNTIME_C_SRCS := $(CORE_C_PHASE1) src/c/platform_kms.c src/c/platform_sdl.c \
                   src/c/input_touch.c \
                   src/c/audio_alsa_dma.c src/c/audio_stream.c \
-                  src/c/lvl_render.c src/c/ui_panels.c src/c/ui_overlays.c src/c/bmp_font.c
+                  src/c/lvl_render.c src/c/ui_panels.c src/c/ui_overlays.c src/c/ui_borders.c src/c/bmp_font.c
 
 .PHONY: all debug release ada-aarch64 release-aarch64 shaders soa-pack release-tools release-tools-aarch64 test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-all clean pack-real-mods test-real-mods
 
@@ -82,11 +82,11 @@ build/aarch64/soa-pack: $(PACK_SRCS)
 
 build/release/avalon-setup-gui: packaging/linux/avalon_setup_gui.c
 	@mkdir -p build/release
-	$(CC) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.0\" $(SDL2_CFLAGS) $< $(SDL2_LIBS) -lpthread $(LDFLAGS_REL) -o $@
+	$(CC) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.1\" $(SDL2_CFLAGS) $< $(SDL2_LIBS) -lpthread $(LDFLAGS_REL) -o $@
 
 build/aarch64/avalon-setup-gui: packaging/linux/avalon_setup_gui.c
 	@mkdir -p build/aarch64
-	$(CC_AARCH64) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.0\" $(SDL2_AARCH64_CFLAGS) $< -L/usr/lib/aarch64-linux-gnu $(SDL2_AARCH64_LIBS) -lpthread $(LDFLAGS_REL) -o $@
+	$(CC_AARCH64) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.1\" $(SDL2_AARCH64_CFLAGS) $< -L/usr/lib/aarch64-linux-gnu $(SDL2_AARCH64_LIBS) -lpthread $(LDFLAGS_REL) -o $@
 
 release-tools: soa-pack build/release/avalon-setup-gui
 
