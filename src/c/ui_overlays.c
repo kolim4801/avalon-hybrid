@@ -49,7 +49,7 @@ static void blit_inv_icon_centered(
     const SoaPakMapping *pak, const char *asset_name,
     int32_t cx, int32_t cy, uint16_t tint_rgb565,
     uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h,
-    int32_t vp_w, int32_t vp_h)
+    int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1)
 {
     if (!pak || !asset_name) return;
     uint32_t aid = soa_pak_find_asset_by_name(pak, asset_name);
@@ -63,29 +63,56 @@ static void blit_inv_icon_centered(
     const SoaPoxFrameHeader *fh = (const SoaPoxFrameHeader *)(data + hdr->frames_off);
     int16_t sx = (int16_t)(cx - fh->adj_x - (int32_t)fh->width / 2);
     int16_t sy = (int16_t)(cy - fh->adj_y - (int32_t)fh->height / 2);
+    if (clip_x0 < 0) clip_x0 = 0;
+    if (clip_y0 < 0) clip_y0 = 0;
+    if (clip_x1 > fb_w) clip_x1 = fb_w;
+    if (clip_y1 > fb_h) clip_y1 = fb_h;
+    if (clip_x1 < clip_x0) clip_x1 = clip_x0;
+    if (clip_y1 < clip_y0) clip_y1 = clip_y0;
     soa_pox_blit_frame(pak, aid, 0u, sx, sy, tint_rgb565, SOA_BLEND_OPAQUE,
-                       fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h, NULL);
+                       fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, NULL);
 }
 
-static void txt(uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t y, const char *s, uint16_t fg) {
-    soa_sdl_draw_utf8(fb, w, h, x, y, s, fg, 0x1082);
+static void blit_pox_id_centered(const SoaPakMapping *pak, uint32_t aid, int32_t cx, int32_t cy, uint16_t tint_rgb565, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1) {
+    if (aid == SOA_INVALID_ASSET_ID) aid = soa_pak_find_asset_by_name(pak, "artlib/resources/spriteobject/items/smallsack.pox");
+    if (aid == SOA_INVALID_ASSET_ID) return;
+    uint32_t sz = 0;
+    const uint8_t *data = soa_pak_asset_ptr(pak, aid, &sz);
+    if (!data || sz < sizeof(SoaPoxHeader)) return;
+    const SoaPoxHeader *hdr = (const SoaPoxHeader *)data;
+    if (hdr->magic != 0x31584F50u || hdr->frame_count == 0 || (uint64_t)hdr->frames_off + sizeof(SoaPoxFrameHeader) > sz) return;
+    const SoaPoxFrameHeader *fh = (const SoaPoxFrameHeader *)(data + hdr->frames_off);
+    int16_t sx = (int16_t)(cx - fh->adj_x - (int32_t)fh->width / 2);
+    int16_t sy = (int16_t)(cy - fh->adj_y - (int32_t)fh->height / 2);
+    if (clip_x0 < 0) clip_x0 = 0;
+    if (clip_y0 < 0) clip_y0 = 0;
+    if (clip_x1 > fb_w) clip_x1 = fb_w;
+    if (clip_y1 > fb_h) clip_y1 = fb_h;
+    if (clip_x1 < clip_x0) clip_x1 = clip_x0;
+    if (clip_y1 < clip_y0) clip_y1 = clip_y0;
+    soa_pox_blit_frame(pak, aid, 0u, sx, sy, tint_rgb565, SOA_BLEND_OPAQUE, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, NULL);
 }
 
-static void draw_action_rows(
-    uint16_t *fb,
-    int32_t w,
-    int32_t h,
-    int32_t vp_w,
-    uint8_t lang,
-    const char *const *rows_en,
-    const char *const *rows_de,
-    int32_t count)
-{
+static void ptxt(uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t y, const char *s, uint16_t fg, uint16_t bg) {
+    soa_sdl_draw_utf8(fb, w, h, x, y, s, fg, bg);
+}
+
+static void draw_parchment_panel(const SoaPakMapping *pak, const SoaCoreState *st, uint16_t *fb, int32_t fb_w, int32_t fb_h, int32_t vp_w, int32_t vp_h, const char *title_en, const char *title_de) {
+    (void)pak;
+    soa_draw_box_border_rgb565(fb, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0xDED4u, 0x4184u);
+    soa_draw_box_border_rgb565(fb, fb_w, fb_h, 28, 28, vp_w - 56, vp_h - 56, 0xDED4u, 0x9B87u);
+    if (vp_w > 60 && vp_h > 60) {
+        soa_fill_rect_rgb565(fb, fb_w, fb_h, 30, 30, vp_w - 60, 28, 0x4184u);
+    }
+    ptxt(fb, fb_w, fb_h, 40, 36, (st->lang == 1 ? title_de : title_en), 0xFEA0u, 0x4184u);
+}
+
+static void draw_parchment_rows(uint16_t *fb, int32_t w, int32_t h, int32_t vp_w, uint8_t lang, const char *const *rows_en, const char *const *rows_de, int32_t count) {
     const char *const *rows = (lang == 1) ? rows_de : rows_en;
     for (int32_t i = 0; i < count; ++i) {
         int32_t ry = 140 + i * 30;
-        soa_draw_box_border_rgb565(fb, w, h, 40, ry, vp_w - 80, 24, 0x2104, 0x7BEF);
-        soa_sdl_draw_utf8(fb, w, h, 48, ry + 4, rows[i], 0xFFFF, 0x2104);
+        soa_draw_box_border_rgb565(fb, w, h, 40, ry, vp_w - 80, 24, 0xCE31u, 0x5A26u);
+        ptxt(fb, w, h, 48, ry + 4, rows[i], 0x2923u, 0xCE31u);
     }
 }
 
@@ -100,7 +127,8 @@ static int32_t legacy_ui_fallback_colorkey(const char *lower_name) {
     if (strcmp(lower_name, "inventory.bmp") == 0 ||
         strcmp(lower_name, "statistics.bmp") == 0 ||
         strcmp(lower_name, "merchant.bmp") == 0 ||
-        strcmp(lower_name, "npc.bmp") == 0) {
+        strcmp(lower_name, "npc.bmp") == 0 ||
+        strcmp(lower_name, "obinvcharactertoobjectinventory.bmp") == 0) {
         return 0x07FF;
     }
     return -1;
@@ -215,54 +243,90 @@ void soa_ui_render_panel_overlay(
 
         case SOA_PANEL_INVENTORY: {
             soa_ui_draw_bmp_bilingual(pak, st->lang, "inventory.bmp", pan_x, 0, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-
             snprintf(line, sizeof(line), de ? "%u Kronen" : "%u Crowns", (unsigned)st->crowns);
-            soa_bmp_font_set_alpha(220);
-            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_INV, pan_x + 176, 8, line, 0xFFFF,
-                              fb_rgb565, fb_w, fb_h, pan_x, 0, vp_w, vp_h);
+            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_INV, pan_x + 176, 8, line, 0xFFFF, fb_rgb565, fb_w, fb_h, pan_x, 0, vp_w, vp_h);
 
-            const bool armed = st->combat_on != 0 || st->weapon_swapped;
-            const char *chest = (st->hero_class == 0 && armed)
-                ? "artlib/resources/engine/inventoryimages/breastplate1.pox"
-                : "artlib/resources/engine/inventoryimages/tunicblue.pox";
-            const char *weapon = st->weapon_swapped
-                ? "artlib/resources/engine/inventoryimages/huntingbow.pox"
-                : "artlib/resources/engine/inventoryimages/bastardsword.pox";
-            blit_inv_icon_centered(pak, chest, pan_x + 298, 266, 0xFFFF,
-                                   fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-            blit_inv_icon_centered(pak, "artlib/resources/engine/inventoryimages/bluepants.pox",
-                                   pan_x + 383, 373, 0xFFFF, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-            const char *boots = "artlib/resources/engine/inventoryimages/lowleatherboots.pox";
-            if (soa_pak_find_asset_by_name(pak, boots) == SOA_INVALID_ASSET_ID)
-                boots = "artlib/resources/engine/inventoryimages/leatherboots.pox";
-            blit_inv_icon_centered(pak, boots, pan_x + 449, 375, 0xFFFF,
-                                   fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-            if (!armed) {
-                const char *misc = "artlib/resources/engine/inventoryimages/scroll.pox";
-                if (soa_pak_find_asset_by_name(pak, misc) == SOA_INVALID_ASSET_ID)
-                    misc = "artlib/resources/engine/inventoryimages/dagger.pox";
-                blit_inv_icon_centered(pak, misc,
-                                       pan_x + 321, 138, 0xFFFF, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-            } else {
-                blit_inv_icon_centered(pak, weapon, pan_x + 379, 215, 0xFFFF,
-                                       fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-                if (st->hero_class == 0 && !st->weapon_swapped) {
-                    blit_inv_icon_centered(pak, "artlib/resources/engine/inventoryimages/kshieldavalon.pox",
-                                           pan_x + 520, 215, 0xFFFF, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-                }
+            static const int32_t slot_xy[17][2] = {{298,272},{602,272},{298,200},{347,111},{324,144},{364,144},{392,384},{518,384},{449,384},{552,144},{588,326},{602,114},{602,200},{449,48},{449,48},{378,222},{520,206}};
+            SoaItemSnap eq[17], bp[120], gr[6];
+            soa_core_get_equip_items(eq);
+            uint32_t bp_c = soa_core_get_backpack_items(bp, 120);
+            uint32_t gr_c = soa_core_get_ground_items(gr, 6);
+            const SoaItemSnap *hover_snap = NULL;
+            
+            for(uint32_t i=0; i<17u; ++i) if(eq[i].flags & 1u) {
+                int32_t sx = pan_x + slot_xy[i][0], sy = slot_xy[i][1];
+                blit_pox_id_centered(pak, eq[i].inv_pox_asset_id, sx, sy, eq[i].tint_rgb565, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+                if ((ui->mouse_x - sx < 0 ? sx - ui->mouse_x : ui->mouse_x - sx) <= 20 && (ui->mouse_y - sy < 0 ? sy - ui->mouse_y : ui->mouse_y - sy) <= 22) hover_snap = &eq[i];
+            }
+            for(uint32_t i=0; i<bp_c; ++i) {
+                int32_t bx = pan_x + 21 + bp[i].slot_or_x * 18, by = 57 + bp[i].grid_y * 26;
+                int32_t bw = (int32_t)(bp[i].inv_w ? bp[i].inv_w : 1u) * 18, bh = (int32_t)(bp[i].inv_h ? bp[i].inv_h : 1u) * 26;
+                blit_pox_id_centered(pak, bp[i].inv_pox_asset_id, bx + bw / 2, by + bh / 2, bp[i].tint_rgb565, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+                if (ui->mouse_x >= bx && ui->mouse_x < bx + bw && ui->mouse_y >= by && ui->mouse_y < by + bh) hover_snap = &bp[i];
+            }
+            for(uint32_t i=0; i<gr_c; ++i) {
+                int32_t gx = pan_x + 230 + i * 44, gy = 392;
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, gx, gy, 38, 38, 0xDED4u, 0x5A26u);
+                blit_pox_id_centered(pak, gr[i].inv_pox_asset_id, gx + 19, gy + 19, gr[i].tint_rgb565, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+                if (ui->mouse_x >= gx && ui->mouse_x <= gx + 38 && ui->mouse_y >= gy && ui->mouse_y <= gy + 38) hover_snap = &gr[i];
+            }
+            
+            if (hover_snap) {
+                uint32_t nlen = 0;
+                const char *name = soa_pak_string_ptr(pak, hover_snap->name_str_id, de ? SOA_LANG_DE : SOA_LANG_EN, &nlen);
+                char nbuf[36]; snprintf(nbuf, sizeof(nbuf), "%.*s", (int)(nlen > 30u ? 30u : nlen), name ? name : "Unknown");
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, pan_x + 24, 396, 198, 44, 0xDED4u, 0x2923u);
+                ptxt(fb_rgb565, fb_w, fb_h, pan_x + 30, 405, nbuf, 0x2923u, 0xDED4u);
             }
             if (st->ruleset != 0) {
-                snprintf(line, sizeof(line), "[W] %s | IAS %d | FHR %d", de ? "Wechseln" : "Swap",
-                         st->atk_rec, st->hit_rec);
-                soa_bmp_font_set_alpha(190);
-                soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 24, 436, line, 0xFFFF,
-                                  fb_rgb565, fb_w, fb_h, pan_x + 24, 436, pan_x + 510, vp_h);
+                snprintf(line, sizeof(line), "[W] IAS %d | FHR %d", st->atk_rec, st->hit_rec);
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, pan_x + 21, 430, 198, 22, 0xDED4u, 0x5A26u);
+                ptxt(fb_rgb565, fb_w, fb_h, pan_x + 27, 433, line, 0x2923u, 0xDED4u);
             }
-            if (ui->mouse_x >= pan_x + 530 && ui->mouse_x <= pan_x + 665 &&
-                ui->mouse_y >= 415 && ui->mouse_y <= 475)
-                soa_ui_draw_bmp_bilingual(pak, st->lang, "invbacktogame.bmp", pan_x + 595, 416,
-                                          fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-            soa_bmp_font_set_alpha(255);
+            if (ui->mouse_x >= pan_x + 530 && ui->mouse_x <= pan_x + 665 && ui->mouse_y >= 415 && ui->mouse_y <= 475)
+                soa_ui_draw_bmp_bilingual(pak, st->lang, "invbacktogame.bmp", pan_x + 595, 416, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+            break;
+        }
+
+        case SOA_PANEL_CONTAINER: {
+            if (!soa_ui_draw_bmp_bilingual(pak, st->lang, "obinvcharactertoobjectinventory.bmp", pan_x, 0, fb_rgb565, fb_w, fb_h, vp_w, vp_h))
+                soa_ui_draw_bmp_bilingual(pak, st->lang, "inventory.bmp", pan_x, 0, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+            
+            SoaItemSnap bp[120];
+            uint32_t bp_c = soa_core_get_backpack_items(bp, 120);
+            for(uint32_t i=0; i<bp_c; ++i) {
+                int32_t bx = pan_x + 21 + bp[i].slot_or_x * 18, by = 57 + bp[i].grid_y * 26;
+                int32_t bw = (int32_t)(bp[i].inv_w ? bp[i].inv_w : 1u) * 18, bh = (int32_t)(bp[i].inv_h ? bp[i].inv_h : 1u) * 26;
+                blit_pox_id_centered(pak, bp[i].inv_pox_asset_id, bx + bw / 2, by + bh / 2, bp[i].tint_rgb565, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            }
+            
+            SoaItemSnap citems[12];
+            uint32_t c_cnt = soa_core_get_container_items(citems, 12);
+            ptxt(fb_rgb565, fb_w, fb_h, pan_x + 405, 48, de ? "Truhe / Behaelter" : "Container Loot", 0xFFE0u, 0x4184u);
+            
+            const SoaItemSnap *hover_snap = NULL;
+            for(uint32_t i=0; i<c_cnt; ++i) {
+                int32_t cx = pan_x + 405 + (int32_t)(i % 4u) * 52;
+                int32_t cy = 88 + (int32_t)(i / 4u) * 58;
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, cx, cy, 46, 52, 0xDED4u, 0x5A26u);
+                blit_pox_id_centered(pak, citems[i].inv_pox_asset_id, cx + 23, cy + 26, citems[i].tint_rgb565, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+                if (ui->mouse_x >= cx && ui->mouse_x < cx + 46 && ui->mouse_y >= cy && ui->mouse_y < cy + 52) hover_snap = &citems[i];
+            }
+            
+            if (hover_snap) {
+                uint32_t nlen = 0;
+                const char *name = soa_pak_string_ptr(pak, hover_snap->name_str_id, de ? SOA_LANG_DE : SOA_LANG_EN, &nlen);
+                char nbuf[36]; snprintf(nbuf, sizeof(nbuf), "%.*s", (int)(nlen > 30u ? 30u : nlen), name ? name : "Unknown");
+                ptxt(fb_rgb565, fb_w, fb_h, pan_x + 405, 380, nbuf, 0x2923u, 0xDED4u);
+            }
+            
+            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, pan_x + 405, 340, 175, 28, 0xDED4u, 0x5A26u);
+            ptxt(fb_rgb565, fb_w, fb_h, pan_x + 410, 348, de ? "Alles nehmen" : "Take All", 0x2923u, 0xDED4u);
+            
+            if (ui->mouse_x >= pan_x + 530 && ui->mouse_x <= pan_x + 665 && ui->mouse_y >= 415 && ui->mouse_y <= 475) {
+                if (!soa_ui_draw_bmp_bilingual(pak, st->lang, "obinvbacktogame.bmp", pan_x + 595, 416, fb_rgb565, fb_w, fb_h, vp_w, vp_h))
+                    soa_ui_draw_bmp_bilingual(pak, st->lang, "invbacktogame.bmp", pan_x + 595, 416, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+            }
             break;
         }
 
@@ -347,16 +411,13 @@ void soa_ui_render_panel_overlay(
         }
 
         case SOA_PANEL_RELIQUARY: {
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0x1082, 0xBDF7);
-            txt(fb_rgb565, fb_w, fb_h, 40, 36,
-                de ? "6x4 Reliquienschrein" : "6x4 Reliquary Charm Pouch", 0xFFE0);
-
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h,
+                                 "6x4 Reliquary Charm Pouch", "6x4 Reliquienschrein");
             snprintf(line, sizeof(line),
-                de ? "Aktive Talismane: %u / 24 (1x1 Siegel, 1x2 Relikte, 1x3 Kriegsstandarte)"
+                de ? "Aktive Talismane: %u / 24 (1x1 Siegel, 1x2 Relikte, 1x3 Standarte)"
                    : "Active Charms: %u / 24 (1x1 Signets, 1x2 Relics, 1x3 Standards)",
                 (unsigned)st->reliquary_count);
-            txt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0xFFFF);
-
+            ptxt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0x2923u, 0xDED4u);
             static const char *const rows_en[4] = {
                 "[1] Toggle 1x1 Crimson Signet (+STR / +ATK)",
                 "[2] Toggle 1x2 Astral Relic (+MYST / Cast Breakpoint)",
@@ -369,34 +430,35 @@ void soa_ui_render_panel_overlay(
                 "[3] 1x3 Kriegsstandarte umschalten (+DEF / Erholung)",
                 "[4] Alle Reliquienschrein-Talismane einstimmen"
             };
-            draw_action_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 4);
-
+            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 4);
             for (int32_t r = 0; r < 4; ++r) {
                 for (int32_t c = 0; c < 6; ++c) {
                     uint32_t idx = (uint32_t)(r * 6 + c);
+                    int32_t cx = 48 + c * 60, cy = 272 + r * 42;
                     bool active = idx < st->reliquary_count;
-                    uint16_t fill = active ? ((idx & 1u) ? 0x3B00 : 0x5280) : 0x18C3;
-                    uint16_t border = active ? 0xFFE0 : 0x7BEF;
-                    int32_t cx = 48 + c * 42;
-                    int32_t cy = 284 + r * 28;
-                    soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, cx, cy, 36, 22, fill, border);
+                    soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, cx, cy, 56, 38,
+                        active ? 0xEF16u : 0xCE31u, active ? 0x5A26u : 0x9B87u);
+                    if (active) {
+                        const char *cpox = (idx % 2u == 0u)
+                            ? "artlib/resources/engine/inventoryimages/scroll.pox"
+                            : "artlib/resources/spriteobject/items/smallsack.pox";
+                        blit_inv_icon_centered(pak, cpox, cx + 28, cy + 19, 0xFFFFu,
+                                               fb_rgb565, fb_w, fb_h, cx + 2, cy + 2, cx + 54, cy + 36);
+                    }
                 }
             }
             break;
         }
 
         case SOA_PANEL_CRUCIBLE: {
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0x1082, 0xBDF7);
-            txt(fb_rgb565, fb_w, fb_h, 40, 36,
-                de ? "Eleraths Alchemie-Tiegel & Eidworte" : "Elerath Crucible & Oathwords", 0xFFE0);
-
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h,
+                                 "Elerath Crucible & Oathwords", "Eleraths Alchemie-Tiegel & Eidworte");
             snprintf(line, sizeof(line),
                 de ? "Trophäen: %u | Runen: %u | Eidwort-ID: %u | Sockel: %u"
                    : "Trophies: %u | Runes: %u | Oathword ID: %u | Sockets: %u",
                 (unsigned)st->trophies, (unsigned)st->runes_total,
                 (unsigned)st->oathword_id, (unsigned)st->oath_sockets);
-            txt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0xFFFF);
-
+            ptxt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0x2923u, 0xDED4u);
             static const char *const rows_en[5] = {
                 "[1] Upgrade 3 Runes",
                 "[2] Punch Socket in Rare",
@@ -411,21 +473,25 @@ void soa_ui_render_panel_overlay(
                 "[4] Mystik-Rüstung schmieden",
                 "[5] Eidwort schmieden (Schattenmantel / Flammendornen)"
             };
-            draw_action_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 5);
+            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 5);
+            SoaItemSnap bp[4];
+            uint32_t bpc = soa_core_get_backpack_items(bp, 4);
+            if (bpc > 0u) {
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 48, 305, 108, 76, 0xCE31u, 0x5A26u);
+                blit_pox_id_centered(pak, bp[0].inv_pox_asset_id, 48 + 54, 305 + 38,
+                                     bp[0].tint_rgb565, fb_rgb565, fb_w, fb_h, 49, 305 + 1, 155, 305 + 75);
+            }
             break;
         }
 
         case SOA_PANEL_VAULT: {
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0x1082, 0xBDF7);
-            txt(fb_rgb565, fb_w, fb_h, 40, 36,
-                de ? "1.000-Platz Zitadellen-Truhe" : "1,000-Slot Shared Citadel Vault", 0xFFE0);
-
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h,
+                                 "1,000-Slot Shared Citadel Vault", "1.000-Platz Zitadellen-Truhe");
             snprintf(line, sizeof(line),
                 de ? "Belegt: %u / 1000 Plätze | Rucksack: %u | avalon_vault.bin persistent"
                    : "Used: %u / 1000 Slots | Backpack: %u | avalon_vault.bin persistent",
                 (unsigned)st->vault_used_count, (unsigned)st->backpack_count);
-            txt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0xFFFF);
-
+            ptxt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0x2923u, 0xDED4u);
             static const char *const rows_en[2] = {
                 "[1] Deposit First Item / Erstes Item einlagern",
                 "[2] Withdraw Last Item / Letztes Item entnehmen"
@@ -434,43 +500,58 @@ void soa_ui_render_panel_overlay(
                 "[1] Erstes Item einlagern / Deposit First Item",
                 "[2] Letztes Item entnehmen / Withdraw Last Item"
             };
-            draw_action_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 2);
+            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 2);
+            SoaItemSnap bp[4];
+            uint32_t bpc = soa_core_get_backpack_items(bp, 4);
+            if (bpc > 0u) {
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 48, 220, 108, 76, 0xCE31u, 0x5A26u);
+                blit_pox_id_centered(pak, bp[0].inv_pox_asset_id, 48 + 54, 220 + 38,
+                                     bp[0].tint_rgb565, fb_rgb565, fb_w, fb_h, 49, 220 + 1, 155, 220 + 75);
+            }
             break;
         }
 
         case SOA_PANEL_GAMBLE: {
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0x1082, 0xBDF7);
-            txt(fb_rgb565, fb_w, fb_h, 40, 36,
-                de ? "Schwarzmarkt-Beute" : "Black-Market Spoils", 0xFFE0);
-
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h,
+                                 "Black-Market Spoils", "Schwarzmarkt-Beute");
             snprintf(line, sizeof(line),
-                de ? "Kronen: %u | Letztes Item: #%u (%s) | RGB565: 0x%04X"
-                   : "Crowns: %u | Last Roll: #%u (%s) | RGB565: 0x%04X",
+                de ? "Kronen: %u | Gezogene Beute: %s"
+                   : "Crowns: %u | Rolled Spoils: %s",
                 (unsigned)st->crowns,
-                (unsigned)ui->last_gamble_base_id,
-                rarity_name_for(ui->last_gamble_rarity, st->lang),
-                (unsigned)ui->last_gamble_tint);
-            txt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0xFFFF);
-
+                rarity_name_for(ui->last_gamble_rarity, st->lang));
+            ptxt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0x2923u, 0xDED4u);
             static const char *const rows_en[1] = {
                 "[1/Enter] Gamble Spoils (-25 Crowns) / Beute würfeln"
             };
             static const char *const rows_de[1] = {
                 "[1/Enter] Beute würfeln (-25 Kronen) / Gamble Spoils"
             };
-            draw_action_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 1);
+            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 1);
 
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 48, 200, 64, 32, ui->last_gamble_tint, 0xFFFF);
-            txt(fb_rgb565, fb_w, fb_h, 124, 208,
-                de ? "RGB565 Farb-Vorschau" : "RGB565 Tint Swatch", 0xC618);
+            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 48, 188, 84, 172, 0xCE31u, 0x5A26u);
+            const SoaItemRecord *ir = ui->last_gamble_base_id ? soa_pak_get_item_record(pak, ui->last_gamble_base_id) : NULL;
+            uint32_t gaid = (ir && ir->inv_pox_asset_id != SOA_INVALID_ASSET_ID) ? ir->inv_pox_asset_id : SOA_INVALID_ASSET_ID;
+            uint16_t gtint = ui->last_gamble_tint ? ui->last_gamble_tint : 0xFFFFu;
+            blit_pox_id_centered(pak, gaid, 48 + 42, 188 + 86, gtint, fb_rgb565, fb_w, fb_h, 49, 189, 131, 359);
+
+            uint32_t nlen = 0;
+            const char *name = ir ? soa_pak_string_ptr(pak, ir->name_str_id, de ? SOA_LANG_DE : SOA_LANG_EN, &nlen) : NULL;
+            const char *fallback = de ? "Unbekannte Beute" : "Mystery Spoils";
+            char nbuf[36];
+            if (name && nlen > 0u) {
+                snprintf(nbuf, sizeof(nbuf), "%.*s", (int)(nlen > 30u ? 30u : nlen), name);
+            } else {
+                snprintf(nbuf, sizeof(nbuf), "%s", fallback);
+            }
+            ptxt(fb_rgb565, fb_w, fb_h, 148, 248, nbuf, 0x2923u, 0xDED4u);
+            ptxt(fb_rgb565, fb_w, fb_h, 148, 268, rarity_name_for(ui->last_gamble_rarity, st->lang), 0x5A26u, 0xDED4u);
             break;
         }
 
         case SOA_PANEL_MODS: {
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0x1082, 0xBDF7);
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h,
+                                 "20 Mods & Tiers 1-3 Hub", "20 Mods & Stufen 1-3");
             if (ui->mods_page != 0) {
-                txt(fb_rgb565, fb_w, fb_h, 40, 36,
-                    de ? "Fertige Anthology-Kampagnen & Storys" : "Finished Anthology Campaigns & Stories", 0xFFE0);
                 static const char *const rows_en[8] = {
                     "[1] Ch.7: Liberation of Eurale",
                     "[2] Ashes of Avalon (Ch. 1-9)",
@@ -491,17 +572,15 @@ void soa_ui_render_panel_overlay(
                     "[7] Rise of Dwarf (Zwerg)",
                     "[8] <- Zurück zum Stufen-1-3-Hub"
                 };
-                draw_action_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 8);
+                draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 8);
                 break;
             }
-            txt(fb_rgb565, fb_w, fb_h, 40, 36,
-                de ? "20 Mods & Stufen 1-3" : "20 Mods & Tiers 1-3 Hub", 0xFFE0);
 
             snprintf(line, sizeof(line),
                 "Ch %u Map %u | 20 Mods 28 Ch 6 Bridges | Trauma %u Rig %u",
                 (unsigned)st->chapter_id, (unsigned)st->cur_map_idx,
                 (unsigned)st->imprison_trauma, (unsigned)st->rig_kind);
-            txt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0xFFFF);
+            ptxt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0x2923u, 0xDED4u);
 
             static const char *const rows_en[6] = {
                 "[1] Ch.6 6ikeep01",
@@ -519,20 +598,19 @@ void soa_ui_render_panel_overlay(
                 "[5] Stufe 3 Elfen-Chronik (Tier 3 Elf Chronicle Toggle)",
                 "[6] Fertige Kampagnen (Kap.7 & 6 Storys) ->"
             };
-            draw_action_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 6);
+            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 6);
             break;
         }
 
         case SOA_PANEL_ENDGAME: {
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0x1082, 0xBDF7);
-            txt(fb_rgb565, fb_w, fb_h, 40, 36,
-                de ? "Endspiel: Überrannt & Ubers" : "Endgame: Overrun & Ubers", 0xFFE0);
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h,
+                                 "Endgame: Overrun & Ubers", "Endspiel: Überrannt & Ubers");
 
             snprintf(line, sizeof(line),
                 "Overrun:%u Sigils:%u/3 Uber:%u Diff:%u",
                 (unsigned)st->overrun_map_idx, (unsigned)st->ward_sigils,
                 (unsigned)st->active_uber, (unsigned)st->difficulty);
-            txt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0xFFFF);
+            ptxt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0x2923u, 0xDED4u);
 
             static const char *const rows_en[6] = {
                 "[1] Rotate Overrun / Überrannt wechseln",
@@ -550,14 +628,13 @@ void soa_ui_render_panel_overlay(
                 "[5] Schwierigkeit / Next Difficulty",
                 "[6] Champion Strike & Stun Buffer"
             };
-            draw_action_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 6);
+            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 6);
             break;
         }
 
         case SOA_PANEL_ESCAPE: {
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0x1082, 0xBDF7);
-            txt(fb_rgb565, fb_w, fb_h, 40, 36,
-                de ? "Spielmenü / Game Menu" : "Game Menu / Spielmenü", 0xFFE0);
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h,
+                                 "Game Menu / Spielmenü", "Spielmenü / Game Menu");
 
             static const char *const rows_en[7] = {
                 "[1/Esc] Resume / Fortsetzen",
@@ -577,18 +654,17 @@ void soa_ui_render_panel_overlay(
                 "[6] Hauptmenü / Main Menu",
                 "[7] Beenden / Quit"
             };
-            draw_action_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 7);
+            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 7);
             break;
         }
 
         case SOA_PANEL_DISPLAY: {
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0x1082, 0xBDF7);
-            txt(fb_rgb565, fb_w, fb_h, 40, 36,
-                de ? "Anzeige & Steuerung" : "Display & Controls", 0xFFE0);
-            txt(fb_rgb565, fb_w, fb_h, 40, 72,
-                de ? "Shift+F11: Filter | Alt+F11: Format" : "Shift+F11: Filter | Alt+F11: Aspect", 0xBDF7);
-            txt(fb_rgb565, fb_w, fb_h, 40, 96,
-                de ? "Ctrl+F11: Skalierung | F11: Vollbild" : "Ctrl+F11: Scaling | F11: Fullscreen", 0xBDF7);
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h,
+                                 "Display & Controls", "Anzeige & Steuerung");
+            ptxt(fb_rgb565, fb_w, fb_h, 40, 72,
+                de ? "Shift+F11: Filter | Alt+F11: Format" : "Shift+F11: Filter | Alt+F11: Aspect", 0x5A26u, 0xDED4u);
+            ptxt(fb_rgb565, fb_w, fb_h, 40, 96,
+                de ? "Ctrl+F11: Skalierung | F11: Vollbild" : "Ctrl+F11: Scaling | F11: Fullscreen", 0x5A26u, 0xDED4u);
             static const char *const labels_en[9] = {
                 "Visual Filter", "Aspect Ratio", "4:3 Borders", "Scaling Fit", "Fullscreen",
                 "Touch Controls", "Minimap (N)", "Auto-Pickup", "Close [Esc]"
@@ -621,14 +697,14 @@ void soa_ui_render_panel_overlay(
                 bool hover = ui->mouse_x >= 40 && ui->mouse_x < vp_w - 40 &&
                              ui->mouse_y >= y && ui->mouse_y < y + 24;
                 soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 40, y, vp_w - 80, 24,
-                                           0x2104, hover ? 0xFFE0 : 0x7BEF);
+                                           0xCE31u, hover ? 0xFEA0u : 0x5A26u);
                 if (i < 8) {
                     snprintf(line, sizeof(line), "[%d] %s: %s", i + 1,
                              (de ? labels_de : labels_en)[i], values[i]);
                 } else {
                     snprintf(line, sizeof(line), "[Esc] %s", (de ? labels_de : labels_en)[i]);
                 }
-                soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, 48, y + 4, line, 0xFFFF, 0x2104);
+                soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, 48, y + 4, line, 0x2923u, 0xCE31u);
             }
             break;
         }

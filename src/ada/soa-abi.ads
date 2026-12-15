@@ -12,6 +12,12 @@ package SoA.ABI is
    Lvl_Magic         : constant U32 := 16#314C_564C#; -- "LVL1"
    Pak_Flag_Bilingual : constant U32 := 1;
    Pak_Flag_Mega      : constant U32 := 2;
+   Lvl_Flag_Has_Diag_Tiles : constant U16 := 1;
+   Lvl_Flag_Mask16         : constant U16 := 2;
+   Pox_Flag_Xrayable       : constant U32 := 2;
+   Prop_Flag_Xrayable      : constant U16 := 1;
+   Prop_Flag_Door          : constant U16 := 2;
+   Prop_Flag_Door_Open     : constant U16 := 4;
 
    --  SoaInputFlags bits
    In_Mouse_L      : constant U32 := 2 ** 0;

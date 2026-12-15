@@ -7,9 +7,9 @@ package SoA.Items is
 
    Max_Level_Items   : constant := 2_048; -- 40 KB in Level_Arena
    Max_Vault_Items   : constant := 1_000; -- 20 KB in Static_Arena
-   Backpack_W        : constant := 12;
-   Backpack_H        : constant := 14;
-   Max_Backpack_Items: constant := 168;
+   Backpack_W        : constant := 10;
+   Backpack_H        : constant := 12;
+   Max_Backpack_Items: constant := 120;
    Reliquary_W       : constant := 6;
    Reliquary_H       : constant := 4;
    Max_Reliquary     : constant := 24;
@@ -51,6 +51,7 @@ package SoA.Items is
    type Equip_Items_Arr is array (Equip_Slot) of Item_Instance;
    type Equip_Present_Arr is array (Equip_Slot) of Boolean;
    type Backpack_Used_Arr is array (0 .. Max_Backpack_Items - 1) of Boolean;
+   type Bp_Coord_Arr is array (0 .. Max_Backpack_Items - 1) of U8;
    type Reliquary_Used_Arr is array (0 .. Max_Reliquary - 1) of Boolean;
    type Runes_Count_Arr is array (1 .. 24) of U16;
 
@@ -65,6 +66,8 @@ package SoA.Items is
       Backpack           : Backpack_Items_Arr;
       Backpack_Used      : Backpack_Used_Arr := (others => False);
       Bp_Grid            : Backpack_Grid := (others => (others => Invalid_Idx_U16));
+      Bp_X               : Bp_Coord_Arr := (others => 0);
+      Bp_Y               : Bp_Coord_Arr := (others => 0);
       Reliquary          : Reliquary_Items_Arr;
       Reliquary_Used     : Reliquary_Used_Arr := (others => False);
       Rel_Grid           : Reliquary_Grid := (others => (others => 255));
@@ -141,6 +144,10 @@ package SoA.Items is
       Item    : Item_Instance;
       W, H    : U16;
       Ok      : out Boolean);
+
+   procedure Remove_From_Backpack
+     (Gear    : in out Hero_Gear_State;
+      Slot    : Natural);
 
    procedure Place_In_Reliquary
      (Gear     : in out Hero_Gear_State;

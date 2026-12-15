@@ -403,6 +403,11 @@ _Static_assert(sizeof(SoaLvlHeader) == 64, "SoaLvlHeader size mismatch");
 #define SOA_LVL_FLAG_HAS_DIAG_TILES (1u << 0)
 #define SOA_BMP_MAGIC 0x31504D42u /* "BMP1" */
 #define SOA_BMP_FLAG_COLORKEY (1u << 0)
+#define SOA_LVL_FLAG_MASK16 (1u << 1)
+#define SOA_POX_FLAG_XRAYABLE (1u << 1)
+#define SOA_PROP_FLAG_XRAYABLE (1u << 0)
+#define SOA_PROP_FLAG_DOOR (1u << 1)
+#define SOA_PROP_FLAG_DOOR_OPEN (1u << 2)
 
 struct SoaLvlDiagHeader {
     int32_t start_x;

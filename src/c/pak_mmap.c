@@ -122,6 +122,13 @@ const SoaPakAssetEntry *soa_pak_assets(const SoaPakMapping *m) {
     return (const SoaPakAssetEntry *)(m->base + off);
 }
 
+const SoaItemRecord *soa_pak_get_item_record(const SoaPakMapping *m, uint16_t item_id) {
+    if (!m || !m->base) return NULL;
+    if ((uint32_t)item_id >= m->hdr.items_count) return NULL;
+    if (m->hdr.items_off + ((uint64_t)item_id + 1u) * sizeof(SoaItemRecord) > m->size) return NULL;
+    return (const SoaItemRecord *)((const uint8_t *)m->base + m->hdr.items_off + (uint64_t)item_id * sizeof(SoaItemRecord));
+}
+
 const uint8_t *soa_pak_asset_ptr(const SoaPakMapping *m, uint32_t asset_id, uint32_t *out_size) {
     if (!m || !m->base) return NULL;
     if (asset_id >= m->hdr.asset_dir_count) return NULL;

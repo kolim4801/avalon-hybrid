@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.3 — 2026-12-15
+
+### Collision, Fog of War, Interactivity & Citadel Parchment Parity
+
+- **4×4 Sub-Tile Collision & Line-of-Sight (`tools/soa_pack_lvl.c`, `src/ada/soa-pathfinding.adb`, `src/ada/soa-world.adb`):** Added per-tile 16-bit `col16` and `los16` sub-tile masks, half-tile A* + DDA pathing, closed-door & container blocking, X-Ray south-wall cutaway, and immediate wake-up on `Plan_Path` and `Interact_At`.
+- **Original 3-State Fog of War & Hero-Centered Minimap (`src/c/lvl_render.c`):** Implemented authentic unexplored (`0` black), explored (`1` dimmed), and active LOS (`2` lit) Fog of War plus a high-contrast `55×41` hero-centered minimap.
+- **Interactive Doors, Containers, `10×12` Inventory & WYSIWYG Paperdoll (`src/ada/soa-world-parity_api.adb`, `src/c/ui_overlays.c`, `src/c/ui_panels.c`):** Direct door toggling, container transfer window (`obinvcharactertoobjectinventory.bmp`), real `.pox` ground items and projectiles, starter equipment & Vitruvian Man paperdoll sync, zero RGB placeholders, and unified Citadel warm parchment styling with frame-clipped item previews across Gamble, Reliquary, Crucible, Vault, Mods, Endgame, Escape, and Display panels.
+- **Zero-Heap Release Size & Parity Tests (`avalon.gpr`, `Makefile`, `tests/test_phase7_parity.c`):** Enabled unwind-table stripping to keep x86_64 and aarch64 release binaries under `614,400` bytes and added Phase 7 parity verification (`make test-all` + `test-real-mods`).
+
 ## v1.0.2 — 2026-12-15
 
 ### Innovative Zero-Duplicate 4:3 Citadel Parchment Touch Bezel

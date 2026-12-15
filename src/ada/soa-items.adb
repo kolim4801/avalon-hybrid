@@ -209,6 +209,8 @@ package body SoA.Items is
       Gear.Using_Alt_Set      := False;
       Gear.Backpack_Used      := (others => False);
       Gear.Bp_Grid            := (others => (others => Invalid_Idx_U16));
+      Gear.Bp_X               := (others => 0);
+      Gear.Bp_Y               := (others => 0);
       Gear.Reliquary_Used     := (others => False);
       Gear.Rel_Grid           := (others => (others => 255));
       Gear.Runes_Count        := (others => 0);
@@ -268,6 +270,8 @@ package body SoA.Items is
             if Fits then
                Gear.Backpack (Slot) := Item;
                Gear.Backpack_Used (Slot) := True;
+               Gear.Bp_X (Slot) := U8 (GX);
+               Gear.Bp_Y (Slot) := U8 (GY);
                for DY in 0 .. IH - 1 loop
                   for DX in 0 .. IW - 1 loop
                      Gear.Bp_Grid (GX + DX, GY + DY) := U16 (Slot);
@@ -279,6 +283,25 @@ package body SoA.Items is
          end loop;
       end loop;
    end Add_To_Backpack;
+
+   procedure Remove_From_Backpack
+     (Gear    : in out Hero_Gear_State;
+      Slot    : Natural) is
+   begin
+      if Slot >= Max_Backpack_Items then
+         return;
+      end if;
+      Gear.Backpack_Used (Slot) := False;
+      Gear.Bp_X (Slot) := 0;
+      Gear.Bp_Y (Slot) := 0;
+      for GY in 0 .. Backpack_H - 1 loop
+         for GX in 0 .. Backpack_W - 1 loop
+            if Gear.Bp_Grid (GX, GY) = U16 (Slot) then
+               Gear.Bp_Grid (GX, GY) := Invalid_Idx_U16;
+            end if;
+         end loop;
+      end loop;
+   end Remove_From_Backpack;
 
    procedure Place_In_Reliquary
      (Gear     : in out Hero_Gear_State;

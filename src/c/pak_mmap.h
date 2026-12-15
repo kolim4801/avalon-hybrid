@@ -41,6 +41,7 @@ void soa_pak_close(SoaPakMapping *m);
 const SoaPakAssetEntry *soa_pak_assets(const SoaPakMapping *m);
 const uint8_t *soa_pak_asset_ptr(const SoaPakMapping *m, uint32_t asset_id, uint32_t *out_size);
 uint32_t soa_pak_find_asset_by_name(const SoaPakMapping *m, const char *norm_name);
+const SoaItemRecord *soa_pak_get_item_record(const SoaPakMapping *m, uint16_t item_id);
 const char *soa_pak_string_ptr(const SoaPakMapping *m, uint32_t str_id, SoaLang lang, uint32_t *out_len);
 const SoaPakMapCluster *soa_pak_find_map(const SoaPakMapping *m, uint64_t key_hash, uint32_t *out_idx);
 bool soa_pak_prefetch_range(SoaPakMapping *m, size_t byte_off, size_t byte_len);

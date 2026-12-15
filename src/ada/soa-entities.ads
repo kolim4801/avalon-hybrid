@@ -7,7 +7,7 @@ package SoA.Entities is
 
    type Entity_Kind is
      (Kind_None, Kind_Player, Kind_Companion, Kind_Enemy,
-      Kind_Npc, Kind_Chest, Kind_Projectile);
+      Kind_Npc, Kind_Chest, Kind_Item, Kind_Projectile);
 
    type Champion_Mod is
      (Champ_None, Champ_Extra_Fast, Champ_Mana_Burn,

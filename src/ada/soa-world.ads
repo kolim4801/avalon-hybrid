@@ -186,6 +186,54 @@ package SoA.World is
       Cap     : U32) return U32
      with Export => True, Convention => C, External_Name => "soa_core_get_status_msg";
 
+   procedure C_Get_Fog_Grid
+     (Out_Ptr : System.Address;
+      Out_W   : System.Address;
+      Out_H   : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_get_fog_grid";
+
+   function C_Get_Hero_Rig_Layers (Out_17 : System.Address) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_hero_rig_layers";
+
+   function C_Get_Equip_Items (Out_17 : System.Address) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_equip_items";
+
+   function C_Get_Backpack_Items (Out_Arr : System.Address; Cap : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_backpack_items";
+
+   function C_Get_Ground_Items (Out_Arr : System.Address; Cap : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_ground_items";
+
+   function C_Is_Container_Open return U8
+     with Export => True, Convention => C, External_Name => "soa_core_is_container_open";
+
+   procedure C_Close_Container
+     with Export => True, Convention => C, External_Name => "soa_core_close_container";
+
+   function C_Get_Container_Items (Out_Arr : System.Address; Cap : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_container_items";
+
+   function C_Container_Take (Slot_Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_container_take";
+
+   function C_Container_Take_All return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_container_take_all";
+
+   function C_Inv_Equip_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_inv_equip_backpack";
+
+   function C_Inv_Unequip_Slot (Equip_Slot : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_inv_unequip_slot";
+
+   function C_Inv_Drop_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_inv_drop_backpack";
+
+   function C_Pickup_Ground_Idx (Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_pickup_ground_idx";
+
+   function C_Interact_At (World_X : I32; World_Y : I32) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_interact_at";
+
    procedure C_Get_Vault_Span (Out_Ptr : System.Address; Out_Bytes : System.Address)
      with Export => True, Convention => C, External_Name => "soa_core_get_vault_span";
 

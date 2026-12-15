@@ -313,6 +313,339 @@ static bool contains_ci(const char *hay, const char *needle) {
     return false;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SOA_MAYBE_UNUSED __attribute__((unused))
+#else
+#define SOA_MAYBE_UNUSED
+#endif
+
+static SOA_MAYBE_UNUSED int32_t floor_div_i32(int32_t a, int32_t b) {
+    return (a % b < 0) ? (a / b - 1) : (a / b);
+}
+
+typedef struct {
+    const SoaFileEntry *fe;
+    int32_t frame_idx;
+    uint16_t img_w, img_h, col_radius, col_offset, col_height;
+    bool xrayable;
+    uint16_t col_masks[128];
+    uint16_t col_mask_cnt;
+    uint16_t los_masks[128];
+    uint16_t los_mask_cnt;
+} PoxGeo;
+
+typedef struct {
+    PoxGeo *entries;
+    size_t count, cap;
+} PoxGeoCache;
+
+static SOA_MAYBE_UNUSED uint16_t parse_u16_csv(const char *s, uint16_t *out, uint16_t cap) {
+    if (!s || !out || cap == 0) return 0;
+    uint16_t cnt = 0;
+    const char *p = s;
+    while (*p && cnt < cap) {
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (!*p) break;
+        int base = 10;
+        if (*p == '$') {
+            base = 16;
+            p++;
+        } else if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            base = 16;
+            p += 2;
+        }
+        char *endp = NULL;
+        unsigned long val = strtoul(p, &endp, base);
+        if (endp == p) {
+            while (*p && *p != ',') p++;
+            continue;
+        }
+        out[cnt++] = (uint16_t)(val & 0xFFFFu);
+        p = endp;
+        while (*p && *p != ',') p++;
+        if (*p == ',') p++;
+    }
+    return cnt;
+}
+
+static SOA_MAYBE_UNUSED void get_pox_geo(PoxGeoCache *cache, const SoaFileEntry *fe, int32_t frame_idx, PoxGeo *out) {
+    if (!out) return;
+    if (cache) {
+        for (size_t i = 0; i < cache->count; i++) {
+            if (cache->entries[i].fe == fe && cache->entries[i].frame_idx == frame_idx) {
+                *out = cache->entries[i];
+                return;
+            }
+        }
+    }
+
+    PoxGeo geo;
+    memset(&geo, 0, sizeof(geo));
+    geo.fe = fe;
+    geo.frame_idx = frame_idx;
+
+    if (fe && fe->abs_path) {
+        size_t fsize = 0;
+        uint8_t *bytes = soa_read_file_bytes(fe->abs_path, &fsize);
+        if (bytes) {
+            if (fsize >= 12 && memcmp(bytes, "POXA", 4) == 0) {
+                size_t ini_len = (size_t)rd_u32(bytes + 8);
+                if (ini_len > fsize - 12) ini_len = fsize - 12;
+                const char *ini = (const char *)(bytes + 12);
+                const char *end = ini + ini_len;
+                const char *p = ini;
+                char sec[64] = "";
+                char target_frame_key[32];
+                snprintf(target_frame_key, sizeof(target_frame_key), "Frame%d", (frame_idx >= 0 ? frame_idx + 1 : 1));
+
+                while (p < end) {
+                    const char *nl = memchr(p, '\n', (size_t)(end - p));
+                    size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                    const char *ls = p;
+                    p = nl ? nl + 1 : end;
+
+                    while (len > 0 && isspace((unsigned char)*ls)) { ls++; len--; }
+                    while (len > 0 && isspace((unsigned char)ls[len - 1])) { len--; }
+                    if (len == 0 || ls[0] == ';') continue;
+
+                    if (ls[0] == '[' && ls[len - 1] == ']') {
+                        size_t slen = len - 2;
+                        if (slen >= sizeof(sec)) slen = sizeof(sec) - 1;
+                        memcpy(sec, ls + 1, slen);
+                        sec[slen] = '\0';
+                        continue;
+                    }
+
+                    const char *eq = memchr(ls, '=', len);
+                    if (!eq) continue;
+                    size_t klen = (size_t)(eq - ls);
+                    while (klen > 0 && isspace((unsigned char)ls[klen - 1])) klen--;
+                    const char *vs = eq + 1;
+                    size_t vlen = (size_t)((ls + len) - vs);
+                    while (vlen > 0 && isspace((unsigned char)*vs)) { vs++; vlen--; }
+
+                    char kbuf[64];
+                    if (klen >= sizeof(kbuf)) klen = sizeof(kbuf) - 1;
+                    memcpy(kbuf, ls, klen);
+                    kbuf[klen] = '\0';
+
+                    char vbuf[2048];
+                    if (vlen >= sizeof(vbuf)) vlen = sizeof(vbuf) - 1;
+                    memcpy(vbuf, vs, vlen);
+                    vbuf[vlen] = '\0';
+
+                    if (strcasecmp(sec, "HEADER") == 0) {
+                        if (strcasecmp(kbuf, "ImageWidth") == 0) geo.img_w = (uint16_t)atoi(vbuf);
+                        else if (strcasecmp(kbuf, "ImageHeight") == 0) geo.img_h = (uint16_t)atoi(vbuf);
+                        else if (strcasecmp(kbuf, "CollisionRadius") == 0) geo.col_radius = (uint16_t)atoi(vbuf);
+                        else if (strcasecmp(kbuf, "CollisionOffset") == 0) geo.col_offset = (uint16_t)atoi(vbuf);
+                        else if (strcasecmp(kbuf, "CollisionHeight") == 0) geo.col_height = (uint16_t)atoi(vbuf);
+                        else if (strcasecmp(kbuf, "XRayable") == 0) {
+                            geo.xrayable = (vbuf[0] != '\0' && strcasecmp(vbuf, "no") != 0 &&
+                                            strcasecmp(vbuf, "false") != 0 && strcmp(vbuf, "0") != 0);
+                        } else if (strcasecmp(kbuf, "CollisionMask") == 0) {
+                            geo.col_mask_cnt = parse_u16_csv(vbuf, geo.col_masks, 128);
+                        } else if (strcasecmp(kbuf, "LineOfSightMask") == 0) {
+                            geo.los_mask_cnt = parse_u16_csv(vbuf, geo.los_masks, 128);
+                        }
+                    } else if (strcasecmp(sec, "CollisionMasks") == 0) {
+                        if (strcasecmp(kbuf, target_frame_key) == 0) {
+                            geo.col_mask_cnt = parse_u16_csv(vbuf, geo.col_masks, 128);
+                        }
+                    } else if (strcasecmp(sec, "LineOfSightMasks") == 0) {
+                        if (strcasecmp(kbuf, target_frame_key) == 0) {
+                            geo.los_mask_cnt = parse_u16_csv(vbuf, geo.los_masks, 128);
+                        }
+                    } else if (strcasecmp(sec, "XRayable") == 0) {
+                        if (strcasecmp(kbuf, target_frame_key) == 0) {
+                            geo.xrayable = (vbuf[0] != '\0' && strcasecmp(vbuf, "no") != 0 &&
+                                            strcasecmp(vbuf, "false") != 0 && strcmp(vbuf, "0") != 0);
+                        }
+                    }
+                }
+            }
+            free(bytes);
+        }
+    }
+
+    if (cache) {
+        if (cache->count == cache->cap) {
+            size_t ncap = cache->cap ? cache->cap * 2 : 64;
+            PoxGeo *nent = realloc(cache->entries, ncap * sizeof(PoxGeo));
+            if (nent) {
+                cache->entries = nent;
+                cache->cap = ncap;
+            }
+        }
+        if (cache->count < cache->cap) {
+            cache->entries[cache->count++] = geo;
+        }
+    }
+    *out = geo;
+}
+
+static SOA_MAYBE_UNUSED void stamp_pox_masks(uint16_t *col16, uint16_t *los16, int32_t w, int32_t h, int32_t x, int32_t y, const PoxGeo *geo) {
+    if (!geo || (geo->col_mask_cnt == 0 && geo->los_mask_cnt == 0)) return;
+    int32_t ax = floor_div_i32(x, 16) * 16;
+    int32_t ay = floor_div_i32(y, 8) * 8;
+    int32_t strips_tiles = ((int32_t)geo->img_w + 63) / 64;
+    if (strips_tiles < 1) strips_tiles = 1;
+    int32_t strips = strips_tiles * 4;
+    int32_t rows = ((int32_t)geo->img_h + 7) / 8;
+    for (int32_t j = 0; j < rows; j++) {
+        int32_t k_y = ay - (j + 1) * 8;
+        if (k_y < 0) continue;
+        int32_t ty = k_y / 32;
+        if (ty >= h) continue;
+        int32_t y2 = floor_div_i32(ay, 8) - j - 1;
+        for (int32_t i = 0; i < strips; i++) {
+            size_t widx = (size_t)(j >> 2) * (size_t)strips_tiles + (size_t)(i >> 2);
+            uint16_t sbit = (uint16_t)(1u << ((i & 3) + (j & 3) * 4));
+            bool has_col = widx < geo->col_mask_cnt && (geo->col_masks[widx] & sbit) != 0;
+            bool has_los = widx < geo->los_mask_cnt && (geo->los_masks[widx] & sbit) != 0;
+            if (!has_col && !has_los) continue;
+            int32_t k_x = ax + i * 16;
+            if (k_x < 0) continue;
+            int32_t tx = k_x / 64;
+            if (tx >= w) continue;
+            int32_t x2 = floor_div_i32(ax, 16) + i;
+            uint16_t dbit = (uint16_t)(1u << ((x2 & 3) + (3 - (y2 & 3)) * 4));
+            size_t cell = (size_t)ty * (size_t)w + (size_t)tx;
+            if (has_col && col16) col16[cell] |= dbit;
+            if (has_los && los16) los16[cell] |= dbit;
+        }
+    }
+}
+
+static SOA_MAYBE_UNUSED void stamp_ellipse_col(uint16_t *col16, int32_t w, int32_t h, int32_t cx, int32_t cy, int32_t rad) {
+    if (!col16 || rad <= 0 || w <= 0 || h <= 0) return;
+    int32_t ry = (rad + 1) / 2;
+    int32_t sx0 = floor_div_i32(cx - rad, 16);
+    int32_t sx1 = floor_div_i32(cx + rad, 16);
+    int32_t sy0 = floor_div_i32(cy - ry, 8);
+    int32_t sy1 = floor_div_i32(cy + ry, 8);
+    if (sx0 < 0) sx0 = 0;
+    if (sy0 < 0) sy0 = 0;
+    if (sx1 >= w * 4) sx1 = w * 4 - 1;
+    if (sy1 >= h * 4) sy1 = h * 4 - 1;
+    int64_t r2 = (int64_t)rad * (int64_t)rad;
+    for (int32_t sy = sy0; sy <= sy1; sy++) {
+        int32_t sy_px = sy * 8 + 4;
+        int64_t dy = (int64_t)(sy_px - cy);
+        for (int32_t sx = sx0; sx <= sx1; sx++) {
+            int32_t sx_px = sx * 16 + 8;
+            int64_t dx = (int64_t)(sx_px - cx);
+            if (dx * dx + 4 * dy * dy <= r2) {
+                int32_t tx = sx >> 2;
+                int32_t ty = sy >> 2;
+                uint16_t bit = (uint16_t)(1u << ((sx & 3) + (3 - (sy & 3)) * 4));
+                col16[(size_t)ty * (size_t)w + (size_t)tx] |= bit;
+            }
+        }
+    }
+}
+
+static SOA_MAYBE_UNUSED void stamp_gridspace_masks(uint16_t *col16, int32_t w, int32_t h,
+                                                   const char *list_of_tiles, const char *masks_csv,
+                                                   int16_t *min_tx, int16_t *min_ty, int16_t *max_tx, int16_t *max_ty,
+                                                   bool *has_bounds) {
+    if (!list_of_tiles || !list_of_tiles[0]) return;
+    const char *tp = list_of_tiles;
+    const char *mp = (masks_csv && masks_csv[0]) ? masks_csv : NULL;
+    while (*tp) {
+        while (*tp && !isdigit((unsigned char)*tp) && *tp != '-') tp++;
+        if (!*tp) break;
+        char *endp = NULL;
+        long px = strtol(tp, &endp, 10);
+        if (endp == tp) break;
+        tp = endp;
+        while (*tp && !isdigit((unsigned char)*tp) && *tp != '-') tp++;
+        if (!*tp) break;
+        long py = strtol(tp, &endp, 10);
+        if (endp == tp) break;
+        tp = endp;
+
+        uint16_t mask = 0;
+        if (mp) {
+            while (*mp && (isspace((unsigned char)*mp) || *mp == ',')) mp++;
+            if (*mp) {
+                int base = 10;
+                if (*mp == '$') {
+                    base = 16;
+                    mp++;
+                } else if (mp[0] == '0' && (mp[1] == 'x' || mp[1] == 'X')) {
+                    base = 16;
+                    mp += 2;
+                }
+                char *mend = NULL;
+                unsigned long mval = strtoul(mp, &mend, base);
+                if (mend != mp) {
+                    mask = (uint16_t)(mval & 0xFFFFu);
+                    mp = mend;
+                }
+                while (*mp && *mp != ',') mp++;
+                if (*mp == ',') mp++;
+            }
+        }
+
+        int32_t tx = (int32_t)(px / 64);
+        int32_t ty = (int32_t)(py / 32);
+        if (tx >= 0 && tx < w && ty >= 0 && ty < h) {
+            if (col16 && mask != 0) {
+                col16[(size_t)ty * (size_t)w + (size_t)tx] |= mask;
+            }
+            if (has_bounds && min_tx && min_ty && max_tx && max_ty) {
+                if (!*has_bounds) {
+                    *min_tx = *max_tx = (int16_t)tx;
+                    *min_ty = *max_ty = (int16_t)ty;
+                    *has_bounds = true;
+                } else {
+                    if (tx < *min_tx) *min_tx = (int16_t)tx;
+                    if (tx > *max_tx) *max_tx = (int16_t)tx;
+                    if (ty < *min_ty) *min_ty = (int16_t)ty;
+                    if (ty > *max_ty) *max_ty = (int16_t)ty;
+                }
+            }
+        }
+    }
+}
+
+static SOA_MAYBE_UNUSED int resolve_inv_items(const SoaPackCtx *ctx, char *inv_str, uint16_t *out_ids, int max_ids) {
+    if (!out_ids || max_ids <= 0) return 0;
+    for (int i = 0; i < max_ids; i++) {
+        out_ids[i] = 0xFFFFu;
+    }
+    if (!ctx || !inv_str || !inv_str[0]) return 0;
+    int cnt = 0;
+    char *inv_save = NULL;
+    char *tok = strtok_r(inv_str, ",;|", &inv_save);
+    while (tok) {
+        while (*tok && (isspace((unsigned char)*tok) || *tok == '"' || *tok == '\'')) tok++;
+        char *te = tok + strlen(tok);
+        while (te > tok && (isspace((unsigned char)*(te - 1)) || *(te - 1) == '"' || *(te - 1) == '\'')) *--te = '\0';
+        if (*tok) {
+            uint64_t thash = soa_fnv1a64_ci(tok);
+            uint16_t matched_id = 0xFFFFu;
+            for (uint32_t j = 0; j < ctx->items_count; j++) {
+                if (ctx->items[j].key_hash == thash) {
+                    matched_id = ctx->items[j].item_id;
+                    break;
+                }
+                const char *iname = soa_strpool_get_en(&ctx->strs, ctx->items[j].name_str_id, NULL);
+                if (iname && strcasecmp(iname, tok) == 0) {
+                    matched_id = ctx->items[j].item_id;
+                    break;
+                }
+            }
+            if (matched_id != 0xFFFFu && cnt < max_ids) {
+                out_ids[cnt++] = matched_id;
+            }
+        }
+        tok = strtok_r(NULL, ",;|", &inv_save);
+    }
+    return cnt;
+}
+
 static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, const SoaFileEntry *fe, char **map_stems, int map_cnt,
                          const char *story_prefix, const char *res_dir, const char *maps_dir,
                          uint32_t mod_id, uint32_t chapter_start) {
@@ -342,7 +675,6 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
     SoaPackBuf obj_entries_buf; soa_buf_init(&obj_entries_buf);
     SoaPackBuf obj_flags_buf; soa_buf_init(&obj_flags_buf);
     SoaPackBuf props_buf; soa_buf_init(&props_buf);
-    SoaPackBuf solid_coords_buf; soa_buf_init(&solid_coords_buf);
     SoaPackBuf spawns_buf; soa_buf_init(&spawns_buf);
     SoaPackBuf triggers_buf; soa_buf_init(&triggers_buf);
     SoaPackBuf lights_buf; soa_buf_init(&lights_buf);
@@ -354,6 +686,11 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
     int32_t first_pc_x = -1, first_pc_y = -1;
 
     uint16_t *layer0 = NULL;
+    uint16_t *col16 = NULL;
+    uint16_t *los16 = NULL;
+    PoxGeoCache geo_cache = {0};
+    int32_t allblack_ref_idx = -1;
+    uint32_t allblack_asset_id = soa_ctx_find_asset(ctx, "artlib/tiles/allblack.pox");
     uint32_t theme_audio_asset_id = SOA_INVALID_ASSET_ID;
 
     size_t pos = 8;
@@ -392,6 +729,8 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                     for (size_t i = 0; i < count; i++) {
                         layer0[i] = default_tile;
                     }
+                    col16 = calloc(count, sizeof(uint16_t));
+                    los16 = calloc(count, sizeof(uint16_t));
                 }
                 break;
             case 2:
@@ -429,6 +768,11 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                                         asset_id = soa_ctx_find_asset(ctx, full_path);
                                     }
                                     SoaLvlTileRef tr = { .asset_id = asset_id, .frame_idx = 0, .flags = 0 };
+                                    if (allblack_ref_idx < 0 &&
+                                        (strcasecmp(line, "allblack") == 0 || strcasecmp(line, "allblack.pox") == 0 ||
+                                         (asset_id != SOA_INVALID_ASSET_ID && asset_id == allblack_asset_id))) {
+                                        allblack_ref_idx = (int32_t)(tile_refs_buf.size / sizeof(SoaLvlTileRef));
+                                    }
                                     soa_buf_append(&tile_refs_buf, &tr, sizeof(tr));
                                 }
                                 line = strtok_r(NULL, "\r\n", &saveptr);
@@ -531,16 +875,6 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                                     }
                                     uint8_t oflag = 0;
                                     if (strncasecmp(line, "editor/", 7) == 0) oflag |= 1u;
-                                    if ((contains_ci(line, "bricks") || contains_ci(line, "stone") ||
-                                         contains_ci(line, "noblewall") || contains_ci(line, "tables") ||
-                                         contains_ci(line, "beds") || contains_ci(line, "bookcase") ||
-                                         contains_ci(line, "barrels") || contains_ci(line, "footlocker") ||
-                                         contains_ci(line, "scrollcase")) &&
-                                        !contains_ci(line, "door") && !contains_ci(line, "archway") &&
-                                        !contains_ci(line, "window") && !contains_ci(line, "rug") &&
-                                        !contains_ci(line, "carpet") && !contains_ci(line, "floor")) {
-                                        oflag |= 2u;
-                                    }
                                     soa_buf_append(&obj_ids_buf, &asset_id, sizeof(asset_id));
                                     soa_buf_append(&obj_entries_buf, &ofe, sizeof(ofe));
                                     soa_buf_append(&obj_flags_buf, &oflag, sizeof(oflag));
@@ -627,6 +961,13 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                     if (copy_len > 0) memcpy(attrs, pl + 24, copy_len);
                     attrs[copy_len] = '\0';
 
+                    const SoaFileEntry *ofe = NULL;
+                    if (obj_entries_buf.data && obj_idx >= 0 && (size_t)obj_idx < obj_entries_buf.size / sizeof(const SoaFileEntry *))
+                        ofe = ((const SoaFileEntry *const *)obj_entries_buf.data)[obj_idx];
+
+                    if (!col16) col16 = calloc((size_t)width * height, sizeof(uint16_t));
+                    if (!los16) los16 = calloc((size_t)width * height, sizeof(uint16_t));
+
                     char base_class[64] = "";
                     char group_name[64] = "";
                     char char_name[128] = "";
@@ -634,7 +975,12 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                     int hp = 100, mana = 100, str_val = 10, coord = 10, const_val = 10, myst = 10, combat = 10, stealth = 10;
                     char alliance_str[64] = "";
                     char facing_str[16] = "";
-                    char inv_items[256] = "";
+                    bool collidable = true;
+                    char ini_xray[32] = "";
+                    char item_name[128] = "";
+                    char col_masks_attr[512] = "";
+                    char list_of_tiles[4096] = "";
+                    char inv_items[512] = "";
                     uint32_t color_val = 0xFFFFFF;
                     int radius = 100, intensity = 100;
                     bool is_loadmap = false;
@@ -652,42 +998,36 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                             while (*k && isspace((unsigned char)*k)) k++;
                             char *ke = k + strlen(k);
                             while (ke > k && isspace((unsigned char)*(ke - 1))) *--ke = '\0';
-
                             while (*v && isspace((unsigned char)*v)) v++;
                             char *ve = v + strlen(v);
                             while (ve > v && isspace((unsigned char)*(ve - 1))) *--ve = '\0';
 
-                            if (strcasecmp(k, "BaseClassAncestor") == 0) {
-                                snprintf(base_class, sizeof(base_class), "%s", v);
-                            } else if (strcasecmp(k, "GroupName") == 0) {
-                                snprintf(group_name, sizeof(group_name), "%s", v);
-                            } else if (strcasecmp(k, "CharacterName") == 0) {
-                                snprintf(char_name, sizeof(char_name), "%s", v);
-                            } else if (strcasecmp(k, "OnActivate") == 0 || strcasecmp(k, "OnTrigger") == 0 ||
-                                       strcasecmp(k, "PathStartScr") == 0 || strcasecmp(k, "OnTalk") == 0 ||
-                                       strcasecmp(k, "Conversation") == 0) {
-                                if (extract_call_arg(v, "loadmap(", loadmap_target, sizeof(loadmap_target))) {
-                                    is_loadmap = true;
-                                }
-                                if (!conv_name[0]) {
-                                    extract_call_arg(v, "converse(", conv_name, sizeof(conv_name));
-                                }
-                            } else if (strcasecmp(k, "HitPoints") == 0) { hp = atoi(v); }
-                            else if (strcasecmp(k, "Mana") == 0) { mana = atoi(v); }
-                            else if (strcasecmp(k, "Strength") == 0) { str_val = atoi(v); }
-                            else if (strcasecmp(k, "Coordination") == 0) { coord = atoi(v); }
-                            else if (strcasecmp(k, "Constitution") == 0) { const_val = atoi(v); }
-                            else if (strcasecmp(k, "Mysticism") == 0) { myst = atoi(v); }
-                            else if (strcasecmp(k, "Combat") == 0) { combat = atoi(v); }
-                            else if (strcasecmp(k, "Stealth") == 0) { stealth = atoi(v); }
-                            else if (strcasecmp(k, "Alliance") == 0) { snprintf(alliance_str, sizeof(alliance_str), "%s", v); }
-                            else if (strcasecmp(k, "Facing") == 0) { snprintf(facing_str, sizeof(facing_str), "%s", v); }
-                            else if (strcasecmp(k, "Inventory.ListOfItems") == 0) { snprintf(inv_items, sizeof(inv_items), "%s", v); }
-                            else if (strcasecmp(k, "Color") == 0) { color_val = (uint32_t)strtoul(v, NULL, 0); }
-                            else if (strcasecmp(k, "Radius") == 0) { radius = atoi(v); }
+                            if (strcasecmp(k, "BaseClassAncestor") == 0) snprintf(base_class, sizeof(base_class), "%s", v);
+                            else if (strcasecmp(k, "GroupName") == 0) snprintf(group_name, sizeof(group_name), "%s", v);
+                            else if (strcasecmp(k, "CharacterName") == 0) snprintf(char_name, sizeof(char_name), "%s", v);
+                            else if (strcasecmp(k, "Collidable") == 0) collidable = !(strcasecmp(v, "false") == 0 || strcmp(v, "0") == 0);
+                            else if (strcasecmp(k, "ini.XRayable") == 0) { strncpy(ini_xray, v, sizeof(ini_xray) - 1); ini_xray[sizeof(ini_xray) - 1] = '\0'; }
+                            else if (strcasecmp(k, "ItemName") == 0) { strncpy(item_name, v, sizeof(item_name) - 1); item_name[sizeof(item_name) - 1] = '\0'; }
+                            else if (strcasecmp(k, "CollisionMasks") == 0) { strncpy(col_masks_attr, v, sizeof(col_masks_attr) - 1); col_masks_attr[sizeof(col_masks_attr) - 1] = '\0'; }
+                            else if (strcasecmp(k, "ListOfTiles") == 0) { strncpy(list_of_tiles, v, sizeof(list_of_tiles) - 1); list_of_tiles[sizeof(list_of_tiles) - 1] = '\0'; }
+                            else if (strcasecmp(k, "Inventory.ListOfItems") == 0) { strncpy(inv_items, v, sizeof(inv_items) - 1); inv_items[sizeof(inv_items) - 1] = '\0'; }
+                            else if (strcasecmp(k, "OnActivate") == 0 || strcasecmp(k, "OnTrigger") == 0 || strcasecmp(k, "PathStartScr") == 0 || strcasecmp(k, "OnTalk") == 0 || strcasecmp(k, "Conversation") == 0) {
+                                if (extract_call_arg(v, "loadmap(", loadmap_target, sizeof(loadmap_target))) is_loadmap = true;
+                                if (!conv_name[0]) extract_call_arg(v, "converse(", conv_name, sizeof(conv_name));
+                            } else if (strcasecmp(k, "HitPoints") == 0) hp = atoi(v);
+                            else if (strcasecmp(k, "Mana") == 0) mana = atoi(v);
+                            else if (strcasecmp(k, "Strength") == 0) str_val = atoi(v);
+                            else if (strcasecmp(k, "Coordination") == 0) coord = atoi(v);
+                            else if (strcasecmp(k, "Constitution") == 0) const_val = atoi(v);
+                            else if (strcasecmp(k, "Mysticism") == 0) myst = atoi(v);
+                            else if (strcasecmp(k, "Combat") == 0) combat = atoi(v);
+                            else if (strcasecmp(k, "Stealth") == 0) stealth = atoi(v);
+                            else if (strcasecmp(k, "Alliance") == 0) snprintf(alliance_str, sizeof(alliance_str), "%s", v);
+                            else if (strcasecmp(k, "Facing") == 0) snprintf(facing_str, sizeof(facing_str), "%s", v);
+                            else if (strcasecmp(k, "Color") == 0) color_val = (uint32_t)strtoul(v, NULL, 0);
+                            else if (strcasecmp(k, "Radius") == 0) radius = atoi(v);
                             else if (strcasecmp(k, "Intensity") == 0) {
-                                char *endp;
-                                long val = strtol(v, &endp, 10);
+                                char *endp; long val = strtol(v, &endp, 10);
                                 if (endp != v) {
                                     if (val < 0) val = 0;
                                     if (val > UINT16_MAX) val = UINT16_MAX;
@@ -697,6 +1037,9 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                         }
                         line = strtok_r(NULL, "\r\n", &saveptr);
                     }
+
+                    PoxGeo geo = {0};
+                    if (ofe) get_pox_geo(&geo_cache, ofe, img_idx, &geo);
 
                     if (strcasecmp(base_class, "character") == 0) {
                         SoaLvlSpawn spawn = {0};
@@ -709,11 +1052,7 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                         spawn.y = clamp_i64_i32((int64_t)y + (int64_t)z - (int64_t)img_h + (int64_t)col_h);
                         spawn.z = z;
                         spawn.asset_id = obj_asset_id;
-                        if (!char_name[0] && obj_entries_buf.data && obj_idx >= 0 &&
-                            (size_t)obj_idx < obj_entries_buf.size / sizeof(const SoaFileEntry *)) {
-                            const SoaFileEntry *ofe = ((const SoaFileEntry **)obj_entries_buf.data)[obj_idx];
-                            if (ofe) extract_pox_character_name(ofe->abs_path, char_name, sizeof(char_name));
-                        }
+                        if (!char_name[0] && ofe) extract_pox_character_name(ofe->abs_path, char_name, sizeof(char_name));
                         spawn.name_str_id = char_name[0] ? soa_strpool_intern_cp1252(&ctx->strs, char_name, char_name) : 0;
                         spawn.hp = (uint16_t)hp;
                         spawn.mana = (uint16_t)mana;
@@ -734,35 +1073,10 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                         }
 
                         if (inv_items[0]) {
-                            int eq_cnt = 0;
-                            int lt_cnt = 0;
-                            char *inv_save = NULL;
-                            char *tok = strtok_r(inv_items, ",;|", &inv_save);
-                            while (tok) {
-                                while (*tok && (isspace((unsigned char)*tok) || *tok == '"' || *tok == '\'')) tok++;
-                                char *te = tok + strlen(tok);
-                                while (te > tok && (isspace((unsigned char)*(te - 1)) || *(te - 1) == '"' || *(te - 1) == '\'')) *--te = '\0';
-                                if (*tok) {
-                                    uint64_t thash = soa_fnv1a64_ci(tok);
-                                    uint16_t matched_id = 0xFFFFu;
-                                    for (uint32_t j = 0; j < ctx->items_count; j++) {
-                                        if (ctx->items[j].key_hash == thash) {
-                                            matched_id = ctx->items[j].item_id;
-                                            break;
-                                        }
-                                        const char *iname = soa_strpool_get_en(&ctx->strs, ctx->items[j].name_str_id, NULL);
-                                        if (iname && strcasecmp(iname, tok) == 0) {
-                                            matched_id = ctx->items[j].item_id;
-                                            break;
-                                        }
-                                    }
-                                    if (matched_id != 0xFFFFu) {
-                                        if (eq_cnt < 8) spawn.equip_item_ids[eq_cnt++] = matched_id;
-                                        if (lt_cnt < 8) spawn.loot_item_ids[lt_cnt++] = matched_id;
-                                    }
-                                }
-                                tok = strtok_r(NULL, ",;|", &inv_save);
-                            }
+                            char inv_copy[512];
+                            snprintf(inv_copy, sizeof(inv_copy), "%s", inv_items);
+                            resolve_inv_items(ctx, inv_copy, spawn.loot_item_ids, 8);
+                            for (int k = 0; k < 8; k++) spawn.equip_item_ids[k] = spawn.loot_item_ids[k];
                         }
 
                         if (ctx->items_count > 10 && spawn.equip_item_ids[0] == 0xFFFFu) {
@@ -806,68 +1120,90 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
                         light.intensity = (uint16_t)intensity;
                         soa_buf_append(&lights_buf, &light, sizeof(light));
                     } else if (strcasecmp(base_class, "pathcorner") == 0) {
-                        if (first_pc_x < 0) {
-                            first_pc_x = x;
-                            first_pc_y = y;
-                        }
-                        if (strcasecmp(group_name, "start") == 0) {
-                            start_x = x;
-                            start_y = y;
-                        }
-                    } else if (strcasecmp(base_class, "gsontrigger") == 0 || strcasecmp(base_class, "door") == 0 || is_loadmap) {
-                        SoaLvlTrigger trig = {0};
-                        trig.tile_x0 = (int16_t)(x / 64);
-                        trig.tile_y0 = (int16_t)(y / 32);
-                        trig.tile_x1 = trig.tile_x0 + 1;
-                        trig.tile_y1 = trig.tile_y0 + 1;
-                        trig.kind = is_loadmap ? 1 : 2;
-                        trig.flags = 1;
-                        trig.target_map_id = 0xFFFFu;
-
-                        if (is_loadmap && loadmap_target[0]) {
-                            char norm_target[192], target[256];
-                            soa_norm_path_buf(loadmap_target, norm_target, sizeof(norm_target));
-                            for (unsigned pass = story_prefix[0] ? 0u : 1u; pass < 2; pass++) {
-                                snprintf(target, sizeof(target), "%s%s%s",
-                                         pass == 0 ? story_prefix : "", pass == 0 ? ":" : "", norm_target);
-                                for (int mi = 0; mi < map_cnt; mi++) {
-                                    if (strcmp(map_stems[mi], target) == 0) {
-                                        trig.target_map_id = (uint16_t)mi;
-                                        break;
-                                    }
+                        if (first_pc_x < 0) { first_pc_x = x; first_pc_y = y; }
+                        if (strcasecmp(group_name, "start") == 0) { start_x = x; start_y = y; }
+                    } else if (strcasecmp(base_class, "container") == 0) {
+                        SoaLvlSpawn spawn = {0};
+                        int dir = facing_dir_from_str(facing_str);
+                        spawn.kind = 4;
+                        spawn.facing = (dir >= 0 ? (uint8_t)dir : 5);
+                        int32_t cx_off = geo.col_offset ? (int32_t)geo.col_offset : (geo.img_w ? (int32_t)geo.img_w / 2 : 50);
+                        int32_t cy_h = geo.col_height ? (int32_t)geo.col_height : (geo.img_h ? (int32_t)geo.img_h / 2 : 50);
+                        spawn.x = clamp_i64_i32((int64_t)x + cx_off);
+                        spawn.y = clamp_i64_i32((int64_t)y + (int64_t)z - (int64_t)geo.img_h + cy_h);
+                        spawn.z = z;
+                        spawn.asset_id = obj_asset_id;
+                        spawn.combat = geo.col_radius ? geo.col_radius : 28u;
+                        spawn.name_str_id = char_name[0] ? soa_strpool_intern_cp1252(&ctx->strs, char_name, char_name) : soa_strpool_intern(&ctx->strs, "Chest", "Truhe");
+                        spawn.cnv_id = 0xFFFFu;
+                        for(int k=0; k<8; k++) spawn.equip_item_ids[k] = 0xFFFFu;
+                        resolve_inv_items(ctx, inv_items, spawn.loot_item_ids, 8);
+                        soa_buf_append(&spawns_buf, &spawn, sizeof(spawn));
+                    } else if (strcasecmp(base_class, "item") == 0) {
+                        if (item_name[0]) {
+                            uint64_t ihash = soa_fnv1a64_ci(item_name);
+                            for (uint32_t j = 0; j < ctx->items_count; j++) {
+                                if (ctx->items[j].key_hash == ihash || strcasecmp(soa_strpool_get_en(&ctx->strs, ctx->items[j].name_str_id, NULL), item_name) == 0) {
+                                    SoaLvlSpawn spawn = {0};
+                                    spawn.kind = 5;
+                                    spawn.x = clamp_i64_i32((int64_t)x + 16);
+                                    spawn.y = clamp_i64_i32((int64_t)y + (int64_t)z);
+                                    spawn.z = z;
+                                    for(int k=0; k<8; k++) { spawn.equip_item_ids[k] = 0xFFFFu; spawn.loot_item_ids[k] = 0xFFFFu; }
+                                    spawn.loot_item_ids[0] = ctx->items[j].item_id;
+                                    spawn.asset_id = (ctx->items[j].inv_pox_asset_id != SOA_INVALID_ASSET_ID ? ctx->items[j].inv_pox_asset_id : soa_ctx_find_asset(ctx, "artlib/resources/spriteobject/items/smallsack.pox"));
+                                    spawn.name_str_id = ctx->items[j].name_str_id;
+                                    spawn.cnv_id = 0xFFFFu;
+                                    soa_buf_append(&spawns_buf, &spawn, sizeof(spawn));
+                                    break;
                                 }
-                                if (trig.target_map_id != 0xFFFFu) break;
                             }
                         }
+                    } else if (strcasecmp(base_class, "door") == 0 && !is_loadmap) {
+                        int32_t cx_off = geo.col_offset ? (int32_t)geo.col_offset : (geo.img_w ? (int32_t)geo.img_w / 2 : 56);
+                        int32_t cy_h = geo.col_height ? (int32_t)geo.col_height : (geo.img_h ? (int32_t)geo.img_h / 2 : 120);
+                        int32_t dcx = clamp_i64_i32((int64_t)x + cx_off);
+                        int32_t dcy = clamp_i64_i32((int64_t)y + (int64_t)z - (int64_t)geo.img_h + cy_h);
+                        SoaLvlTrigger trig = {0};
+                        trig.kind = 2; trig.tile_x0 = trig.tile_x1 = (int16_t)(dcx / 64); trig.tile_y0 = trig.tile_y1 = (int16_t)(dcy / 32);
+                        trig.flags = 1; trig.target_map_id = 0xFFFFu; trig.script_count = geo.col_radius ? geo.col_radius : 28u;
+                        trig.pad = ((uint32_t)(uint16_t)(dcx & 0xFFFF)) | (((uint32_t)(uint16_t)(dcy & 0xFFFF)) << 16);
+                        uint16_t door_trig_idx = (uint16_t)(triggers_buf.size / sizeof(SoaLvlTrigger));
                         soa_buf_append(&triggers_buf, &trig, sizeof(trig));
-
-                        if (strcasecmp(base_class, "door") == 0 && !is_loadmap) {
-                            SoaLvlProp prop = {0};
-                            prop.x = x; prop.y = y; prop.z = z;
-                            prop.asset_id = obj_asset_id;
-                            prop.frame_idx = (uint16_t)(img_idx >= 0 ? img_idx : 0);
-                            prop.flags = 1u;
-                            soa_buf_append(&props_buf, &prop, sizeof(prop));
-                            if ((obj_flag & 2u) != 0) {
-                                int32_t xy[2] = { x, y };
-                                soa_buf_append(&solid_coords_buf, xy, sizeof(xy));
-                            }
-                        }
-                    } else if (strcasecmp(base_class, "soundplayer") != 0 &&
-                               strcasecmp(base_class, "gsfilterid") != 0 &&
-                               (obj_flag & 1u) == 0) {
                         SoaLvlProp prop = {0};
-                        prop.x = x; prop.y = y; prop.z = z;
-                        prop.asset_id = obj_asset_id;
-                        prop.frame_idx = (uint16_t)(img_idx >= 0 ? img_idx : 0);
-                        if (strcasecmp(base_class, "container") == 0 && img_idx == 0) {
-                            int dir = facing_dir_from_str(facing_str);
-                            if (dir >= 0) prop.frame_idx = (uint16_t)(dir * 8);
-                        }
+                        prop.x = x; prop.y = y; prop.z = z; prop.asset_id = obj_asset_id; prop.frame_idx = (uint16_t)(img_idx >= 0 ? img_idx : 0);
+                        prop.xray_id = door_trig_idx; prop.flags = SOA_PROP_FLAG_DOOR;
                         soa_buf_append(&props_buf, &prop, sizeof(prop));
-                        if ((obj_flag & 2u) != 0) {
-                            int32_t xy[2] = { x, y };
-                            soa_buf_append(&solid_coords_buf, xy, sizeof(xy));
+                    } else if (strcasecmp(base_class, "gsontrigger") == 0 || strcasecmp(base_class, "gridspace") == 0 || strcasecmp(base_class, "gscollision") == 0 || strcasecmp(base_class, "gsfilterid") == 0 || is_loadmap) {
+                        int16_t mtx0 = 0, mty0 = 0, mtx1 = 0, mty1 = 0; bool hb = false;
+                        stamp_gridspace_masks(col16, width, height, list_of_tiles, col_masks_attr, &mtx0, &mty0, &mtx1, &mty1, &hb);
+                        if (is_loadmap || strcasecmp(base_class, "gsontrigger") == 0) {
+                            SoaLvlTrigger trig = {0};
+                            if (hb) { trig.tile_x0 = mtx0; trig.tile_y0 = mty0; trig.tile_x1 = mtx1; trig.tile_y1 = mty1; }
+                            else { trig.tile_x0 = (int16_t)(x/64); trig.tile_y0 = (int16_t)(y/32); trig.tile_x1 = trig.tile_x0 + 1; trig.tile_y1 = trig.tile_y0 + 1; }
+                            trig.kind = is_loadmap ? 1 : 3; trig.flags = 1; trig.target_map_id = 0xFFFFu;
+                            if (is_loadmap && loadmap_target[0]) {
+                                char norm_target[192], target[256]; soa_norm_path_buf(loadmap_target, norm_target, sizeof(norm_target));
+                                for (unsigned pass = story_prefix[0] ? 0u : 1u; pass < 2; pass++) {
+                                    snprintf(target, sizeof(target), "%s%s%s", pass == 0 ? story_prefix : "", pass == 0 ? ":" : "", norm_target);
+                                    for (int mi = 0; mi < map_cnt; mi++) {
+                                        if (strcmp(map_stems[mi], target) == 0) { trig.target_map_id = (uint16_t)mi; break; }
+                                    }
+                                    if (trig.target_map_id != 0xFFFFu) break;
+                                }
+                            }
+                            soa_buf_append(&triggers_buf, &trig, sizeof(trig));
+                        }
+                    } else if (strcasecmp(base_class, "soundplayer") != 0 && (obj_flag & 1u) == 0) {
+                        SoaLvlProp prop = {0};
+                        prop.x = x; prop.y = y; prop.z = z; prop.asset_id = obj_asset_id; prop.frame_idx = (uint16_t)(img_idx >= 0 ? img_idx : 0);
+                        bool eff_xray = ini_xray[0] ? (strcasecmp(ini_xray, "no") != 0 && strcasecmp(ini_xray, "false") != 0 && strcmp(ini_xray, "0") != 0) : geo.xrayable;
+                        if (eff_xray) prop.flags |= SOA_PROP_FLAG_XRAYABLE;
+                        soa_buf_append(&props_buf, &prop, sizeof(prop));
+                        if (collidable) {
+                            if (strcasecmp(base_class, "staticobject") == 0) stamp_pox_masks(col16, los16, width, height, x, y, &geo);
+                            else if (strcasecmp(base_class, "spriteobject") == 0 && geo.col_radius > 0)
+                                stamp_ellipse_col(col16, width, height, x + (geo.col_offset ? (int32_t)geo.col_offset : (int32_t)geo.img_w / 2), y + z - (int32_t)geo.img_h + (geo.col_height ? (int32_t)geo.col_height : (int32_t)geo.img_h / 2), (int32_t)geo.col_radius);
                         }
                     }
 
@@ -979,61 +1315,42 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
         }
     }
 
-    size_t map_cell_count = (size_t)width * height;
-    uint8_t *collision = calloc(map_cell_count, 1);
-    uint8_t *los = calloc(map_cell_count, 1);
-
-    if (solid_coords_buf.data) {
-        size_t scnt = solid_coords_buf.size / (2u * sizeof(int32_t));
-        const int32_t *coords = (const int32_t *)solid_coords_buf.data;
-        for (size_t i = 0; i < scnt; i++) {
-            int32_t cx = coords[i * 2] / 64;
-            int32_t cy = coords[i * 2 + 1] / 32;
-            if (cx >= 0 && cx < width && cy >= 0 && cy < height) {
-                collision[(size_t)cy * (size_t)width + (size_t)cx] = 1;
+    size_t map_cell_count = (size_t)width * (size_t)height;
+    if (!col16) col16 = calloc(map_cell_count, sizeof(uint16_t));
+    if (!los16) los16 = calloc(map_cell_count, sizeof(uint16_t));
+    uint8_t *has_floor = calloc(map_cell_count, 1);
+    const SoaLvlTileRef *trefs = (const SoaLvlTileRef *)tile_refs_buf.data;
+    size_t tcnt = tile_refs_buf.size / sizeof(SoaLvlTileRef);
+    if (has_floor && trefs) {
+        for (size_t i = 0; i < map_cell_count; i++) {
+            if (layer0 && layer0[i] < tcnt && (int32_t)layer0[i] != allblack_ref_idx &&
+                trefs[layer0[i]].asset_id != allblack_asset_id &&
+                trefs[layer0[i]].asset_id != SOA_INVALID_ASSET_ID) {
+                has_floor[i] = 1;
             }
         }
-    }
-
-    {
-        int32_t scx = start_x / 64, scy = start_y / 32;
-        for (int32_t dy = -1; dy <= 1; dy++) {
-            for (int32_t dx = -1; dx <= 1; dx++) {
-                int32_t cx = scx + dx, cy = scy + dy;
-                if (cx >= 0 && cx < width && cy >= 0 && cy < height) {
-                    collision[(size_t)cy * (size_t)width + (size_t)cx] = 0;
+        const SoaLvlDiagTile *dts = (const SoaLvlDiagTile *)diag_tiles_buf.data;
+        size_t dcnt = diag_tiles_buf.size / sizeof(SoaLvlDiagTile);
+        for (size_t i = 0; i < dcnt; i++) {
+            if (dts[i].map_pos < map_cell_count && dts[i].tile_ref_idx < tcnt &&
+                trefs[dts[i].tile_ref_idx].asset_id != allblack_asset_id) {
+                has_floor[dts[i].map_pos] = 1;
+            }
+        }
+        bool any_floor = false;
+        for (size_t i = 0; i < map_cell_count; i++) {
+            if (has_floor[i]) { any_floor = true; break; }
+        }
+        if (any_floor) {
+            for (size_t i = 0; i < map_cell_count; i++) {
+                if (!has_floor[i]) {
+                    if (col16) col16[i] = 0xFFFFu;
+                    if (los16) los16[i] = 0xFFFFu;
                 }
             }
         }
     }
-    if (spawns_buf.data) {
-        size_t sp_cnt = spawns_buf.size / sizeof(SoaLvlSpawn);
-        const SoaLvlSpawn *sps = (const SoaLvlSpawn *)spawns_buf.data;
-        for (size_t i = 0; i < sp_cnt; i++) {
-            int32_t scx = sps[i].x / 64, scy = sps[i].y / 32;
-            for (int32_t dy = -1; dy <= 1; dy++) {
-                for (int32_t dx = -1; dx <= 1; dx++) {
-                    int32_t cx = scx + dx, cy = scy + dy;
-                    if (cx >= 0 && cx < width && cy >= 0 && cy < height) {
-                        collision[(size_t)cy * (size_t)width + (size_t)cx] = 0;
-                    }
-                }
-            }
-        }
-    }
-    if (triggers_buf.data) {
-        size_t trig_count = triggers_buf.size / sizeof(SoaLvlTrigger);
-        const SoaLvlTrigger *trigs = (const SoaLvlTrigger *)triggers_buf.data;
-        for (size_t i = 0; i < trig_count; i++) {
-            for (int32_t cy = trigs[i].tile_y0 - 1; cy <= trigs[i].tile_y1 + 1; cy++) {
-                for (int32_t cx = trigs[i].tile_x0 - 1; cx <= trigs[i].tile_x1 + 1; cx++) {
-                    if (cx >= 0 && cx < width && cy >= 0 && cy < height) {
-                        collision[(size_t)cy * (size_t)width + (size_t)cx] = 0;
-                    }
-                }
-            }
-        }
-    }
+    free(has_floor);
 
     SoaPackBuf out; soa_buf_init(&out);
     soa_buf_append_zero(&out, sizeof(SoaLvlHeader));
@@ -1073,11 +1390,11 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
 
     ALIGN_OUT();
     collision_off = (uint32_t)out.size;
-    soa_buf_append(&out, collision, map_cell_count);
+    soa_buf_append(&out, col16, map_cell_count * sizeof(uint16_t));
 
     ALIGN_OUT();
     los_off = (uint32_t)out.size;
-    soa_buf_append(&out, los, map_cell_count);
+    soa_buf_append(&out, los16, map_cell_count * sizeof(uint16_t));
 
     if (props_buf.size > 0) {
         ALIGN_OUT();
@@ -1116,7 +1433,7 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
         .trigger_count = (uint16_t)(triggers_buf.size / sizeof(SoaLvlTrigger)),
         .light_count = (uint16_t)(lights_buf.size / sizeof(SoaLvlLight)),
         .theme_audio_asset_id = theme_audio_asset_id,
-        .map_flags = SOA_LVL_FLAG_HAS_DIAG_TILES,
+        .map_flags = SOA_LVL_FLAG_HAS_DIAG_TILES | SOA_LVL_FLAG_MASK16,
         .tile_assets_off = tile_assets_off,
         .layer0_off = layer0_off,
         .layer1_off = layer1_off,
@@ -1168,14 +1485,14 @@ static bool pack_one_lvl(SoaPackCtx *ctx, uint32_t map_id, const char *stem, con
 
     free(bytes);
     free(layer0);
-    free(collision);
-    free(los);
+    free(col16);
+    free(los16);
+    free(geo_cache.entries);
     soa_buf_free(&tile_refs_buf);
     soa_buf_free(&obj_ids_buf);
     soa_buf_free(&obj_entries_buf);
     soa_buf_free(&obj_flags_buf);
     soa_buf_free(&props_buf);
-    soa_buf_free(&solid_coords_buf);
     soa_buf_free(&spawns_buf);
     soa_buf_free(&triggers_buf);
     soa_buf_free(&lights_buf);

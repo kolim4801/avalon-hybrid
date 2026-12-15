@@ -128,6 +128,21 @@ typedef struct SoaCombatFx {
 } SoaCombatFx;
 static_assert(sizeof(SoaCombatFx) == 12, "SoaCombatFx must be 12 bytes");
 
+typedef struct SoaItemSnap {
+    uint16_t base_id;
+    uint16_t inv_w;
+    uint16_t inv_h;
+    uint16_t tint_rgb565;
+    uint32_t inv_pox_asset_id;
+    uint32_t name_str_id;
+    uint8_t  rarity;
+    uint8_t  slot_or_x;
+    uint8_t  grid_y;
+    uint8_t  flags; /* bit 0: present/identified, bit 1: ethereal, bit 2: equipped */
+} SoaItemSnap;
+static_assert(sizeof(SoaItemSnap) == 20, "SoaItemSnap must be 20 bytes");
+
+
 extern void     soa_core_move_dir(int8_t dx, int8_t dy);
 extern void     soa_core_set_auto_pickup(bool enabled);
 extern bool     soa_core_get_auto_pickup(void);
@@ -163,7 +178,23 @@ extern bool     soa_core_trigger_campaign_action(uint8_t act_id, uint32_t arg);
 extern uint32_t soa_core_get_status_msg(uint8_t lang, char *out_buf, uint32_t cap);
 extern void     soa_core_get_vault_span(void **out_ptr, uint32_t *out_bytes);
 extern void     soa_core_get_save_span(void **out_ptr, uint32_t *out_bytes);
+extern void     soa_core_get_fog_grid(const uint8_t **out_ptr, uint16_t *out_w, uint16_t *out_h);
+extern uint32_t soa_core_get_hero_rig_layers(uint32_t out_17[17]);
+extern uint32_t soa_core_get_equip_items(SoaItemSnap *out_17);
+extern uint32_t soa_core_get_backpack_items(SoaItemSnap *out_arr, uint32_t cap);
+extern uint32_t soa_core_get_ground_items(SoaItemSnap *out_arr, uint32_t cap);
+extern uint8_t  soa_core_is_container_open(void);
+extern void     soa_core_close_container(void);
+extern uint32_t soa_core_get_container_items(SoaItemSnap *out_arr, uint32_t cap);
+extern bool     soa_core_container_take(uint8_t slot_idx);
+extern bool     soa_core_container_take_all(void);
+extern bool     soa_core_inv_equip_backpack(uint8_t bp_idx);
+extern bool     soa_core_inv_unequip_slot(uint8_t equip_slot);
+extern bool     soa_core_inv_drop_backpack(uint8_t bp_idx);
+extern bool     soa_core_pickup_ground_idx(uint8_t idx);
+extern bool     soa_core_interact_at(int32_t world_x, int32_t world_y);
 extern void     soa_core_post_load_refresh(void);
+
 #ifdef __cplusplus
 }
 #endif

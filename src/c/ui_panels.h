@@ -24,7 +24,8 @@ typedef enum SoaPanelId {
     SOA_PANEL_ESCAPE    = 9,
     SOA_PANEL_JOURNAL   = 10,
     SOA_PANEL_MERCHANT  = 11,
-    SOA_PANEL_DISPLAY   = 12
+    SOA_PANEL_DISPLAY   = 12,
+    SOA_PANEL_CONTAINER = 13
 } SoaPanelId;
 
 typedef struct SoaUiState {

@@ -40,7 +40,7 @@ project Avalon is
             for Default_Switches ("Ada") use Common_Ada & ("-O0", "-g", "-gnata");
          when "release" =>
             for Default_Switches ("Ada") use Common_Ada &
-              ("-O3", "-ffat-lto-objects", "-gnatp", "-ffunction-sections", "-fdata-sections");
+              ("-O2", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-ffat-lto-objects", "-gnatp", "-ffunction-sections", "-fdata-sections");
       end case;
    end Compiler;
 

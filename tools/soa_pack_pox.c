@@ -53,6 +53,10 @@ static void str_tolower(char *s) {
     for (; *s; ++s) *s = (char)tolower((unsigned char)*s);
 }
 
+static bool is_truthy_xray(const char *val) {
+    return val && val[0] && strcasecmp(val, "no") != 0 && strcasecmp(val, "false") != 0 && strcmp(val, "0") != 0;
+}
+
 static void safe_cstr(char *dst, size_t dst_sz, const char *src) {
     if (!dst || dst_sz == 0) return;
     if (!src) { dst[0] = '\0'; return; }
@@ -298,6 +302,8 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                     }
                     tok = strtok(NULL, ",");
                 }
+            } else if (strcasecmp(key, "xrayable") == 0) {
+                if (is_truthy_xray(val)) hdr->flags |= SOA_POX_FLAG_XRAYABLE;
             }
         } else if (strcmp(sec_low, "depthanchors") == 0) {
             if (hdr->kind == SOA_POX_ST && strcasecmp(key, "frame1") == 0 && !saw_depth_anchors && hdr->collision_height == 0) {
@@ -307,6 +313,8 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                     saw_depth_anchors = true;
                 }
             }
+        } else if (strcmp(sec_low, "xrayable") == 0) {
+            if (is_truthy_xray(val)) hdr->flags |= SOA_POX_FLAG_XRAYABLE;
         } else if (strncmp(sec_low, "action ", 7) == 0 && current_act >= 0) {
             char key_low[256];
             snprintf(key_low, sizeof(key_low), "%s", key);
@@ -534,7 +542,7 @@ static void pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
     SoaPackBuf out;
     soa_buf_init(&out);
 
-    hdr.flags = (pic_cnt > 0) ? 1u : 0u;
+    if (pic_cnt > 0) hdr.flags |= 1u;
     hdr.action_lut_off = (uint32_t)sizeof(SoaPoxHeader);
     hdr.frames_off = hdr.action_lut_off + (uint32_t)(SOA_POX_ACTION_COUNT * SOA_POX_DIR_COUNT * sizeof(SoaPoxAnimSeq));
     hdr.frame_count = (uint16_t)pic_cnt;

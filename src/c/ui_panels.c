@@ -414,6 +414,8 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
         if (edge & SOA_IN_LOAD) soa_ui_load_game(ui, st->lang);
 
         if (soa_core_is_merchant_open() != 0) ui->active_panel = SOA_PANEL_MERCHANT;
+        if (soa_core_is_container_open() != 0) ui->active_panel = SOA_PANEL_CONTAINER;
+        else if (ui->active_panel == SOA_PANEL_CONTAINER) ui->active_panel = SOA_PANEL_NONE;
 
         if (st->cnv_active) {
             if (edge & SOA_IN_ESCAPE) {
@@ -499,6 +501,22 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             if (p) {
                 ui->active_panel = ui->active_panel == p ? SOA_PANEL_NONE : p;
                 ui->mods_page = 0;
+            }
+            return true;
+        }
+        if (ui->active_panel == SOA_PANEL_CONTAINER) {
+            if ((edge & SOA_IN_ESCAPE) || (click && mx >= 530 + pan_x && mx <= 665 + pan_x && my >= 415 && my <= 475)) {
+                soa_core_close_container(); ui->active_panel = SOA_PANEL_NONE; return true;
+            }
+            if ((click && mx >= pan_x + 405 && mx <= pan_x + 580 && my >= 340 && my <= 368) || (!click && (edge & (SOA_IN_CHOICE_1 | SOA_IN_CONFIRM)))) {
+                soa_core_container_take_all(); if (soa_core_is_container_open() == 0) ui->active_panel = SOA_PANEL_NONE; return true;
+            }
+            if (click) {
+                SoaItemSnap citems[12]; uint32_t c_cnt = soa_core_get_container_items(citems, 12);
+                for (uint32_t i = 0; i < c_cnt; ++i) {
+                    int32_t cx = pan_x + 405 + (int32_t)(i % 4u) * 52, cy = 88 + (int32_t)(i / 4u) * 58;
+                    if (mx >= cx && mx <= cx + 46 && my >= cy && my <= cy + 52) { soa_core_container_take((uint8_t)i); return true; }
+                }
             }
             return true;
         }
@@ -604,13 +622,36 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 }
             }
             if (ui->active_panel == SOA_PANEL_INVENTORY) {
-                if (click && ((mx >= pan_x + 410 && mx < pan_x + 656 && my >= 290 && my < 402) ||
-                              (mx >= pan_x + 330 && mx < pan_x + 400 && my >= 190 && my < 290) ||
-                              (mx >= pan_x + 26 && mx < pan_x + 270 && my >= 448 && my < 468))) {
+                bool rclick = (edge & SOA_IN_MOUSE_R) != 0;
+                if (click || rclick) {
+                    SoaItemSnap bp[120]; uint32_t bp_c = soa_core_get_backpack_items(bp, 120);
+                    for (uint32_t i = 0; i < bp_c; ++i) {
+                        int32_t bx = pan_x + 21 + (int32_t)bp[i].slot_or_x * 18, by = 57 + (int32_t)bp[i].grid_y * 26;
+                        int32_t bw = (int32_t)(bp[i].inv_w ? bp[i].inv_w : 1u) * 18, bh = (int32_t)(bp[i].inv_h ? bp[i].inv_h : 1u) * 26;
+                        if (mx >= bx && mx < bx + bw && my >= by && my < by + bh) {
+                            if (rclick) soa_core_inv_drop_backpack((uint8_t)i); else soa_core_inv_equip_backpack((uint8_t)i); return true;
+                        }
+                    }
+                }
+                if (click) {
+                    static const int32_t slot_xy[17][2] = {{298,272},{602,272},{298,200},{347,111},{324,144},{364,144},{392,384},{518,384},{449,384},{552,144},{588,326},{602,114},{602,200},{449,48},{449,48},{378,222},{520,206}};
+                    SoaItemSnap eq[17]; soa_core_get_equip_items(eq);
+                    for (int s = 0; s < 17; ++s) if ((eq[s].flags & 1u) != 0) {
+                        int32_t dx = mx - (pan_x + slot_xy[s][0]); int32_t dy = my - slot_xy[s][1];
+                        if (dx >= -20 && dx <= 20 && dy >= -22 && dy <= 22) { soa_core_inv_unequip_slot((uint8_t)s); return true; }
+                    }
+                    SoaItemSnap gr[6]; uint32_t gr_c = soa_core_get_ground_items(gr, 6);
+                    for (uint32_t i = 0; i < gr_c; ++i) {
+                        int32_t gx = pan_x + 230 + (int32_t)i * 44, gy = 392;
+                        if (mx >= gx && mx < gx + 38 && my >= gy && my < gy + 38) { soa_core_pickup_ground_idx((uint8_t)i); return true; }
+                    }
+                }
+                if (click && mx >= pan_x + 24 && mx < pan_x + 270 && my >= 434 && my < 468) {
                     soa_ui_post_action(SOA_IN_WEAPON_SWAP);
                     return true;
                 }
-                if (edge & SOA_IN_WEAPON_SWAP) return false;
+                if (edge & SOA_IN_WEAPON_SWAP) return true;
+                return true;
             }
             return true;
         } else {
@@ -636,6 +677,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             if (edge & SOA_IN_INTERACT) {
                 soa_core_interact_nearest();
                 if (soa_core_is_merchant_open() != 0) ui->active_panel = SOA_PANEL_MERCHANT;
+                if (soa_core_is_container_open() != 0) ui->active_panel = SOA_PANEL_CONTAINER;
                 return true;
             }
             if (edge & SOA_IN_CLASS_SWITCH) {
@@ -648,7 +690,10 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 ui->last_click_wx = wx;
                 ui->last_click_wy = wy;
                 ui->last_click_ms = ui->now_ms;
-                soa_core_move_to(wx, wy);
+                if (!soa_core_interact_at(wx, wy)) {
+                    soa_core_move_to(wx, wy);
+                }
+                if (soa_core_is_container_open() != 0) ui->active_panel = SOA_PANEL_CONTAINER;
                 return true;
             }
             return (edge & (SOA_IN_SAVE | SOA_IN_LOAD | SOA_IN_LANG_TOGGLE)) != 0;

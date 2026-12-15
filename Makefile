@@ -22,7 +22,7 @@ ADALIB_AARCH64 := $(shell dirname $$(aarch64-linux-gnu-gcc -print-libgcc-file-na
 C_WARN := -std=c23 -Wall -Wextra -Werror -Werror=switch-enum -D_POSIX_C_SOURCE=200809L
 C_INCS := -Isrc/abi -Isrc/c -Ithird_party $(PKGS_CFLAGS)
 C_DBG := $(C_WARN) -O1 -g3 -fsanitize=address,undefined
-C_REL := $(C_WARN) -O2 -ffunction-sections -fdata-sections
+C_REL := $(C_WARN) -O2 -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
 LDFLAGS_REL := -Wl,--gc-sections -s
 
 SPVS := build/shaders/pox_rle.vert.spv build/shaders/pox_rle.frag.spv
@@ -39,7 +39,7 @@ RUNTIME_C_SRCS := $(CORE_C_PHASE1) src/c/platform_kms.c src/c/platform_sdl.c \
                   src/c/audio_alsa_dma.c src/c/audio_stream.c \
                   src/c/lvl_render.c src/c/ui_panels.c src/c/ui_overlays.c src/c/ui_borders.c src/c/bmp_font.c
 
-.PHONY: all debug release ada-aarch64 release-aarch64 shaders soa-pack release-tools release-tools-aarch64 test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-all clean pack-real-mods test-real-mods
+.PHONY: all debug release ada-aarch64 release-aarch64 shaders soa-pack release-tools release-tools-aarch64 test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-phase7 test-all clean pack-real-mods test-real-mods
 
 all: debug release shaders soa-pack
 
@@ -82,11 +82,11 @@ build/aarch64/soa-pack: $(PACK_SRCS)
 
 build/release/avalon-setup-gui: packaging/linux/avalon_setup_gui.c
 	@mkdir -p build/release
-	$(CC) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.2\" $(SDL2_CFLAGS) $< $(SDL2_LIBS) -lpthread $(LDFLAGS_REL) -o $@
+	$(CC) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.3\" $(SDL2_CFLAGS) $< $(SDL2_LIBS) -lpthread $(LDFLAGS_REL) -o $@
 
 build/aarch64/avalon-setup-gui: packaging/linux/avalon_setup_gui.c
 	@mkdir -p build/aarch64
-	$(CC_AARCH64) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.2\" $(SDL2_AARCH64_CFLAGS) $< -L/usr/lib/aarch64-linux-gnu $(SDL2_AARCH64_LIBS) -lpthread $(LDFLAGS_REL) -o $@
+	$(CC_AARCH64) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.3\" $(SDL2_AARCH64_CFLAGS) $< -L/usr/lib/aarch64-linux-gnu $(SDL2_AARCH64_LIBS) -lpthread $(LDFLAGS_REL) -o $@
 
 release-tools: soa-pack build/release/avalon-setup-gui
 
@@ -147,7 +147,13 @@ test-phase6: release
 		$(LDFLAGS_REL) $(PKGS_LIBS) -lm -ldl -lpthread -o build/release/test_phase6_smoothness
 	./build/release/test_phase6_smoothness /srv/storage/tmp/avalon_base_1.pak build/release/avalon
 
-test-all: test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6
+test-phase7: release
+	$(CC) $(C_REL) -DSOA_TEST_WRAP_MALLOC $(C_INCS) tests/test_phase7_parity.c $(RUNTIME_C_SRCS) \
+		build/release/lib/libsoa_core.a $(ADALIB) -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc \
+		$(LDFLAGS_REL) $(PKGS_LIBS) -lm -ldl -lpthread -o build/release/test_phase7_parity
+	./build/release/test_phase7_parity /srv/storage/tmp/avalon_base_1.pak
+
+test-all: test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-phase7
 
 pack-real-mods: release soa-pack
 	$(PYTHON) tools/stage_soamigos_mods.py --downloads-dir /srv/storage/tmp/soamigos_downloads --stage-dir /srv/storage/tmp/soamigos_mods

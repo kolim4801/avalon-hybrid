@@ -231,6 +231,7 @@ static const char *panel_title(uint8_t panel, bool de) {
         case SOA_PANEL_JOURNAL:   return de ? "Tagebuch" : "Journal";
         case SOA_PANEL_MERCHANT:  return de ? "Händler" : "Merchant";
         case SOA_PANEL_DISPLAY:   return de ? "Anzeige" : "Display";
+        case SOA_PANEL_CONTAINER: return de ? "Truhe" : "Container";
         case SOA_PANEL_NONE:      return "";
     }
     return "";
@@ -480,7 +481,7 @@ static void render_folio_borders(
                           de ? "Avalon" : "Siege of", de ? "Zitadelle" : "Avalon",
                           false, false, false);
     draw_parchment_plaque(pak, lang, fb, w, h, 946, 20, 104, 44,
-                          de ? "Chronik" : "Citadel", "v1.0.2",
+                          de ? "Chronik" : "Citadel", "v1.0.3",
                           false, false, false);
     if (!ingame) return;
 

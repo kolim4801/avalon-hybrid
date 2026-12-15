@@ -18,6 +18,8 @@ package SoA.Arenas is
    Level_Items_Off     : constant U64 := 131_072;
    Level_Map_Off       : constant U64 := 262_144;
    Level_Path_Off      : constant U64 := 2_359_296;
+   Level_Fog_Off       : constant U64 := 3_145_728;
+   Level_Fog_Cap       : constant U64 := 1_048_576;
 
    procedure Configure_Arenas
      (Static_Ptr : System.Address;

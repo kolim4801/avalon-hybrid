@@ -1703,15 +1703,16 @@ static bool load_lvl_state(const uint8_t *blob, size_t blob_sz, ModLvlState *st)
         }
     } else if (st->hdr.layer1_off != 0 &&
         !extract_lvl_section(blob, blob_sz, st->hdr.layer1_off, cells * sizeof(uint16_t), &st->layer1)) return false;
+    size_t mask_bytes = (st->hdr.map_flags & SOA_LVL_FLAG_MASK16) ? cells * sizeof(uint16_t) : cells;
     if (st->hdr.collision_off != 0) {
-        if (!extract_lvl_section(blob, blob_sz, st->hdr.collision_off, cells, &st->collision)) return false;
+        if (!extract_lvl_section(blob, blob_sz, st->hdr.collision_off, mask_bytes, &st->collision)) return false;
     } else {
-        if (!soa_buf_append_zero(&st->collision, cells)) return false;
+        if (!soa_buf_append_zero(&st->collision, mask_bytes)) return false;
     }
     if (st->hdr.los_off != 0) {
-        if (!extract_lvl_section(blob, blob_sz, st->hdr.los_off, cells, &st->los)) return false;
+        if (!extract_lvl_section(blob, blob_sz, st->hdr.los_off, mask_bytes, &st->los)) return false;
     } else {
-        if (!soa_buf_append_zero(&st->los, cells)) return false;
+        if (!soa_buf_append_zero(&st->los, mask_bytes)) return false;
     }
     if (!extract_lvl_section(blob, blob_sz, st->hdr.props_off,
                              (size_t)st->hdr.prop_count * sizeof(SoaLvlProp), &st->props)) return false;
@@ -1910,7 +1911,7 @@ static bool apply_one_lvl_patch(SoaPackCtx *ctx, ModLvlState *st, const char *ab
                 tr.set_title_id = (uint16_t)patch_kv_ulong(kvs, nkv, "set_title", 0xFFFFu);
                 tr.flags = (uint16_t)patch_kv_ulong(kvs, nkv, "flags", 1);
 
-                if (st->collision.data && tr.tile_x0 >= 0 && tr.tile_x0 < (int16_t)st->hdr.width &&
+                if (!(st->hdr.map_flags & SOA_LVL_FLAG_MASK16) && st->collision.data && tr.tile_x0 >= 0 && tr.tile_x0 < (int16_t)st->hdr.width &&
                     tr.tile_y0 >= 0 && tr.tile_y0 < (int16_t)st->hdr.height) {
                     size_t idx = (size_t)tr.tile_y0 * (size_t)st->hdr.width + (size_t)tr.tile_x0;
                     if (idx < st->collision.size) st->collision.data[idx] = 1;

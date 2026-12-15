@@ -771,7 +771,8 @@ int main(int argc, char **argv)
             bool moving = can_steer && (move_dx != 0 || move_dy != 0);
             bool move_requested = hold_moved || moving ||
                 (can_steer && in_world && !rmb_latch_active && (input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u);
-            bool active = !ctx.world_idle_can_sleep || moving || interpolating || pending_edges != 0u ||
+            if (move_requested) ctx.world_idle_can_sleep = false;
+            bool active = !ctx.world_idle_can_sleep || moving || move_requested || interpolating || pending_edges != 0u ||
                 ui_consumed || border_interacted || (input.buttons_mask & SOA_IN_MOUSE_L) != 0u;
             if (active) accum_ns += dt_ns;
             unsigned ticks = 0;

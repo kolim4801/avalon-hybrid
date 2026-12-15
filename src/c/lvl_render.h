@@ -17,6 +17,7 @@ typedef struct SoaSortRenderItem {
     uint16_t tint_rgb565;
     uint8_t  kind;     /* 0=prop, 1=hero_layered, 2=entity */
     uint8_t  is_champ;
+    uint8_t  blend_mode;
     uint16_t hp_pct;
 } SoaSortRenderItem;
 
