@@ -48,6 +48,9 @@ typedef struct SoaUiState {
     bool disp_dirty, fs_dirty, minimap_dirty, autopickup_dirty;
     bool border_active;
     bool touch_loot_labels;
+    bool touch_rmb_mode;
+    bool touch_scout_mode;
+    bool touch_cam_recenter;
     int8_t touch_stick_dx, touch_stick_dy;
     int32_t touch_stick_px, touch_stick_py;
     bool touch_stick_active;

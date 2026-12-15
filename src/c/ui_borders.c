@@ -9,10 +9,17 @@
 
 enum {
     STICK_CX = 66,
-    STICK_CY = 412,
-    STICK_R  = 46,
-    STICK_HIT_R = 56
+    STICK_CY = 392,
+    STICK_R  = 54,
+    STICK_HIT_R = 64
 };
+
+typedef enum BorderMode {
+    BORDER_FOLIO = 0,
+    BORDER_TOUCH_GAME = 1,
+    BORDER_TOUCH_DIALOGUE = 2,
+    BORDER_TOUCH_PANEL = 3
+} BorderMode;
 
 static uint16_t scale_rgb565(uint16_t c, uint32_t mr, uint32_t mg, uint32_t mb) {
     uint32_t r = (((c >> 11) & 31u) * mr) >> 8;
@@ -190,9 +197,43 @@ static void draw_parchment_plaque(const SoaPakMapping *pak, uint8_t lang,
     soa_bmp_font_set_alpha(255);
 }
 
-static bool touch_bezel_visible(const SoaUiState *ui, const SoaCoreState *st) {
-    return ui->touch_bar_visible && st->screen_mode == SOA_SCREEN_IN_GAME &&
-           ui->active_panel == SOA_PANEL_NONE && !st->cnv_active;
+static BorderMode resolve_border_mode(const SoaUiState *ui, const SoaCoreState *st) {
+    if (!ui->touch_bar_visible || st->screen_mode != SOA_SCREEN_IN_GAME) return BORDER_FOLIO;
+    if (st->cnv_active) return BORDER_TOUCH_DIALOGUE;
+    if (ui->active_panel != SOA_PANEL_NONE) return BORDER_TOUCH_PANEL;
+    return BORDER_TOUCH_GAME;
+}
+
+static int32_t dialogue_choice_count(const SoaUiState *ui, const SoaCoreState *st) {
+    int32_t n = ui->cnv_vis_count > 0 ? (int32_t)ui->cnv_vis_count : (int32_t)st->cnv_choices;
+    if (n < 1) n = 1;
+    if (n > 6) n = 6;
+    return n;
+}
+
+static bool panel_needs_confirm(uint8_t panel) {
+    return panel == SOA_PANEL_STATS || panel == SOA_PANEL_RELIQUARY ||
+           panel == SOA_PANEL_CRUCIBLE || panel == SOA_PANEL_VAULT ||
+           panel == SOA_PANEL_GAMBLE || panel == SOA_PANEL_ENDGAME;
+}
+
+static const char *panel_title(uint8_t panel, bool de) {
+    switch ((SoaPanelId)panel) {
+        case SOA_PANEL_INVENTORY: return de ? "Inventar" : "Inventory";
+        case SOA_PANEL_STATS:     return de ? "Charakter" : "Stats";
+        case SOA_PANEL_RELIQUARY: return de ? "Reliquien" : "Reliquary";
+        case SOA_PANEL_CRUCIBLE:  return de ? "Tiegel" : "Crucible";
+        case SOA_PANEL_VAULT:     return de ? "Tresor" : "Vault";
+        case SOA_PANEL_GAMBLE:    return de ? "Glücksspiel" : "Gamble";
+        case SOA_PANEL_MODS:      return "Mods";
+        case SOA_PANEL_ENDGAME:   return "Endgame";
+        case SOA_PANEL_ESCAPE:    return de ? "System" : "Menu";
+        case SOA_PANEL_JOURNAL:   return de ? "Tagebuch" : "Journal";
+        case SOA_PANEL_MERCHANT:  return de ? "Händler" : "Merchant";
+        case SOA_PANEL_DISPLAY:   return de ? "Anzeige" : "Display";
+        case SOA_PANEL_NONE:      return "";
+    }
+    return "";
 }
 
 static bool update_stick_from_point(SoaUiState *ui, float px, float py) {
@@ -214,82 +255,71 @@ static bool update_stick_from_point(SoaUiState *ui, float px, float py) {
     float ny = dy / dist;
     ui->touch_stick_dx = (int8_t)lroundf(nx * scale * 127.0f);
     ui->touch_stick_dy = (int8_t)lroundf(ny * scale * 127.0f);
-    ui->touch_stick_px = (int32_t)lroundf(nx * (clamped * 30.0f / (float)STICK_R));
-    ui->touch_stick_py = (int32_t)lroundf(ny * (clamped * 30.0f / (float)STICK_R));
+    ui->touch_stick_px = (int32_t)lroundf(nx * (clamped * 34.0f / (float)STICK_R));
+    ui->touch_stick_py = (int32_t)lroundf(ny * (clamped * 34.0f / (float)STICK_R));
     ui->touch_stick_active = true;
     return true;
 }
 
-static bool dispatch_border_click(SoaUiState *ui, const SoaCoreState *st, int32_t mx, int32_t my) {
-    if (!touch_bezel_visible(ui, st)) {
-        if (st->screen_mode == SOA_SCREEN_IN_GAME && pt_in_rect(mx, my, 12, 514, 108, 60)) {
-            ui->active_panel = (ui->active_panel == SOA_PANEL_DISPLAY) ? SOA_PANEL_NONE : SOA_PANEL_DISPLAY;
-            return true;
-        }
-        return false;
-    }
-    /* Left thumb zone */
-    if (pt_in_rect(mx, my, 12, 16, 52, 34)) {
-        soa_ui_save_game(ui, st->lang);
-        return true;
-    }
-    if (pt_in_rect(mx, my, 68, 16, 52, 34)) {
-        ui->active_panel = SOA_PANEL_DISPLAY;
-        return true;
-    }
-    if (pt_in_rect(mx, my, 12, 56, 108, 42)) {
-        soa_ui_post_action(SOA_IN_DOCTRINE);
-        return true;
-    }
-    if (pt_in_rect(mx, my, 12, 104, 52, 34)) {
-        ui->touch_loot_labels = !ui->touch_loot_labels;
-        return true;
-    }
-    if (pt_in_rect(mx, my, 68, 104, 52, 34)) {
-        ui->disp_minimap = !ui->disp_minimap;
-        ui->minimap_dirty = true;
-        return true;
-    }
-    if (pt_in_rect(mx, my, 12, 144, 108, 52)) {
+static bool dispatch_touch_game_click(SoaUiState *ui, int32_t mx, int32_t my) {
+    /* Left bezel: tactical functions absent from original 800x600 HUD */
+    if (pt_in_rect(mx, my, 12, 16, 108, 52)) {
         soa_ui_post_action(SOA_IN_PAUSE);
         return true;
     }
-    if (pt_in_rect(mx, my, 12, 516, 108, 44)) {
+    if (pt_in_rect(mx, my, 12, 76, 108, 44)) {
+        soa_ui_post_action(SOA_IN_DOCTRINE);
+        return true;
+    }
+    if (pt_in_rect(mx, my, 12, 128, 108, 44)) {
+        soa_ui_post_action(SOA_IN_STEALTH_SYNC);
+        return true;
+    }
+    if (pt_in_rect(mx, my, 12, 180, 52, 42)) {
+        ui->touch_loot_labels = !ui->touch_loot_labels;
+        return true;
+    }
+    if (pt_in_rect(mx, my, 68, 180, 52, 42)) {
+        bool turning_off = ui->touch_scout_mode;
+        ui->touch_scout_mode = !ui->touch_scout_mode;
+        if (turning_off) ui->touch_cam_recenter = true;
+        return true;
+    }
+    if (pt_in_rect(mx, my, 12, 516, 52, 44)) {
+        soa_ui_post_action(SOA_IN_LANG_TOGGLE);
+        return true;
+    }
+    if (pt_in_rect(mx, my, 68, 516, 52, 44)) {
         ui->active_panel = SOA_PANEL_DISPLAY;
         return true;
     }
-    /* Right thumb zone */
-    if (pt_in_rect(mx, my, 944, 16, 52, 34)) {
-        ui->active_panel = SOA_PANEL_INVENTORY;
-        return true;
-    }
-    if (pt_in_rect(mx, my, 1000, 16, 52, 34)) {
-        ui->active_panel = SOA_PANEL_STATS;
-        return true;
-    }
-    if (pt_in_rect(mx, my, 944, 56, 108, 40)) {
+
+    /* Right bezel: Swap, 2x2 Quick-Cast (5-8), Tap L/R, Combat, Action, System */
+    if (pt_in_rect(mx, my, 944, 16, 108, 48)) {
         soa_ui_post_action(SOA_IN_WEAPON_SWAP);
         return true;
     }
+    static const int32_t skill_x[4] = {944, 1000, 944, 1000};
+    static const int32_t skill_y[4] = {74, 74, 126, 126};
     static const uint32_t skill_acts[4] = {
         SOA_IN_SKILL_1, SOA_IN_SKILL_2, SOA_IN_SKILL_3, SOA_IN_SKILL_4
     };
     for (int32_t i = 0; i < 4; ++i) {
-        if (pt_in_rect(mx, my, 944, 102 + i * 42, 108, 35)) {
+        if (pt_in_rect(mx, my, skill_x[i], skill_y[i], 52, 46)) {
             soa_ui_post_action(skill_acts[i]);
             return true;
         }
     }
-    if (pt_in_rect(mx, my, 944, 278, 108, 56)) {
+    if (pt_in_rect(mx, my, 944, 184, 108, 56)) {
+        ui->touch_rmb_mode = !ui->touch_rmb_mode;
+        return true;
+    }
+    if (pt_in_rect(mx, my, 944, 254, 108, 66)) {
         soa_ui_post_action(SOA_IN_COMBAT);
         return true;
     }
-    if (pt_in_rect(mx, my, 944, 344, 108, 60)) {
+    if (pt_in_rect(mx, my, 944, 332, 108, 66)) {
         soa_ui_post_action(SOA_IN_INTERACT);
-        return true;
-    }
-    if (pt_in_rect(mx, my, 944, 414, 108, 60)) {
-        soa_ui_post_action(SOA_IN_CAST);
         return true;
     }
     if (pt_in_rect(mx, my, 944, 516, 108, 44)) {
@@ -297,6 +327,62 @@ static bool dispatch_border_click(SoaUiState *ui, const SoaCoreState *st, int32_
         return true;
     }
     return false;
+}
+
+static bool dispatch_border_click(SoaUiState *ui, const SoaCoreState *st, int32_t mx, int32_t my) {
+    BorderMode mode = resolve_border_mode(ui, st);
+    if (mode == BORDER_FOLIO) {
+        if (st->screen_mode == SOA_SCREEN_IN_GAME && pt_in_rect(mx, my, 12, 514, 108, 60)) {
+            ui->active_panel = (ui->active_panel == SOA_PANEL_DISPLAY) ? SOA_PANEL_NONE : SOA_PANEL_DISPLAY;
+            return true;
+        }
+        return false;
+    }
+    if (mode == BORDER_TOUCH_DIALOGUE) {
+        if (pt_in_rect(mx, my, 12, 72, 108, 46)) {
+            soa_ui_post_action(SOA_IN_LANG_TOGGLE);
+            return true;
+        }
+        if (pt_in_rect(mx, my, 12, 516, 108, 46)) {
+            soa_ui_post_action(SOA_IN_ESCAPE);
+            return true;
+        }
+        int32_t count = dialogue_choice_count(ui, st);
+        for (int32_t i = 0; i < count; ++i) {
+            if (pt_in_rect(mx, my, 944, 24 + i * 74, 108, 62)) {
+                soa_core_cnv_choose((uint8_t)i);
+                ui->cnv_vis_count = 0;
+                if (soa_core_is_merchant_open() != 0) ui->active_panel = SOA_PANEL_MERCHANT;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (mode == BORDER_TOUCH_PANEL) {
+        if (pt_in_rect(mx, my, 12, 72, 108, 46)) {
+            soa_ui_post_action(SOA_IN_LANG_TOGGLE);
+            return true;
+        }
+        if (pt_in_rect(mx, my, 12, 516, 108, 46)) {
+            ui->active_panel = SOA_PANEL_NONE;
+            ui->mods_page = 0;
+            return true;
+        }
+        if (ui->active_panel == SOA_PANEL_INVENTORY && pt_in_rect(mx, my, 944, 16, 108, 52)) {
+            soa_ui_post_action(SOA_IN_WEAPON_SWAP);
+            return true;
+        }
+        if (panel_needs_confirm(ui->active_panel) && pt_in_rect(mx, my, 944, 16, 108, 52)) {
+            soa_ui_post_action(SOA_IN_CONFIRM);
+            return true;
+        }
+        if (ui->active_panel != SOA_PANEL_DISPLAY && pt_in_rect(mx, my, 944, 516, 108, 44)) {
+            ui->active_panel = SOA_PANEL_DISPLAY;
+            return true;
+        }
+        return false;
+    }
+    return dispatch_touch_game_click(ui, mx, my);
 }
 
 bool soa_ui_handle_border_input(
@@ -320,14 +406,20 @@ bool soa_ui_handle_border_input(
     ui->touch_stick_px = 0;
     ui->touch_stick_py = 0;
 
-    bool show_touch = touch_bezel_visible(ui, st);
-    if (show_touch && touch && touch->mode != SOA_TM_NONE && touch->mode != SOA_TM_DEAD) {
-        if (!update_stick_from_point(ui, touch->f[0].x, touch->f[0].y) && touch->mode == SOA_TM_TWO) {
-            (void)update_stick_from_point(ui, touch->f[1].x, touch->f[1].y);
+    BorderMode mode = resolve_border_mode(ui, st);
+    if (mode == BORDER_TOUCH_GAME) {
+        if (touch && touch->mode != SOA_TM_NONE && touch->mode != SOA_TM_DEAD) {
+            if (!update_stick_from_point(ui, touch->f[0].x, touch->f[0].y) && touch->mode == SOA_TM_TWO) {
+                (void)update_stick_from_point(ui, touch->f[1].x, touch->f[1].y);
+            }
         }
-    }
-    if (show_touch && !ui->touch_stick_active && (buttons_mask & SOA_IN_MOUSE_L) != 0u) {
-        (void)update_stick_from_point(ui, (float)canvas_mx, (float)canvas_my);
+        if (!ui->touch_stick_active && (buttons_mask & SOA_IN_MOUSE_L) != 0u) {
+            (void)update_stick_from_point(ui, (float)canvas_mx, (float)canvas_my);
+        }
+        if (mouse_clicked && ui->touch_scout_mode &&
+            hypotf((float)(canvas_mx - STICK_CX), (float)(canvas_my - STICK_CY)) <= 12.0f) {
+            ui->touch_cam_recenter = true;
+        }
     }
 
     bool in_border = (canvas_mx < SOA_43_BORDER_W) ||
@@ -341,16 +433,20 @@ bool soa_ui_handle_border_input(
 
 static void draw_compass_rose(const SoaPakMapping *pak, uint8_t lang, const SoaUiState *ui,
                               uint16_t *fb, int32_t w, int32_t h, int32_t mx, int32_t my) {
+    bool scout = ui->touch_scout_mode;
     bool hovered = hypotf((float)(mx - STICK_CX), (float)(my - STICK_CY)) <= (float)STICK_HIT_R;
     shade_rect_rgb565(fb, w, h, STICK_CX - STICK_R - 4, STICK_CY - STICK_R - 4,
-                      (STICK_R + 4) * 2, (STICK_R + 4) * 2, 238u, 232u, 218u);
-    draw_disc_rgb565(fb, w, h, STICK_CX, STICK_CY, STICK_R, 0x9C8Cu, 0x5288u);
+                      (STICK_R + 4) * 2, (STICK_R + 4) * 2,
+                      scout ? 244u : 238u, scout ? 216u : 232u, scout ? 176u : 218u);
+    draw_disc_rgb565(fb, w, h, STICK_CX, STICK_CY, STICK_R,
+                     scout ? 0xA489u : 0x9C8Cu, scout ? 0xFFE0u : 0x5288u);
     draw_circle_ring(fb, w, h, STICK_CX, STICK_CY, STICK_R - 3, STICK_R,
-                     hovered || ui->touch_stick_active ? 0xFFE0u : 0x5288u);
-    draw_circle_ring(fb, w, h, STICK_CX, STICK_CY, STICK_R - 14, STICK_R - 12, 0x8C51u);
+                     hovered || ui->touch_stick_active || scout ? 0xFFE0u : 0x5288u);
+    draw_circle_ring(fb, w, h, STICK_CX, STICK_CY, STICK_R - 14, STICK_R - 12,
+                     scout ? 0xC462u : 0x8C51u);
     soa_fill_rect_rgb565(fb, w, h, STICK_CX - STICK_R + 8, STICK_CY, (STICK_R - 8) * 2, 1, 0x8C51u);
     soa_fill_rect_rgb565(fb, w, h, STICK_CX, STICK_CY - STICK_R + 8, 1, (STICK_R - 8) * 2, 0x8C51u);
-    soa_bmp_font_set_alpha(200);
+    soa_bmp_font_set_alpha(205);
     soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, STICK_CX - 10, STICK_CX + 10,
                                STICK_CY - STICK_R + 5, "N", 0x5288u, fb, w, h,
                                0, 0, SOA_43_BORDER_W, h);
@@ -367,10 +463,230 @@ static void draw_compass_rose(const SoaPakMapping *pak, uint8_t lang, const SoaU
 
     int32_t px = STICK_CX + ui->touch_stick_px;
     int32_t py = STICK_CY + ui->touch_stick_py;
-    draw_disc_rgb565(fb, w, h, px, py, 13,
-                     ui->touch_stick_active ? 0xC462u : 0x8C51u,
-                     ui->touch_stick_active || hovered ? 0xFFE0u : 0x5288u);
+    draw_disc_rgb565(fb, w, h, px, py, 14,
+                     (ui->touch_stick_active || scout) ? 0xC462u : 0x8C51u,
+                     (ui->touch_stick_active || hovered || scout) ? 0xFFE0u : 0x5288u);
     draw_disc_rgb565(fb, w, h, px, py, 5, 0xFFE0u, 0x5288u);
+}
+
+static void render_folio_borders(
+    const SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st,
+    uint16_t *fb, int32_t w, int32_t h, int32_t atk, int32_t hit, int32_t cast)
+{
+    const uint8_t lang = st->lang;
+    const bool de = (lang == 1);
+    const bool ingame = (st->screen_mode == SOA_SCREEN_IN_GAME);
+    draw_parchment_plaque(pak, lang, fb, w, h, 14, 20, 104, 44,
+                          de ? "Avalon" : "Siege of", de ? "Zitadelle" : "Avalon",
+                          false, false, false);
+    draw_parchment_plaque(pak, lang, fb, w, h, 946, 20, 104, 44,
+                          de ? "Chronik" : "Citadel", "v1.0.2",
+                          false, false, false);
+    if (!ingame) return;
+
+    static const char *const src_en[3] = {"Mouse", "Pad", "Touch"};
+    static const char *const src_de[3] = {"Maus", "Pad", "Touch"};
+    static const char *const doc_en[4] = {"Hold", "Kite", "Peel", "Cast"};
+    static const char *const doc_de[4] = {"Halt", "Abst.", "Schutz", "Zaub."};
+    char line[64];
+    soa_bmp_font_set_alpha(180);
+    snprintf(line, sizeof(line), "%s  4:3",
+             (de ? src_de : src_en)[ui->input_source < 3 ? ui->input_source : 0]);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, 12, 120, 518, line, 0x39A4u,
+                               fb, w, h, 12, 504, 120, 548);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, 12, 120, 546,
+                               de ? "F10: Anzeige" : "F10: Display", 0x39A4u,
+                               fb, w, h, 12, 536, 120, 582);
+
+    snprintf(line, sizeof(line), "Ch.%u", (unsigned)st->chapter_id);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, 12, 120, 110, line, 0x39A4u,
+                               fb, w, h, 12, 100, 120, 140);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 140,
+                               st->ruleset ? "ARPG-D2" : (de ? "Klassisch" : "Classic"), 0x39A4u,
+                               fb, w, h, 12, 130, 120, 165);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 166,
+                               (de ? doc_de : doc_en)[st->doctrine < 4 ? st->doctrine : 0], 0x39A4u,
+                               fb, w, h, 12, 156, 120, 192);
+    snprintf(line, sizeof(line), "%d/%d/%d Hz", atk, hit, cast);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 194, line, 0x39A4u,
+                               fb, w, h, 12, 184, 120, 220);
+    if (st->paused || st->combat_on) {
+        draw_parchment_plaque(pak, lang, fb, w, h, 16, 232, 100, 32,
+                              st->paused ? "Pause" : (de ? "Kampf" : "Combat"), NULL,
+                              false, true, false);
+    }
+
+    static const char *const keys_en[5] = {"Space: Pause", "W: Swap", "Q: Cast", "Alt: Loot", "F5 / F9"};
+    static const char *const keys_de[5] = {"Leer: Pause", "W: Waffe", "Q: Zaub.", "Alt: Beute", "F5 / F9"};
+    const char *const *keys = de ? keys_de : keys_en;
+    for (int32_t i = 0; i < 5; ++i) {
+        soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 944, 1052, 110 + i * 24,
+                                   keys[i], 0x39A4u, fb, w, h, 944, 100, 1052, 260);
+    }
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, 944, 1052, 530,
+                               "Avalon 4:3", 0xFFFFu, fb, w, h, 944, 510, 1052, 570);
+    soa_bmp_font_set_alpha(255);
+}
+
+static void render_touch_game_borders(
+    const SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st,
+    uint16_t *fb, int32_t w, int32_t h, int32_t mx, int32_t my,
+    int32_t atk, int32_t hit, int32_t cast)
+{
+    static const char *const doc_en[4] = {"Hold", "Kite", "Peel", "Cast"};
+    static const char *const doc_de[4] = {"Halt", "Abst.", "Schutz", "Zaub."};
+    const uint8_t lang = st->lang;
+    const bool de = (lang == 1);
+    const uint8_t doc_idx = st->doctrine < 4 ? st->doctrine : 0;
+
+    const char *pause_sub = st->paused ? (de ? "AKTIV" : "PAUSED")
+        : (st->queued_order_valid ? (de ? "Befehl" : "Order") : (de ? "Leer" : "Space"));
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 16, 108, 52,
+                          "Pause", pause_sub,
+                          pt_in_rect(mx, my, 12, 16, 108, 52), st->paused != 0, true);
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 76, 108, 44,
+                          de ? "Taktik" : "Doctrine", (de ? doc_de : doc_en)[doc_idx],
+                          pt_in_rect(mx, my, 12, 76, 108, 44), false, false);
+    bool stealth_on = (st->stealth_sync != 0 || st->shadow_active != 0);
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 128, 108, 44,
+                          de ? "Schleich." : "Stealth",
+                          st->stealth_sync ? (de ? "Sync AN" : "Sync ON") : (de ? "Sync AUS" : "Sync OFF"),
+                          pt_in_rect(mx, my, 12, 128, 108, 44), stealth_on, false);
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 180, 52, 42,
+                          de ? "Beute" : "Loot", NULL,
+                          pt_in_rect(mx, my, 12, 180, 52, 42), ui->touch_loot_labels, false);
+    draw_parchment_plaque(pak, lang, fb, w, h, 68, 180, 52, 42,
+                          de ? "Spähen" : "Scout",
+                          ui->touch_scout_mode ? (de ? "Zent." : "Cntr") : (de ? "Kam." : "Cam"),
+                          pt_in_rect(mx, my, 68, 180, 52, 42), ui->touch_scout_mode, false);
+
+    char mini[64];
+    snprintf(mini, sizeof(mini), "Ch.%u %s", (unsigned)st->chapter_id,
+             st->ruleset ? "ARPG" : (de ? "Klass." : "Classic"));
+    soa_bmp_font_set_alpha(200);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 232, mini, 0x39A4u,
+                               fb, w, h, 12, 226, 120, 254);
+    snprintf(mini, sizeof(mini), "%s: %d/%d/%d", de ? "Takt" : "Hz", atk, hit, cast);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 254, mini, 0x39A4u,
+                               fb, w, h, 12, 248, 120, 276);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 282,
+                               ui->touch_scout_mode ? (de ? "Kompass: Spähen" : "Compass: Scout")
+                                                    : (de ? "Kompass: Gehen" : "Compass: Walk"),
+                               ui->touch_scout_mode ? 0x3145u : 0x5288u,
+                               fb, w, h, 12, 276, 120, 304);
+    soa_bmp_font_set_alpha(255);
+
+    draw_compass_rose(pak, lang, ui, fb, w, h, mx, my);
+
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 516, 52, 44,
+                          "EN/DE", st->lang ? "DE" : "EN",
+                          pt_in_rect(mx, my, 12, 516, 52, 44), false, false);
+    draw_parchment_plaque(pak, lang, fb, w, h, 68, 516, 52, 44,
+                          de ? "Anz." : "Disp", "F10",
+                          pt_in_rect(mx, my, 68, 516, 52, 44), false, false);
+
+    /* Right bezel: Swap, 2x2 Quick-Cast 5-8, Tap L/R, Combat, Action, Status, System */
+    draw_parchment_plaque(pak, lang, fb, w, h, 944, 16, 108, 48,
+                          de ? "Waffe" : "Swap",
+                          st->weapon_swapped ? (de ? "Bogen" : "Bow") : (de ? "Schwert" : "Sword"),
+                          pt_in_rect(mx, my, 944, 16, 108, 48), st->weapon_swapped != 0, false);
+    static const int32_t sx[4] = {944, 1000, 944, 1000};
+    static const int32_t sy[4] = {74, 74, 126, 126};
+    static const char *const k_lbl_en[4] = {"S1", "S2", "S3", "S4"};
+    static const char *const k_lbl_de[4] = {"Z1", "Z2", "Z3", "Z4"};
+    static const char *const k_sub[4]    = {"5", "6", "7", "8"};
+    for (int32_t i = 0; i < 4; ++i) {
+        draw_parchment_plaque(pak, lang, fb, w, h, sx[i], sy[i], 52, 46,
+                              de ? k_lbl_de[i] : k_lbl_en[i], k_sub[i],
+                              pt_in_rect(mx, my, sx[i], sy[i], 52, 46), false, false);
+    }
+    draw_parchment_plaque(pak, lang, fb, w, h, 944, 184, 108, 56,
+                          ui->touch_rmb_mode ? (de ? "Tipp: R" : "Tap: R") : (de ? "Tipp: L" : "Tap: L"),
+                          ui->touch_rmb_mode ? (de ? "Rechtsklick" : "RMB Atk/Cast")
+                                             : (de ? "Linksklick" : "Left / Move"),
+                          pt_in_rect(mx, my, 944, 184, 108, 56), ui->touch_rmb_mode, false);
+    draw_parchment_plaque(pak, lang, fb, w, h, 944, 254, 108, 66,
+                          de ? "Kampf" : "Combat", st->combat_on ? (de ? "AN" : "ON") : (de ? "AUS" : "OFF"),
+                          pt_in_rect(mx, my, 944, 254, 108, 66), st->combat_on != 0, true);
+    draw_parchment_plaque(pak, lang, fb, w, h, 944, 332, 108, 66,
+                          de ? "Aktion" : "Action", de ? "Beute / Reden" : "Loot / Talk",
+                          pt_in_rect(mx, my, 944, 332, 108, 66), false, true);
+
+    shade_rect_rgb565(fb, w, h, 948, 414, 100, 82, 232u, 224u, 206u);
+    soa_bmp_font_set_alpha(195);
+    snprintf(mini, sizeof(mini), "%s %d/%d/%d", de ? "Takt" : "Ticks", atk, hit, cast);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 948, 1048, 426, mini, 0x39A4u,
+                               fb, w, h, 948, 414, 1048, 456);
+    const char *st_line = st->shadow_active ? (de ? "Schatten AN" : "Shadow ON")
+        : (ui->touch_rmb_mode ? (de ? "Modus: RMB" : "Mode: RMB")
+                              : (de ? "Citadel Touch" : "Citadel Touch"));
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 948, 1048, 456, st_line, 0x5288u,
+                               fb, w, h, 948, 446, 1048, 494);
+    soa_bmp_font_set_alpha(255);
+
+    draw_parchment_plaque(pak, lang, fb, w, h, 944, 516, 108, 44,
+                          de ? "Menü" : "System", "Esc",
+                          pt_in_rect(mx, my, 944, 516, 108, 44), false, false);
+}
+
+static void render_touch_dialogue_borders(
+    const SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st,
+    uint16_t *fb, int32_t w, int32_t h, int32_t mx, int32_t my)
+{
+    const uint8_t lang = st->lang;
+    const bool de = (lang == 1);
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 16, 108, 44,
+                          de ? "Gespräch" : "Dialogue", de ? "Auswahl" : "Respond",
+                          false, false, false);
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 72, 108, 46,
+                          "EN / DE", st->lang ? "DE" : "EN",
+                          pt_in_rect(mx, my, 12, 72, 108, 46), false, false);
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 516, 108, 46,
+                          de ? "Schließen" : "Close", "Esc",
+                          pt_in_rect(mx, my, 12, 516, 108, 46), false, false);
+
+    int32_t count = dialogue_choice_count(ui, st);
+    for (int32_t i = 0; i < count; ++i) {
+        char lbl[24], sub[16];
+        snprintf(lbl, sizeof(lbl), "%s %d", de ? "Antwort" : "Choice", i + 1);
+        snprintf(sub, sizeof(sub), "[%d]", i + 1);
+        int32_t y = 24 + i * 74;
+        draw_parchment_plaque(pak, lang, fb, w, h, 944, y, 108, 62,
+                              lbl, sub, pt_in_rect(mx, my, 944, y, 108, 62), false, true);
+    }
+}
+
+static void render_touch_panel_borders(
+    const SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st,
+    uint16_t *fb, int32_t w, int32_t h, int32_t mx, int32_t my)
+{
+    const uint8_t lang = st->lang;
+    const bool de = (lang == 1);
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 16, 108, 44,
+                          panel_title(ui->active_panel, de), "4:3",
+                          false, false, false);
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 72, 108, 46,
+                          "EN / DE", st->lang ? "DE" : "EN",
+                          pt_in_rect(mx, my, 12, 72, 108, 46), false, false);
+    draw_parchment_plaque(pak, lang, fb, w, h, 12, 516, 108, 46,
+                          de ? "Zurück" : "Close", "Esc",
+                          pt_in_rect(mx, my, 12, 516, 108, 46), false, true);
+
+    if (ui->active_panel == SOA_PANEL_INVENTORY) {
+        draw_parchment_plaque(pak, lang, fb, w, h, 944, 16, 108, 52,
+                              de ? "Waffe" : "Swap",
+                              st->weapon_swapped ? (de ? "Bogen" : "Bow") : (de ? "Schwert" : "Sword"),
+                              pt_in_rect(mx, my, 944, 16, 108, 52), st->weapon_swapped != 0, false);
+    } else if (panel_needs_confirm(ui->active_panel)) {
+        draw_parchment_plaque(pak, lang, fb, w, h, 944, 16, 108, 52,
+                              de ? "Bestät." : "Confirm", "Enter",
+                              pt_in_rect(mx, my, 944, 16, 108, 52), false, true);
+    }
+    if (ui->active_panel != SOA_PANEL_DISPLAY) {
+        draw_parchment_plaque(pak, lang, fb, w, h, 944, 516, 108, 44,
+                              de ? "Anz." : "Disp", "F10",
+                              pt_in_rect(mx, my, 944, 516, 108, 44), false, false);
+    }
 }
 
 void soa_ui_compose_43_borders(
@@ -387,7 +703,6 @@ void soa_ui_compose_43_borders(
         return;
     }
 
-    /* Shift tightly packed 800x600 frame into centered 4:3 window cleanly with zero heap allocation. */
     for (int32_t y = canvas_h - 1; y >= 0; --y) {
         memmove(fb_rgb565 + (size_t)y * (size_t)canvas_w + SOA_43_BORDER_W,
                 fb_rgb565 + (size_t)y * SOA_43_GAME_W,
@@ -395,7 +710,6 @@ void soa_ui_compose_43_borders(
     }
 
     const uint8_t lang = st->lang;
-    const bool de = (lang == 1);
     const bool ingame = (st->screen_mode == SOA_SCREEN_IN_GAME);
     const int32_t rx = SOA_43_BORDER_W + SOA_43_GAME_W;
     int32_t atk = 0, hit = 0, cast = 0, restr = 0;
@@ -405,7 +719,6 @@ void soa_ui_compose_43_borders(
     paint_parchment_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, 0, SOA_43_BORDER_W, ingame);
     paint_parchment_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, rx, SOA_43_BORDER_W, ingame);
 
-    /* Authentic Avalon checkered outer borders + carved sepia inner viewport rails. */
     draw_checker_strip_v(fb_rgb565, canvas_w, canvas_h, 0, 8, 16);
     draw_checker_strip_v(fb_rgb565, canvas_w, canvas_h, canvas_w - 8, 8, 16);
     draw_checker_strip_h(fb_rgb565, canvas_w, canvas_h, 8, SOA_43_BORDER_W - 6, 0, 8, 16);
@@ -422,7 +735,6 @@ void soa_ui_compose_43_borders(
     soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, 8, 8, SOA_43_BORDER_W - 14, 1, 0x5288u);
     soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, rx + 6, 8, SOA_43_BORDER_W - 14, 1, 0x5288u);
 
-    /* Left and right carved inner rails framing the centered 800x600 screen. */
     soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, SOA_43_BORDER_W - 6, 0, 2, canvas_h, 0x8C51u);
     soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, SOA_43_BORDER_W - 4, 0, 2, canvas_h, 0x5288u);
     soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, SOA_43_BORDER_W - 2, 0, 2, canvas_h, 0x3145u);
@@ -430,134 +742,22 @@ void soa_ui_compose_43_borders(
     soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, rx + 2, 0, 2, canvas_h, 0x5288u);
     soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, rx + 4, 0, 2, canvas_h, 0x8C51u);
 
-    if (touch_bezel_visible(ui, st)) {
-        static const char *const doc_en[4] = {"Hold", "Kite", "Peel", "Cast"};
-        static const char *const doc_de[4] = {"Halt", "Abst.", "Schutz", "Zaub."};
-        uint8_t doc_idx = st->doctrine < 4 ? st->doctrine : 0;
-
-        /* Left border: movement stick + tactical utility plaques */
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 12, 16, 52, 34,
-                              de ? "Sp." : "Save", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 12, 16, 52, 34), false, false);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 68, 16, 52, 34,
-                              de ? "Anz." : "Disp", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 68, 16, 52, 34), false, false);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 12, 56, 108, 42,
-                              de ? "Taktik" : "Stance", (de ? doc_de : doc_en)[doc_idx],
-                              pt_in_rect(canvas_mx, canvas_my, 12, 56, 108, 42), false, false);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 12, 104, 52, 34,
-                              de ? "Beute" : "Loot", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 12, 104, 52, 34), ui->touch_loot_labels, false);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 68, 104, 52, 34,
-                              de ? "Karte" : "Map", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 68, 104, 52, 34), ui->disp_minimap, false);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 12, 144, 108, 52,
-                              st->paused ? (de ? "Weiter" : "Resume") : "Pause", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 12, 144, 108, 52), st->paused != 0, true);
-
-        char mini[64];
-        snprintf(mini, sizeof(mini), "Ch.%u  %s", (unsigned)st->chapter_id, st->ruleset ? "ARPG" : "Classic");
-        soa_bmp_font_set_alpha(200);
-        soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 232, mini, 0x39A4u,
-                                   fb_rgb565, canvas_w, canvas_h, 12, 224, 120, 260);
-        snprintf(mini, sizeof(mini), "%s: %d/%d/%d", de ? "Takt" : "Hz",
-                 atk, hit, cast);
-        soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 256, mini, 0x39A4u,
-                                   fb_rgb565, canvas_w, canvas_h, 12, 248, 120, 286);
-        soa_bmp_font_set_alpha(255);
-
-        draw_compass_rose(pak, lang, ui, fb_rgb565, canvas_w, canvas_h, canvas_mx, canvas_my);
-
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 12, 516, 108, 44,
-                              "Touch 4:3", "F10",
-                              pt_in_rect(canvas_mx, canvas_my, 12, 516, 108, 44), false, false);
-
-        /* Right border: weapon, quick-cast spells, combat/action/cast */
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 944, 16, 52, 34,
-                              "Inv", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 944, 16, 52, 34), false, false);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 1000, 16, 52, 34,
-                              "Char", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 1000, 16, 52, 34), false, false);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 944, 56, 108, 40,
-                              de ? "Waffe" : "Swap",
-                              st->weapon_swapped ? (de ? "Bogen" : "Bow") : (de ? "Schwert" : "Sword"),
-                              pt_in_rect(canvas_mx, canvas_my, 944, 56, 108, 40), st->weapon_swapped != 0, false);
-        for (int32_t i = 0; i < 4; ++i) {
-            char sp[32];
-            snprintf(sp, sizeof(sp), "%s %d", de ? "Zaub." : "Spell", i + 1);
-            int32_t y = 102 + i * 42;
-            draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 944, y, 108, 35,
-                                  sp, NULL,
-                                  pt_in_rect(canvas_mx, canvas_my, 944, y, 108, 35), false, false);
-        }
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 944, 278, 108, 56,
-                              de ? "Kampf" : "Combat", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 944, 278, 108, 56), st->combat_on != 0, true);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 944, 344, 108, 60,
-                              de ? "Aktion" : "Action", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 944, 344, 108, 60), false, true);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 944, 414, 108, 60,
-                              de ? "Wirken" : "Cast", NULL,
-                              pt_in_rect(canvas_mx, canvas_my, 944, 414, 108, 60), false, true);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 944, 516, 108, 44,
-                              de ? "Menü" : "Menu", "Esc",
-                              pt_in_rect(canvas_mx, canvas_my, 944, 516, 108, 44), false, false);
-    } else {
-        /* Decorative Citadel Folio Borders (for Mouse/KB, Gamepad, or Menus/Panels) */
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 14, 20, 104, 44,
-                              de ? "Avalon" : "Siege of", de ? "Zitadelle" : "Avalon",
-                              false, false, false);
-        draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 946, 20, 104, 44,
-                              de ? "Chronik" : "Citadel", "v1.0.1",
-                              false, false, false);
-
-        if (ingame) {
-            static const char *const src_en[3] = {"Mouse", "Pad", "Touch"};
-            static const char *const src_de[3] = {"Maus", "Pad", "Touch"};
-            static const char *const doc_en[4] = {"Hold", "Kite", "Peel", "Cast"};
-            static const char *const doc_de[4] = {"Halt", "Abst.", "Schutz", "Zaub."};
-            char line[64];
-            soa_bmp_font_set_alpha(180);
-            snprintf(line, sizeof(line), "%s  4:3",
-                     (de ? src_de : src_en)[ui->input_source < 3 ? ui->input_source : 0]);
-            soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, 12, 120, 518, line, 0x39A4u,
-                                       fb_rgb565, canvas_w, canvas_h, 12, 504, 120, 548);
-            soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, 12, 120, 546,
-                                       de ? "F10: Anzeige" : "F10: Display", 0x39A4u,
-                                       fb_rgb565, canvas_w, canvas_h, 12, 536, 120, 582);
-
-            snprintf(line, sizeof(line), "Ch.%u", (unsigned)st->chapter_id);
-            soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, 12, 120, 110, line, 0x39A4u,
-                                       fb_rgb565, canvas_w, canvas_h, 12, 100, 120, 140);
-            soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 140,
-                                       st->ruleset ? "ARPG-D2" : (de ? "Klassisch" : "Classic"), 0x39A4u,
-                                       fb_rgb565, canvas_w, canvas_h, 12, 130, 120, 165);
-            soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 166,
-                                       (de ? doc_de : doc_en)[st->doctrine < 4 ? st->doctrine : 0], 0x39A4u,
-                                       fb_rgb565, canvas_w, canvas_h, 12, 156, 120, 192);
-            snprintf(line, sizeof(line), "%d/%d/%d Hz", atk, hit, cast);
-            soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 12, 120, 194, line, 0x39A4u,
-                                       fb_rgb565, canvas_w, canvas_h, 12, 184, 120, 220);
-            if (st->paused || st->combat_on) {
-                draw_parchment_plaque(pak, lang, fb_rgb565, canvas_w, canvas_h, 16, 232, 100, 32,
-                                      st->paused ? "Pause" : (de ? "Kampf" : "Combat"), NULL,
-                                      false, true, false);
-            }
-
-            static const char *const keys_en[5] = {"Space: Pause", "W: Swap", "Q: Cast", "Alt: Loot", "F5 / F9"};
-            static const char *const keys_de[5] = {"Leer: Pause", "W: Waffe", "Q: Zaub.", "Alt: Beute", "F5 / F9"};
-            const char *const *keys = de ? keys_de : keys_en;
-            for (int32_t i = 0; i < 5; ++i) {
-                soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 944, 1052, 110 + i * 24,
-                                           keys[i], 0x39A4u, fb_rgb565, canvas_w, canvas_h,
-                                           944, 100, 1052, 260);
-            }
-            soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, 944, 1052, 530,
-                                       "Avalon 4:3", 0xFFFFu, fb_rgb565, canvas_w, canvas_h,
-                                       944, 510, 1052, 570);
-            soa_bmp_font_set_alpha(255);
-        }
+    switch (resolve_border_mode(ui, st)) {
+        case BORDER_TOUCH_GAME:
+            render_touch_game_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
+                                      canvas_mx, canvas_my, atk, hit, cast);
+            break;
+        case BORDER_TOUCH_DIALOGUE:
+            render_touch_dialogue_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
+                                          canvas_mx, canvas_my);
+            break;
+        case BORDER_TOUCH_PANEL:
+            render_touch_panel_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
+                                       canvas_mx, canvas_my);
+            break;
+        case BORDER_FOLIO:
+            render_folio_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h, atk, hit, cast);
+            break;
     }
 
     if (!ui->hide_sw_cursor) {

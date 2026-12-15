@@ -625,6 +625,7 @@ int main(int argc, char **argv)
         uint32_t fade_start_ms = 0;
         uint32_t shake_until_ms = 0;
         int32_t pan_off_x = 0, pan_off_y = 0;
+        int64_t scout_rem_x = 0, scout_rem_y = 0;
         uint32_t hold_move_next_ms = 0;
         bool fx_active = false, fading = false, camera_settling = false;
         bool interpolating = false;
@@ -711,8 +712,13 @@ int main(int argc, char **argv)
                 ui.active_panel == SOA_PANEL_NONE && !st.cnv_active && !st.paused;
             bool in_world = !in_border && game_mx >= 0 && game_mx < vp_w &&
                 game_my >= 0 && game_my < vp_h;
+            if (!(ui.border_active && ui.touch_bar_visible)) {
+                ui.touch_rmb_mode = false;
+                ui.touch_scout_mode = false;
+            }
+            const bool rmb_latch_active = ui.border_active && ui.touch_bar_visible && ui.touch_rmb_mode;
             bool hold_moved = false;
-            if (!ui_consumed && !ui.touch_stick_active && can_steer && in_world &&
+            if (!ui_consumed && !rmb_latch_active && !ui.touch_stick_active && can_steer && in_world &&
                 (input.buttons_mask & SOA_IN_MOUSE_L) != 0u &&
                 (input.pressed_edge_mask & SOA_IN_MOUSE_L) == 0u &&
                 (hold_move_next_ms == 0u || (int32_t)(now_ms - hold_move_next_ms) >= 0)) {
@@ -723,8 +729,8 @@ int main(int argc, char **argv)
             if ((input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u)
                 hold_move_next_ms = now_ms + 80u;
             if ((input.buttons_mask & SOA_IN_MOUSE_L) == 0u) hold_move_next_ms = 0u;
-            int8_t move_dx = ui.touch_stick_active ? ui.touch_stick_dx : sdl.move_dx;
-            int8_t move_dy = ui.touch_stick_active ? ui.touch_stick_dy : sdl.move_dy;
+            int8_t move_dx = (ui.touch_stick_active && !ui.touch_scout_mode) ? ui.touch_stick_dx : sdl.move_dx;
+            int8_t move_dy = (ui.touch_stick_active && !ui.touch_scout_mode) ? ui.touch_stick_dy : sdl.move_dy;
             soa_core_move_dir(can_steer ? move_dx : 0, can_steer ? move_dy : 0);
             SoaInputState core_in = input;
             core_in.tick_dt_ms = 40u;
@@ -738,6 +744,14 @@ int main(int argc, char **argv)
                     core_in.buttons_mask &= ~(SOA_IN_MOUSE_L | SOA_IN_MOUSE_R);
                 }
                 if (st.screen_mode == SOA_SCREEN_IN_GAME) {
+                    if (in_world && rmb_latch_active) {
+                        if ((core_in.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u) {
+                            core_in.pressed_edge_mask = (core_in.pressed_edge_mask & ~SOA_IN_MOUSE_L) | SOA_IN_MOUSE_R;
+                        }
+                        if ((core_in.buttons_mask & SOA_IN_MOUSE_L) != 0u) {
+                            core_in.buttons_mask = (core_in.buttons_mask & ~SOA_IN_MOUSE_L) | SOA_IN_MOUSE_R;
+                        }
+                    }
                     int32_t clamped_mx = game_mx < 0 ? 0 : (game_mx >= vp_w ? (vp_w > 0 ? vp_w - 1 : 0) : game_mx);
                     int32_t clamped_my = game_my < 0 ? 0 : (game_my >= vp_h ? (vp_h > 0 ? vp_h - 1 : 0) : game_my);
                     core_in.mouse_x = ui.cam_x + clamped_mx;
@@ -756,7 +770,7 @@ int main(int argc, char **argv)
             }
             bool moving = can_steer && (move_dx != 0 || move_dy != 0);
             bool move_requested = hold_moved || moving ||
-                (can_steer && in_world && (input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u);
+                (can_steer && in_world && !rmb_latch_active && (input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u);
             bool active = !ctx.world_idle_can_sleep || moving || interpolating || pending_edges != 0u ||
                 ui_consumed || border_interacted || (input.buttons_mask & SOA_IN_MOUSE_L) != 0u;
             if (active) accum_ns += dt_ns;
@@ -812,9 +826,28 @@ int main(int argc, char **argv)
             soa_core_get_state(&st);
             ecnt = soa_core_get_entities_with_ids(ent_buf, ent_ids, 128u);
             bool map_changed = st.cur_map_idx != last_map_idx;
-            if (move_requested || map_changed || st.player_x != prev_st.player_x || st.player_y != prev_st.player_y) {
+            if (ui.touch_cam_recenter || move_requested || map_changed || st.player_x != prev_st.player_x || st.player_y != prev_st.player_y) {
                 pan_off_x = 0;
                 pan_off_y = 0;
+                scout_rem_x = 0;
+                scout_rem_y = 0;
+                ui.touch_cam_recenter = false;
+                if (move_requested || map_changed) {
+                    ui.touch_scout_mode = false;
+                }
+            } else if (ui.touch_stick_active && ui.touch_scout_mode &&
+                       st.screen_mode == SOA_SCREEN_IN_GAME && ui.active_panel == SOA_PANEL_NONE && !st.cnv_active) {
+                int32_t max_x = (int32_t)st.map_width * 64;
+                int32_t max_y = (int32_t)st.map_height * 32;
+                int64_t denom = INT64_C(127000000000);
+                int64_t nx = scout_rem_x + (int64_t)ui.touch_stick_dx * (int64_t)dt_ns * 340;
+                int64_t ny = scout_rem_y + (int64_t)ui.touch_stick_dy * (int64_t)dt_ns * 340;
+                pan_off_x += (int32_t)(nx / denom);
+                pan_off_y += (int32_t)(ny / denom);
+                scout_rem_x = nx % denom;
+                scout_rem_y = ny % denom;
+                if (pan_off_x < -max_x) pan_off_x = -max_x; else if (pan_off_x > max_x) pan_off_x = max_x;
+                if (pan_off_y < -max_y) pan_off_y = -max_y; else if (pan_off_y > max_y) pan_off_y = max_y;
             } else if (can_steer && sdl.input_source != SOA_INPUT_SRC_MOUSE) {
                 int32_t max_x = (int32_t)st.map_width * 64;
                 int32_t max_y = (int32_t)st.map_height * 32;

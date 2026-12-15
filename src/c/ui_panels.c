@@ -43,6 +43,13 @@ void soa_ui_post_action(uint32_t action) {
     else if (action == SOA_IN_INTERACT) key = SDLK_e;
     else if (action == SOA_IN_CAST) key = SDLK_q;
     else if (action == SOA_IN_DOCTRINE) key = SDLK_d;
+    else if (action == SOA_IN_STEALTH_SYNC) key = SDLK_s;
+    else if (action == SOA_IN_LANG_TOGGLE) key = SDLK_l;
+    else if (action == SOA_IN_CONFIRM) key = SDLK_RETURN;
+    else if (action == SOA_IN_CHOICE_1) key = SDLK_1;
+    else if (action == SOA_IN_CHOICE_2) key = SDLK_2;
+    else if (action == SOA_IN_CHOICE_3) key = SDLK_3;
+    else if (action == SOA_IN_CHOICE_4) key = SDLK_4;
     else if (action == SOA_IN_SKILL_1) key = SDLK_5;
     else if (action == SOA_IN_SKILL_2) key = SDLK_6;
     else if (action == SOA_IN_SKILL_3) key = SDLK_7;

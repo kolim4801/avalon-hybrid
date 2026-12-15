@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.2 — 2026-12-15
+
+### Innovative Zero-Duplicate 4:3 Citadel Parchment Touch Bezel
+
+- **Context-Adaptive Touch Bezel (`src/c/ui_borders.c`, `src/c/ui_panels.{h,c}`, `src/c/main.c`):** Introduced context-adaptive `BORDER_TOUCH_GAME`, `BORDER_TOUCH_DIALOGUE`, and `BORDER_TOUCH_PANEL` modes removing duplicate HUD buttons (`Inv`, `Char`, `Map`, `Cast`, `Save`, double `Disp`) while cleanly exposing hard-to-reach controls.
+- **New Touch Controls:** Instant Right-Click Tap Latch (`touch_rmb_mode`), Dual-Mode Compass Rose (Walk vs. Scout camera panning even while paused + auto recenter), Stealth Sync, Companion Doctrine, Loot Labels, 2x2 Quick-Cast slots `5–8`, Live `EN/DE` toggle, Smart Action, Dialogue choices `1–6`, and Panel `Close` / `Confirm` / `Swap`.
+- **Widescreen Protection:** Widescreen (`16:10` / `16:9`) remains 100% border-free.
+- **Platform & Localization Sync:** GoodOldGames.dev 20-language translation sync + MSI Claw handheld (with `300x450` AVIF menu card) and Khadas VIM1S Linux ARM64 deployments.
+
 ## v1.0.1 — 2026-12-15
 
 ### 4:3 Citadel Parchment Borders & Pillarbox Touchscreen Controls

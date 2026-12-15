@@ -989,7 +989,7 @@ package body SoA.World is
             S.Has_Oathword := False;
             S.Active_Charm_Mask := 0;
             S.Player_Pox_Id := Resolve_Hero_Pox (Ctx);
-            Set_Status (S, "Siege of Avalon v1.0.1 Ready", "Belagerung von Avalon v1.0.1 Bereit");
+            Set_Status (S, "Siege of Avalon v1.0.2 Ready", "Belagerung von Avalon v1.0.2 Bereit");
 
             if Has_Cfg and then Cfg.Start_Map_Hash /= 0 and then Ctx.Pak_Base /= System.Null_Address and then Has_Pak_Cache then
                Find_Map_By_Hash32 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cfg.Start_Map_Hash, Start_M, Found_M);

@@ -10,6 +10,7 @@
 #include "audio_stream.h"
 #include "audio_alsa_dma.h"
 #include "lvl_render.h"
+#include "ui_borders.h"
 
 #include <errno.h>
 #include <math.h>
@@ -331,6 +332,58 @@ static int check_core_audio(const char *pak_path) {
 
     g_track_allocs = 0;
     CHECK(g_tracked_allocs == 0u);
+    {
+        SoaUiState ui;
+        soa_ui_init(&ui, "/tmp");
+        ui.border_active = true;
+        ui.touch_bar_visible = true;
+        SoaCoreState bst = {0};
+        bst.screen_mode = SOA_SCREEN_IN_GAME;
+        bool want_quit = false;
+
+        /* Zero duplicate HUD buttons in BORDER_TOUCH_GAME */
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 955, 25, &bst, &want_quit));
+        CHECK(ui.active_panel == SOA_PANEL_NONE);
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 1015, 25, &bst, &want_quit));
+        CHECK(ui.active_panel == SOA_PANEL_NONE);
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 80, 115, &bst, &want_quit));
+        CHECK(!ui.disp_minimap);
+
+        /* Innovative controls: Tap L/R latch, Scout mode + recenter, Loot labels */
+        CHECK(!ui.touch_rmb_mode);
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 990, 210, &bst, &want_quit));
+        CHECK(ui.touch_rmb_mode);
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 990, 210, &bst, &want_quit));
+        CHECK(!ui.touch_rmb_mode);
+
+        CHECK(!ui.touch_scout_mode);
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 90, 200, &bst, &want_quit));
+        CHECK(ui.touch_scout_mode && !ui.touch_cam_recenter);
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 90, 200, &bst, &want_quit));
+        CHECK(!ui.touch_scout_mode && ui.touch_cam_recenter);
+
+        ui.touch_cam_recenter = false;
+        ui.touch_scout_mode = true;
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 66, 392, &bst, &want_quit));
+        CHECK(ui.touch_cam_recenter && ui.touch_stick_active);
+
+        CHECK(!ui.touch_loot_labels);
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 30, 200, &bst, &want_quit));
+        CHECK(ui.touch_loot_labels);
+
+        /* Context-adaptive Dialogue & Panel modes */
+        bst.cnv_active = 1;
+        bst.cnv_choices = 2;
+        ui.cnv_vis_count = 2;
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 990, 50, &bst, &want_quit));
+        CHECK(ui.cnv_vis_count == 0);
+
+        bst.cnv_active = 0;
+        ui.active_panel = SOA_PANEL_INVENTORY;
+        CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 60, 535, &bst, &want_quit));
+        CHECK(ui.active_panel == SOA_PANEL_NONE);
+        CHECK(!want_quit);
+    }
     soa_final();
     CHECK(munmap(slab, SOA_SLAB_BYTES) == 0);
     soa_pak_close(&pak);
@@ -422,6 +475,8 @@ int main(int argc, char **argv) {
     CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", true, "on", "P6\n1064 600\n255\n", 1064u * 600u) == 0);
     CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:10", true, NULL, "P6\n960 600\n255\n", 960u * 600u) == 0);
     CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:9", true, NULL, "P6\n1064 600\n255\n", 1064u * 600u) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:10", true, "on", "P6\n960 600\n255\n", 960u * 600u) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:9", true, "on", "P6\n1064 600\n255\n", 1064u * 600u) == 0);
     printf("PHASE6_SMOOTHNESS_OK\n");
     return 0;
 }
