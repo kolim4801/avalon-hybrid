@@ -11,8 +11,8 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 - Website, Guides & Downloads (`v1.0.3`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
 - Good Old Games Dev Portal: https://goodoldgames.dev
 - Documentation Subpages: [Guides & Screenshots](https://goodoldgames.dev/en/page/siege-of-avalon-guides-and-screenshots) · [7 Bilingual Mods](https://goodoldgames.dev/en/page/siege-of-avalon-mods-and-campaigns) · [D2 ARPG & Combat](https://goodoldgames.dev/en/page/siege-of-avalon-arpg-and-mechanics) · [Engine & Controls](https://goodoldgames.dev/en/page/siege-of-avalon-architecture-and-controls) · [Changelog & Credits](https://goodoldgames.dev/en/page/siege-of-avalon-changelog-and-credits)
-- YouTube Deep-Dive (9:00): https://www.youtube.com/watch?v=9sqalR6U4nU
-- YouTube Companion Short (0:47): https://www.youtube.com/shorts/UvNxhMheC4s
+- YouTube Deep-Dive (9:00): https://www.youtube.com/watch?v=hUoAsi7Aops
+- YouTube Companion Short (0:47): https://www.youtube.com/shorts/gE94ERYidN0
 - `v1.0.0 / v1.0.1 / v1.0.2 / v1.0.3` Devlog: https://goodoldgames.dev/en/post/devlog-siege-of-avalon-v100-ada2022-c23-arpg-bilingual-mods
 - Bug Forum & Community Hub: [Bug Forum (`#bugreport`)](https://goodoldgames.dev/en/social/hashtag/bugreport?content_type=thread) · [Port Forum Hub](https://goodoldgames.dev/en/social)
 - Support / Donate: [Donate & Support](https://goodoldgames.dev/en/page/donate)
