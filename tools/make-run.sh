@@ -9,6 +9,8 @@ case $1 in /*) tb=$1 ;; *) tb=$PWD/$1 ;; esac
 case $2 in /*) run=$2 ;; *) run=$PWD/$2 ;; esac
 [ -f "$tb" ] || die "missing tarball: $tb"
 [ "$tb" != "$run" ] || die 'input and output must differ'
+# shellcheck disable=SC3013 # Linux test supports inode identity.
+if [ -e "$run" ] && [ "$run" -ef "$tb" ]; then die 'input and output must differ'; fi
 base=${tb##*/}
 base=${base%.tar.gz}
 case $base in
@@ -84,15 +86,19 @@ tar xzf "$WORK_DIR/payload.tar.gz" -C "$WORK_DIR"
 PKG_DIR="$WORK_DIR/avalon-native-port-$VERSION-linux-$ARCH"
 if [ "${1:-}" = --cli ] || [ "${1:-}" = -- ]; then
     shift
-    rc=0; "$PKG_DIR/install" "$@" || rc=$?; exit "$rc"
+    rc=0; sh "$PKG_DIR/install" "$@" || rc=$?; exit "$rc"
 elif [ "$#" -gt 0 ] && [ "$1" != --gui ]; then
-    rc=0; "$PKG_DIR/install" "$@" || rc=$?; exit "$rc"
+    rc=0; sh "$PKG_DIR/install" "$@" || rc=$?; exit "$rc"
 fi
 [ "${1:-}" != --gui ] || shift
+if [ ! -x "$PKG_DIR/bin/avalon-setup-gui" ]; then
+    printf 'ERROR: Setup wizard is not executable; choose an executable TMPDIR or use --cli.\n' >&2
+    exit 1
+fi
 rc=0
 AVALON_PKG_DIR="$PKG_DIR" "$PKG_DIR/bin/avalon-setup-gui" "$@" || rc=$?
 if [ "$rc" -ne 0 ]; then
-    printf 'Setup wizard failed. Check SDL2/display availability, or use --cli --help.\n' >&2
+    printf 'Setup wizard failed. Check SDL2/display availability and whether TMPDIR permits execution, or use --cli --help.\n' >&2
 fi
 exit "$rc"
 __PAYLOAD_BELOW__
@@ -104,6 +110,6 @@ cat "$tb" >> "$pending"
 tail -n +"$n" "$pending" > "$work/check.tar.gz"
 cmp -s "$work/check.tar.gz" "$tb" || die 'payload check failed'
 chmod 755 "$pending"
-mv -f "$pending" "$run"
+mv -fT "$pending" "$run"
 pending=
 printf 'make-run: %s (sha256 %s)\n' "$run" "$sha"

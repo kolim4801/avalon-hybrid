@@ -7,8 +7,8 @@ package SoA.Items is
 
    Max_Level_Items   : constant := 2_048; -- 40 KB in Level_Arena
    Max_Vault_Items   : constant := 1_000; -- 20 KB in Static_Arena
-   Backpack_W        : constant := 10;
-   Backpack_H        : constant := 12;
+   Backpack_W        : constant := 12;
+   Backpack_H        : constant := 14;
    Max_Backpack_Items: constant := 120;
    Reliquary_W       : constant := 6;
    Reliquary_H       : constant := 4;
@@ -149,6 +149,18 @@ package SoA.Items is
      (Gear    : in out Hero_Gear_State;
       Slot    : Natural);
 
+   procedure Place_In_Backpack_At
+     (Gear       : in out Hero_Gear_State;
+      Item       : Item_Instance;
+      GX, GY, W, H : U16;
+      Ok         : out Boolean);
+
+   procedure Move_Backpack_Item
+     (Gear          : in out Hero_Gear_State;
+      Active_Idx    : U8;
+      New_X, New_Y, W, H : U16;
+      Ok            : out Boolean);
+
    procedure Place_In_Reliquary
      (Gear     : in out Hero_Gear_State;
       Item     : Item_Instance;
@@ -178,6 +190,8 @@ package SoA.Items is
    function Level_Item_Count return U16;
 
    --  1,000-slot Shared Citadel Vault (20 KB in Static Arena, persists across characters)
+   function Vault_Byte_Size return U32;
+   procedure Reset_Shared_Vault;
    procedure Init_Shared_Vault;
    procedure Vault_Deposit (Slot : U16; Item : Item_Instance; Ok : out Boolean);
    procedure Vault_Withdraw (Slot : U16; Out_Item : out Item_Instance; Ok : out Boolean);

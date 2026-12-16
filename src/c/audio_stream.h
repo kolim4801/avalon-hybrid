@@ -6,6 +6,7 @@
 #include "../abi/soa_pak_format.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 
 #define SOA_AUDIO_MAX_VOICES 8u
 #define SOA_AUDIO_RING_FRAMES 8192u
@@ -21,10 +22,12 @@ typedef struct SoaAudioVoice {
     uint32_t total_frames;
     uint32_t frame_cursor;
     uint32_t pitch_q16; /* 65536 = 1.0x */
+    uint32_t sample_rate;
     uint32_t frac_q16;
     uint32_t fade_q16; /* 0..65536 */
     int32_t fade_step;
     bool fading_out;
+    bool last_interval;
     int16_t cur_l, cur_r, prev_l, prev_r;
     uint32_t block_idx;
     uint16_t block_frame_pos;
@@ -40,7 +43,8 @@ typedef struct SoaAudioStream {
     SoaAudioVoice voices[SOA_AUDIO_MAX_VOICES];
     int16_t mix_ring[SOA_AUDIO_RING_FRAMES * 2u];
     int32_t scratch_mix[SOA_AUDIO_PERIOD_FRAMES * 2u];
-    uint32_t ring_write_pos;
+    _Atomic uint64_t ring_write_frames, ring_read_frames;
+    uint32_t sample_rate;
     uint32_t rng_state;
     bool headless;
     bool miniaudio_active;

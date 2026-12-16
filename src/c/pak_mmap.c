@@ -12,11 +12,34 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <errno.h>
+#include <pthread.h>
 
 #if SOA_HAVE_LIBURING
 #include <liburing.h>
+#endif
+
+static uint64_t g_next_mapping_gen = 1;
+typedef struct {
+    const SoaPakMapping *owner;
+    const uint8_t *base;
+    size_t size;
+    uint64_t mapping_gen;
+    bool closed;
+    uint32_t pin_count;
+} SoaPakSlot;
+static SoaPakSlot g_active_mappings[32];
+static pthread_mutex_t g_mapping_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#if SOA_HAVE_LIBURING
+static void soa_pak_drain_cqes(struct io_uring *ring) {
+    struct io_uring_cqe *cqe;
+    while (io_uring_peek_cqe(ring, &cqe) == 0) {
+        io_uring_cqe_seen(ring, cqe);
+    }
+}
 #endif
 
 uint64_t soa_pak_get_major_faults(void) {
@@ -26,12 +49,18 @@ uint64_t soa_pak_get_major_faults(void) {
     return (uint64_t)ru.ru_majflt;
 }
 
-bool soa_pak_open(SoaPakMapping *m, const char *pak_path) {
+static bool soa_pak_open_locked(SoaPakMapping *m, const char *pak_path) {
     if (!m || !pak_path) return false;
+    size_t slot = 32;
+    for (size_t i = 0; i < 32; i++) {
+        if (g_active_mappings[i].owner == m) return false;
+        if (!g_active_mappings[i].base && slot == 32) slot = i;
+    }
+    if (slot == 32) return false;
     memset(m, 0, sizeof(*m));
     m->fd = -1;
 
-    int fd = open(pak_path, O_RDONLY);
+    int fd = open(pak_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return false;
 
     struct stat st;
@@ -40,7 +69,14 @@ bool soa_pak_open(SoaPakMapping *m, const char *pak_path) {
         return false;
     }
 
-    if (!S_ISREG(st.st_mode) || (uint64_t)st.st_size < (uint64_t)SOA_PAGE_SIZE) {
+    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)SOA_PAGE_SIZE ||
+        (uint64_t)st.st_size > SIZE_MAX || g_next_mapping_gen == 0) {
+        close(fd);
+        return false;
+    }
+
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
         close(fd);
         return false;
     }
@@ -78,6 +114,7 @@ bool soa_pak_open(SoaPakMapping *m, const char *pak_path) {
     m->size = (size_t)st.st_size;
     m->hdr = hdr;
     m->page_fault_baseline = soa_pak_get_major_faults();
+    m->mapping_gen = g_next_mapping_gen++;
 
 #if SOA_HAVE_LIBURING
     if (io_uring_queue_init(16, &m->ring, 0) == 0) {
@@ -89,24 +126,79 @@ bool soa_pak_open(SoaPakMapping *m, const char *pak_path) {
     m->has_uring = false;
 #endif
 
+    g_active_mappings[slot] = (SoaPakSlot){ .owner = m, .base = m->base, .size = m->size, .mapping_gen = m->mapping_gen };
     return true;
 }
 
-void soa_pak_close(SoaPakMapping *m) {
+bool soa_pak_open(SoaPakMapping *m, const char *pak_path) {
+    pthread_mutex_lock(&g_mapping_lock);
+    bool result = soa_pak_open_locked(m, pak_path);
+    pthread_mutex_unlock(&g_mapping_lock);
+    return result;
+}
+
+static void soa_pak_close_locked(SoaPakMapping *m) {
     if (!m) return;
+    size_t slot = 0;
+    while (slot < 32 && g_active_mappings[slot].owner != m) slot++;
+    if (slot == 32) return;
 #if SOA_HAVE_LIBURING
     if (m->has_uring) {
+        soa_pak_drain_cqes(&m->ring);
         io_uring_queue_exit(&m->ring);
+        m->has_uring = false;
     }
 #endif
-    if (m->base && m->base != MAP_FAILED) {
-        munmap((void *)m->base, m->size);
-    }
     if (m->fd >= 0) {
         close(m->fd);
     }
+    SoaPakSlot *entry = &g_active_mappings[slot];
+    entry->closed = true;
+    entry->owner = NULL;
+    if (entry->pin_count == 0) {
+        munmap((void *)entry->base, entry->size);
+        memset(entry, 0, sizeof(*entry));
+    }
     memset(m, 0, sizeof(*m));
     m->fd = -1;
+}
+
+void soa_pak_close(SoaPakMapping *m) {
+    pthread_mutex_lock(&g_mapping_lock);
+    soa_pak_close_locked(m);
+    pthread_mutex_unlock(&g_mapping_lock);
+}
+
+bool soa_pak_retain(const SoaPakMapping *m) {
+    if (!m) return false;
+    bool retained = false;
+    pthread_mutex_lock(&g_mapping_lock);
+    for (size_t i = 0; i < 32; ++i) {
+        SoaPakSlot *entry = &g_active_mappings[i];
+        if (entry->base && !entry->closed && entry->base == m->base &&
+            entry->size == m->size && entry->mapping_gen == m->mapping_gen && entry->pin_count < UINT32_MAX) {
+            ++entry->pin_count;
+            retained = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mapping_lock);
+    return retained;
+}
+
+void soa_pak_release(const uint8_t *base, size_t size, uint64_t mapping_gen) {
+    pthread_mutex_lock(&g_mapping_lock);
+    for (size_t i = 0; i < 32; ++i) {
+        SoaPakSlot *entry = &g_active_mappings[i];
+        if (entry->base && entry->base == base && entry->size == size && entry->mapping_gen == mapping_gen) {
+            if (entry->pin_count > 0 && --entry->pin_count == 0 && entry->closed) {
+                munmap((void *)entry->base, entry->size);
+                memset(entry, 0, sizeof(*entry));
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mapping_lock);
 }
 
 static inline bool soa_span_in_bounds(uint64_t off, uint64_t len, uint64_t total) {
@@ -125,7 +217,7 @@ const SoaPakAssetEntry *soa_pak_assets(const SoaPakMapping *m) {
 const SoaItemRecord *soa_pak_get_item_record(const SoaPakMapping *m, uint16_t item_id) {
     if (!m || !m->base) return NULL;
     if ((uint32_t)item_id >= m->hdr.items_count) return NULL;
-    if (m->hdr.items_off + ((uint64_t)item_id + 1u) * sizeof(SoaItemRecord) > m->size) return NULL;
+    if (!soa_span_in_bounds(m->hdr.items_off, ((uint64_t)item_id + 1u) * sizeof(SoaItemRecord), m->size)) return NULL;
     return (const SoaItemRecord *)((const uint8_t *)m->base + m->hdr.items_off + (uint64_t)item_id * sizeof(SoaItemRecord));
 }
 
@@ -135,6 +227,7 @@ const uint8_t *soa_pak_asset_ptr(const SoaPakMapping *m, uint32_t asset_id, uint
     const SoaPakAssetEntry *entries = soa_pak_assets(m);
     if (!entries) return NULL;
     const SoaPakAssetEntry *entry = &entries[asset_id];
+    if (entry->asset_id != asset_id) return NULL;
     if (!soa_span_in_bounds(entry->offset, entry->size, m->size)) return NULL;
     if (out_size) *out_size = entry->size;
     return m->base + entry->offset;
@@ -143,16 +236,15 @@ const uint8_t *soa_pak_asset_ptr(const SoaPakMapping *m, uint32_t asset_id, uint
 uint32_t soa_pak_find_asset_by_name(const SoaPakMapping *m, const char *norm_name) {
     if (!m || !m->base || !norm_name) return SOA_INVALID_ASSET_ID;
 
-    char buf[1024];
+    char buf[1025];
     size_t out_len = 0;
     const char *src = norm_name;
 
-    // Skip leading './' or '/'
-    if (src[0] == '.' && src[1] == '/') {
-        src += 2;
-    }
-    while (*src == '/') {
-        src++;
+    // Treat both separators alike while stripping leading prefixes.
+    for (;;) {
+        if (src[0] == '.' && (src[1] == '/' || src[1] == '\\')) src += 2;
+        else if (*src == '/' || *src == '\\') src++;
+        else break;
     }
 
     bool last_was_slash = false;
@@ -163,15 +255,13 @@ uint32_t soa_pak_find_asset_by_name(const SoaPakMapping *m, const char *norm_nam
         }
         if (c == '/') {
             if (!last_was_slash) {
-                if (out_len < sizeof(buf) - 1) {
-                    buf[out_len++] = '/';
-                }
+                if (out_len == sizeof(buf) - 1) return SOA_INVALID_ASSET_ID;
+                buf[out_len++] = '/';
                 last_was_slash = true;
             }
         } else {
-            if (out_len < sizeof(buf) - 1) {
-                buf[out_len++] = (char)tolower((unsigned char)c);
-            }
+            if (out_len == sizeof(buf) - 1) return SOA_INVALID_ASSET_ID;
+            buf[out_len++] = (char)tolower((unsigned char)c);
             last_was_slash = false;
         }
     }
@@ -179,6 +269,7 @@ uint32_t soa_pak_find_asset_by_name(const SoaPakMapping *m, const char *norm_nam
     if (out_len > 1 && buf[out_len - 1] == '/') {
         out_len--;
     }
+    if (out_len > 1023) return SOA_INVALID_ASSET_ID;
     buf[out_len] = '\0';
 
     // Compute FNV-1a hash
@@ -193,6 +284,7 @@ uint32_t soa_pak_find_asset_by_name(const SoaPakMapping *m, const char *norm_nam
 
     for (uint32_t i = 0; i < m->hdr.asset_dir_count; i++) {
         const SoaPakAssetEntry *entry = &entries[i];
+        if (entry->asset_id != i) continue;
         if (entry->name_hash == h) {
             // Compare string bytes in string pool if name_str_id is valid
             // name_str_id can point to string table or string pool depending on layout,
@@ -204,7 +296,7 @@ uint32_t soa_pak_find_asset_by_name(const SoaPakMapping *m, const char *norm_nam
                 // Case-insensitive or exact compare? Normalized string in pool might be lowercase or exact.
                 // Let's do exact compare of lowercase or strncasecmp.
                 if (strncasecmp(name_ptr, buf, out_len) == 0) {
-                    return entry->asset_id != SOA_INVALID_ASSET_ID ? entry->asset_id : i;
+                    return i;
                 }
             }
         }
@@ -291,9 +383,12 @@ bool soa_pak_prefetch_range(SoaPakMapping *m, size_t byte_off, size_t byte_len) 
     size_t end = (byte_len > avail) ? m->size : (byte_off + byte_len);
     if (byte_off >= end) return true;
 
-    size_t page_mask = (size_t)SOA_PAGE_SIZE - 1;
-    size_t a_off = byte_off & ~page_mask;
-    size_t a_end = (end + page_mask) & ~page_mask;
+    long host_page_size = sysconf(_SC_PAGESIZE);
+    size_t page_size = host_page_size > 0 ? (size_t)host_page_size : 4096u;
+    size_t a_off = byte_off - byte_off % page_size;
+    size_t remainder = end % page_size;
+    size_t padding = remainder ? page_size - remainder : 0;
+    size_t a_end = end > SIZE_MAX - padding ? m->size : end + padding;
     if (a_end > m->size) a_end = m->size;
     size_t a_len = a_end > a_off ? a_end - a_off : 0;
 
@@ -302,15 +397,10 @@ bool soa_pak_prefetch_range(SoaPakMapping *m, size_t byte_off, size_t byte_len) 
     posix_madvise((void *)(m->base + a_off), a_len, POSIX_MADV_WILLNEED);
 
 #if SOA_HAVE_LIBURING
+    pthread_mutex_lock(&g_mapping_lock);
     if (m->has_uring) {
+        soa_pak_drain_cqes(&m->ring);
         struct io_uring_sqe *sqe = io_uring_get_sqe(&m->ring);
-        if (!sqe) {
-            struct io_uring_cqe *cqe = NULL;
-            if (io_uring_peek_cqe(&m->ring, &cqe) == 0 && cqe) {
-                io_uring_cqe_seen(&m->ring, cqe);
-                sqe = io_uring_get_sqe(&m->ring);
-            }
-        }
         if (sqe) {
             io_uring_prep_madvise(sqe, (void *)(m->base + a_off), (off_t)a_len, MADV_WILLNEED);
             if (io_uring_submit(&m->ring) >= 0) {
@@ -318,6 +408,7 @@ bool soa_pak_prefetch_range(SoaPakMapping *m, size_t byte_off, size_t byte_len) 
             }
         }
     }
+    pthread_mutex_unlock(&g_mapping_lock);
 #endif
 
     m->map_prefetch_calls++;
@@ -342,9 +433,12 @@ bool soa_pak_prefetch_map(SoaPakMapping *m, uint32_t map_id) {
     const SoaPakMapCluster *clusters = (const SoaPakMapCluster *)(m->base + maps_off);
     const SoaPakMapCluster *cluster = &clusters[map_id];
 
-    size_t byte_off = (size_t)cluster->cluster_page_offset * (size_t)SOA_PAGE_SIZE;
-    size_t byte_len = (size_t)cluster->cluster_byte_length;
-    soa_pak_prefetch_range(m, byte_off, byte_len);
+    uint64_t page_off = cluster->cluster_page_offset;
+    if (page_off > UINT64_MAX / SOA_PAGE_SIZE) return false;
+    uint64_t off = page_off * SOA_PAGE_SIZE;
+    uint64_t len = cluster->cluster_byte_length;
+    if (len == 0 || !soa_span_in_bounds(off, len, m->size)) return false;
+    if (!soa_pak_prefetch_range(m, (size_t)off, (size_t)len)) return false;
 
     uint32_t lvl_size = 0;
     const uint8_t *lvl_ptr = soa_pak_asset_ptr(m, cluster->asset_id, &lvl_size);

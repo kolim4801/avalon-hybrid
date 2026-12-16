@@ -9,6 +9,9 @@
 
 #include "soa_pack_common.h"
 
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian host required");
+_Static_assert(sizeof(float) == 4, "32-bit float required");
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wall"
 #pragma GCC diagnostic ignored "-Wextra"
@@ -79,7 +82,10 @@ static int16_t *resample_stereo_s16(const int16_t *src, size_t src_frames, uint3
         return NULL;
     }
     double ratio = (double)src_rate / 48000.0;
-    size_t dst_frames = (size_t)((double)src_frames / ratio);
+    if ((uint64_t)src_frames > UINT64_MAX / 48000u) return NULL;
+    uint64_t frames64 = (uint64_t)src_frames * 48000u / src_rate;
+    if (frames64 > UINT32_MAX || frames64 > SIZE_MAX / 4u || frames64 > UINT32_MAX / 4u) return NULL;
+    size_t dst_frames = (size_t)frames64;
     if (dst_frames == 0) dst_frames = 1;
     int16_t *dst = (int16_t *)malloc(dst_frames * 2 * sizeof(int16_t));
     if (!dst) return NULL;
@@ -177,51 +183,103 @@ bool soa_pack_audio_all(SoaPackCtx *ctx) {
         if (soa_ends_with(rel_path, ".wav")) {
             if (fsize < 12 || memcmp(bytes, "RIFF", 4) != 0 || memcmp(bytes + 8, "WAVE", 4) != 0) {
                 free(bytes);
-                continue;
+                success = false;
+                break;
             }
 
             uint16_t channels = 0;
             uint32_t sample_rate = 0;
             uint16_t bits_per_sample = 0;
             uint16_t audio_format = 0;
+            uint16_t block_align = 0;
             const uint8_t *data_ptr = NULL;
             size_t data_len = 0;
 
+            uint64_t riff_end = 8u + (uint64_t)soa_read_u32_le(bytes + 4);
+            size_t limit = riff_end <= fsize ? (size_t)riff_end : fsize;
+            bool malformed = riff_end > fsize || limit < 12;
             size_t offset = 12;
-            while (offset + 8 <= fsize) {
+            while (!malformed && limit - offset >= 8) {
                 uint32_t chunk_id = soa_read_u32_le(bytes + offset);
                 uint32_t chunk_size = soa_read_u32_le(bytes + offset + 4);
-                size_t next_offset = offset + 8 + chunk_size;
-                if (next_offset > fsize) {
-                    if (offset + 8 + chunk_size > fsize) {
-                        chunk_size = (uint32_t)(fsize - (offset + 8));
-                        next_offset = fsize;
-                    }
+                uint64_t padded_size = (uint64_t)chunk_size + (chunk_size & 1u);
+                if (padded_size > (uint64_t)(limit - offset - 8)) {
+                    malformed = true;
+                    break;
                 }
+                size_t next_offset = offset + 8 + (size_t)padded_size;
                 if (chunk_id == 0x20746d66u) { // "fmt "
-                    if (chunk_size >= 16 && offset + 8 + 16 <= fsize) {
+                    if (chunk_size >= 16) {
                         audio_format = soa_read_u16_le(bytes + offset + 8);
                         channels = soa_read_u16_le(bytes + offset + 10);
                         sample_rate = soa_read_u32_le(bytes + offset + 12);
+                        block_align = soa_read_u16_le(bytes + offset + 20);
                         bits_per_sample = soa_read_u16_le(bytes + offset + 22);
-                    }
+                    } else malformed = true;
                 } else if (chunk_id == 0x61746164u) { // "data"
                     data_ptr = bytes + offset + 8;
                     data_len = chunk_size;
                 }
                 offset = next_offset;
-                if (chunk_size % 2 != 0) offset += 1;
             }
 
-            if (!data_ptr || (audio_format != 1 && audio_format != 3) || (channels != 1 && channels != 2)) {
+            if (offset != limit) malformed = true;
+            if (malformed || !data_ptr || (audio_format != 1 && audio_format != 3 && audio_format != 0x11) ||
+                (channels != 1 && channels != 2) || !sample_rate || !data_len) {
                 free(bytes);
-                continue;
+                success = false;
+                break;
             }
 
             size_t src_frames = 0;
             int16_t *pcm_src = NULL;
 
-            if (audio_format == 1 && bits_per_sample == 16) {
+            if (audio_format == 0x11 && bits_per_sample == 4) {
+                size_t header = (size_t)channels * 4;
+                if (block_align < header || (block_align - header) % (4u * channels) != 0 ||
+                    data_len % block_align != 0) {
+                    free(bytes);
+                    success = false;
+                    break;
+                }
+                size_t frames_per_block = 1 + (block_align - header) * 2u / channels;
+                size_t blocks = data_len / block_align;
+                if (blocks > SIZE_MAX / frames_per_block / channels / sizeof(int16_t)) {
+                    free(bytes);
+                    success = false;
+                    break;
+                }
+                src_frames = blocks * frames_per_block;
+                pcm_src = malloc(src_frames * channels * sizeof(*pcm_src));
+                if (pcm_src) {
+                    for (size_t b = 0; b < blocks && !malformed; b++) {
+                        const uint8_t *block = data_ptr + b * block_align;
+                        int32_t pred[2], index[2];
+                        for (size_t c = 0; c < channels; c++) {
+                            pred[c] = (int16_t)soa_read_u16_le(block + c * 4);
+                            index[c] = block[c * 4 + 2];
+                            if (index[c] > 88) { malformed = true; break; }
+                            pcm_src[(b * frames_per_block) * channels + c] = (int16_t)pred[c];
+                        }
+                        for (size_t pos = header; pos < block_align && !malformed; pos += 4u * channels) {
+                            size_t frame = 1 + (pos - header) * 2u / channels;
+                            for (size_t c = 0; c < channels; c++) {
+                                for (size_t n = 0; n < 8; n++) {
+                                    uint8_t byte = block[pos + c * 4 + n / 2];
+                                    int code = (byte >> ((n & 1u) * 4)) & 15;
+                                    int step = soa_ima_step_table[index[c]];
+                                    int diff = (step >> 3) + ((code & 1) ? step >> 2 : 0) +
+                                               ((code & 2) ? step >> 1 : 0) + ((code & 4) ? step : 0);
+                                    pred[c] = soa_clamp_s32(pred[c] + ((code & 8) ? -diff : diff), -32768, 32767);
+                                    index[c] = soa_clamp_s32(index[c] + soa_ima_index_table[code], 0, 88);
+                                    pcm_src[((b * frames_per_block + frame + n) * channels) + c] = (int16_t)pred[c];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (malformed) { free(pcm_src); free(bytes); success = false; break; }
+            } else if (audio_format == 1 && bits_per_sample == 16 && data_len % (channels * 2u) == 0) {
                 src_frames = data_len / (channels * 2);
                 pcm_src = (int16_t *)malloc(data_len);
                 if (pcm_src) {
@@ -229,8 +287,13 @@ bool soa_pack_audio_all(SoaPackCtx *ctx) {
                         pcm_src[j] = (int16_t)soa_read_u16_le(data_ptr + j * 2);
                     }
                 }
-            } else if (audio_format == 1 && bits_per_sample == 8) {
+            } else if (audio_format == 1 && bits_per_sample == 8 && data_len % channels == 0) {
                 src_frames = data_len / channels;
+                if (src_frames * channels > SIZE_MAX / sizeof(int16_t)) {
+                    free(bytes);
+                    success = false;
+                    break;
+                }
                 pcm_src = (int16_t *)malloc(src_frames * channels * sizeof(int16_t));
                 if (pcm_src) {
                     for (size_t j = 0; j < src_frames * channels; ++j) {
@@ -239,9 +302,25 @@ bool soa_pack_audio_all(SoaPackCtx *ctx) {
                         pcm_src[j] = soa_clamp_s16(val);
                     }
                 }
+            } else if (audio_format == 3 && bits_per_sample == 32 && data_len % (channels * 4u) == 0) {
+                src_frames = data_len / (channels * 4u);
+                size_t samples = src_frames * channels;
+                pcm_src = (int16_t *)malloc(samples * sizeof(int16_t));
+                if (pcm_src) {
+                    for (size_t j = 0; j < samples; ++j) {
+                        uint32_t bits = soa_read_u32_le(data_ptr + j * 4u);
+                        float sample;
+                        memcpy(&sample, &bits, sizeof(sample));
+                        if (isnan(sample)) sample = 0.0f;
+                        if (sample > 1.0f) sample = 1.0f;
+                        if (sample < -1.0f) sample = -1.0f;
+                        pcm_src[j] = (int16_t)roundf(sample * 32767.0f);
+                    }
+                }
             } else {
                 free(bytes);
-                continue;
+                success = false;
+                break;
             }
 
             if (!pcm_src) {
@@ -256,6 +335,13 @@ bool soa_pack_audio_all(SoaPackCtx *ctx) {
             free(bytes);
 
             if (!resampled) {
+                success = false;
+                break;
+            }
+
+            if ((uint64_t)dst_frames * 4u + 24u > UINT32_MAX ||
+                (uint64_t)dst_frames * 4u + 24u > SIZE_MAX) {
+                free(resampled);
                 success = false;
                 break;
             }
@@ -302,9 +388,10 @@ bool soa_pack_audio_all(SoaPackCtx *ctx) {
             int16_t *mp3_pcm = drmp3_open_memory_and_read_pcm_frames_s16(bytes, fsize, &cfg, &mp3_frames, NULL);
             free(bytes);
 
-            if (!mp3_pcm || mp3_frames == 0) {
+            if (!mp3_pcm || mp3_frames == 0 || mp3_frames > SIZE_MAX) {
                 if (mp3_pcm) drmp3_free(mp3_pcm, NULL);
-                continue;
+                success = false;
+                break;
             }
 
             size_t dst_frames = 0;
@@ -316,8 +403,14 @@ bool soa_pack_audio_all(SoaPackCtx *ctx) {
                 break;
             }
 
-            size_t num_blocks = (dst_frames + 504) / 505;
+            size_t num_blocks = dst_frames / 505 + (dst_frames % 505 != 0);
             if (num_blocks == 0) num_blocks = 1;
+            if ((uint64_t)num_blocks * 512u + 24u > UINT32_MAX ||
+                (uint64_t)num_blocks * 512u + 24u > SIZE_MAX) {
+                free(resampled);
+                success = false;
+                break;
+            }
 
             SoaPackBuf out;
             soa_buf_init(&out);

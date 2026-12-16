@@ -1,6 +1,7 @@
 #include "bmp_font.h"
 
 #include <limits.h>
+#include <stddef.h>
 #include <string.h>
 
 typedef struct SoaGlyphMetric {
@@ -151,7 +152,17 @@ static uint8_t decode(const char **cursor) {
     const unsigned char *p = (const unsigned char *)*cursor;
     uint32_t cp = *p;
     ++*cursor;
-    if (cp < 0x80) return cp >= 0x20 || cp == '\r' || cp == '\n' ? (uint8_t)cp : '?';
+    if (cp < 0x80) {
+        if ((cp == 'a' || cp == 'o' || cp == 'u' || cp == 'A' || cp == 'O' || cp == 'U') &&
+            p[1] == 0xCC && p[2] == 0x88) {
+            *cursor += 2;
+            switch (cp) {
+                case 'a': return 0xE4; case 'o': return 0xF6; case 'u': return 0xFC;
+                case 'A': return 0xC4; case 'O': return 0xD6; default: return 0xDC;
+            }
+        }
+        return cp >= 0x20 || cp == '\r' || cp == '\n' ? (uint8_t)cp : '?';
+    }
     unsigned count;
     uint32_t minimum;
     if (cp >= 0xC2 && cp <= 0xDF) { count = 1; minimum = 0x80; cp &= 0x1F; }
@@ -162,8 +173,8 @@ static uint8_t decode(const char **cursor) {
         if ((p[i] & 0xC0) != 0x80) return '?';
         cp = (cp << 6) | (p[i] & 0x3F);
     }
-    *cursor += count;
     if (cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return '?';
+    *cursor += count;
     if (cp >= 0xA0 && cp <= 0xFF) return (uint8_t)cp;
     if (cp == 0x2018 || cp == 0x2019) return '\'';
     if (cp == 0x201C || cp == 0x201D) return '"';
@@ -307,22 +318,27 @@ int32_t soa_bmp_font_draw_wrapped(const SoaPakMapping *pak, uint8_t lang,
     const SoaBmpFont *font = load_font(pak, lang, kind);
     if (!font || !utf8) return 0;
     if (x1 <= x0) return y0;
+    if (clip_x0 < x0) clip_x0 = x0;
+    if (clip_x1 > x1) clip_x1 = x1;
     DrawTarget dst = {fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, tint_rgb565};
     int64_t y = y0, available = (int64_t)x1 - x0;
     const char *p = utf8;
     while (*p && y + font->line_h <= max_y) {
-        const char *start = p, *end = p, *space = NULL;
+        const char *start = p, *end = p;
+        ptrdiff_t space_off = -1;
         int64_t width = 0;
         while (*p && *p != '\r' && *p != '\n') {
             const char *next = p;
             uint8_t ch = decode(&next);
-            if (ch == ' ') space = p;
+            if (ch == ' ') space_off = p - start;
             int64_t next_width = width + advance(font, ch);
-            if (next_width > available) {
-                if (space && space > start) {
-                    end = space;
-                    p = space;
-                    while (*p == ' ') ++p;
+            int64_t drawn_right = width + font->glyphs[ch].adj_prev + font->glyphs[ch].sw;
+            if (next_width > available || drawn_right > available) {
+                if (space_off > 0) {
+                    const char *sp = start + space_off;
+                    end = sp;
+                    while (*sp == ' ') ++sp;
+                    p = sp;
                 } else if (p == start) {
                     /* A single oversized glyph must still make progress. */
                     end = next;

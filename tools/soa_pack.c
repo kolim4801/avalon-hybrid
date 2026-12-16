@@ -11,13 +11,15 @@
 #include <inttypes.h>
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <sys/mman.h>
+#include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include "soa_pak_format.h"
 #include "soa_pack_common.h"
+
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian host required");
 
 /* Helper dynamic buffer for building the pak file in memory */
 typedef struct {
@@ -40,9 +42,18 @@ static void buf_free(SoaOutBuf *b) {
 }
 
 static void buf_ensure(SoaOutBuf *b, size_t additional) {
-    if (b->size + additional > b->capacity) {
-        size_t new_cap = b->capacity ? b->capacity * 2 : 65536;
-        while (b->size + additional > new_cap) {
+    if (additional > SIZE_MAX - b->size) {
+        fprintf(stderr, "Out of memory (size overflow)\n");
+        exit(1);
+    }
+    size_t needed = b->size + additional;
+    if (needed > b->capacity) {
+        size_t new_cap = b->capacity ? b->capacity : 65536;
+        while (needed > new_cap) {
+            if (new_cap > SIZE_MAX / 2) {
+                new_cap = needed;
+                break;
+            }
             new_cap *= 2;
         }
         uint8_t *new_data = realloc(b->data, new_cap);
@@ -76,14 +87,18 @@ static inline bool span_in_bounds(uint64_t off, uint64_t len, uint64_t total) {
     return off <= total && len <= total - off;
 }
 
+static bool pak_span(uint64_t off, uint64_t len, uint64_t total, uint64_t align) {
+    return off >= SOA_PAGE_SIZE && off % align == 0 && span_in_bounds(off, len, total);
+}
+
 bool soa_pack_verify_file(const char *pak_path) {
-    int fd = open(pak_path, O_RDONLY);
+    int fd = open(pak_path, O_RDONLY | O_NONBLOCK);
     if (fd < 0) {
         fprintf(stderr, "Failed to open pak file: %s\n", pak_path);
         return false;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0 || (uintmax_t)st.st_size > SIZE_MAX) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uintmax_t)st.st_size > SIZE_MAX) {
         fprintf(stderr, "Failed to determine pak file size: %s\n", pak_path);
         close(fd);
         return false;
@@ -94,11 +109,18 @@ bool soa_pack_verify_file(const char *pak_path) {
         close(fd);
         return false;
     }
-    void *mapping = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (mapping == MAP_FAILED) {
-        fprintf(stderr, "Failed to map pak file: %s\n", pak_path);
+    uint8_t *mapping = malloc(fsize);
+    if (!mapping) {
+        fprintf(stderr, "Failed to allocate pak file buffer: %s\n", pak_path);
         close(fd);
         return false;
+    }
+    size_t read_size = 0;
+    while (read_size < fsize) {
+        ssize_t n = pread(fd, mapping + read_size, fsize - read_size > 1048576 ? 1048576 : fsize - read_size, (off_t)read_size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { free(mapping); close(fd); return false; }
+        read_size += (size_t)n;
     }
     const uint8_t *file_bytes = mapping;
     bool ok = false;
@@ -134,6 +156,64 @@ bool soa_pack_verify_file(const char *pak_path) {
         goto done;
     }
 
+    /* All directory tables are emitted on 8-byte boundaries. */
+#define CHECK_TABLE(off, count, type) \
+    do { if (!pak_span((off), (uint64_t)(count) * sizeof(type), fsize, 8)) { \
+        fprintf(stderr, "Invalid table span: %s\n", #off); goto done; \
+    } } while (0)
+    CHECK_TABLE(hdr.string_table_off, hdr.string_table_count, SoaPakStringEntry);
+    CHECK_TABLE(hdr.asset_dir_off, hdr.asset_dir_count, SoaPakAssetEntry);
+    CHECK_TABLE(hdr.items_off, hdr.items_count, SoaItemRecord);
+    CHECK_TABLE(hdr.titles_off, hdr.titles_count, SoaTitleRecord);
+    CHECK_TABLE(hdr.xref_off, hdr.xref_count, SoaXrefEntry);
+    CHECK_TABLE(hdr.maps_off, hdr.maps_count, SoaPakMapCluster);
+    CHECK_TABLE(hdr.quests_off, hdr.quests_count, SoaPakQuestEntry);
+    CHECK_TABLE(hdr.symbols_off, hdr.symbols_count, SoaPakSymbolEntry);
+    CHECK_TABLE(hdr.mods_off, hdr.mod_count_tbl, SoaPakModEntry);
+    CHECK_TABLE(hdr.bridges_off, hdr.bridges_count, SoaPakBridgeEntry);
+    CHECK_TABLE(hdr.cnv_index_off, hdr.cnv_index_count, SoaPakCnvEntry);
+#undef CHECK_TABLE
+    if (!pak_span(hdr.string_pool_off, hdr.string_pool_size, fsize, 8)) {
+        fprintf(stderr, "Invalid string pool span\n");
+        goto done;
+    }
+    struct { uint64_t off, len; } spans[] = {
+#define SPAN(off, count, type) { hdr.off, (uint64_t)hdr.count * sizeof(type) }
+        SPAN(string_table_off, string_table_count, SoaPakStringEntry),
+        { hdr.string_pool_off, hdr.string_pool_size },
+        SPAN(asset_dir_off, asset_dir_count, SoaPakAssetEntry),
+        SPAN(items_off, items_count, SoaItemRecord), SPAN(titles_off, titles_count, SoaTitleRecord),
+        SPAN(xref_off, xref_count, SoaXrefEntry), SPAN(maps_off, maps_count, SoaPakMapCluster),
+        SPAN(quests_off, quests_count, SoaPakQuestEntry), SPAN(symbols_off, symbols_count, SoaPakSymbolEntry),
+        SPAN(mods_off, mod_count_tbl, SoaPakModEntry), SPAN(bridges_off, bridges_count, SoaPakBridgeEntry),
+        SPAN(cnv_index_off, cnv_index_count, SoaPakCnvEntry)
+#undef SPAN
+    };
+    for (size_t i = 0; i < sizeof(spans) / sizeof(spans[0]); i++)
+        for (size_t j = 0; j < i; j++)
+            if (spans[i].len && spans[j].len && spans[i].off < spans[j].off + spans[j].len && spans[j].off < spans[i].off + spans[i].len) {
+                fprintf(stderr, "Overlapping tables\n"); goto done;
+            }
+    const SoaPakCnvEntry *cnvs = (const SoaPakCnvEntry *)(file_bytes + hdr.cnv_index_off);
+    for (uint32_t i = 0; i < hdr.cnv_index_count; i++) {
+        if (!pak_span(cnvs[i].node_table_off, (uint64_t)cnvs[i].node_count * sizeof(SoaPakCnvNode), fsize, 4) ||
+            !pak_span(cnvs[i].bytecode_off, (uint64_t)cnvs[i].bytecode_count * sizeof(SoaCnvInstr), fsize, 4)) {
+            fprintf(stderr, "Invalid conversation %u span\n", i);
+            goto done;
+        }
+        if (cnvs[i].name_str_id >= hdr.string_table_count) goto done;
+        const SoaPakCnvNode *nodes = (const SoaPakCnvNode *)(file_bytes + cnvs[i].node_table_off);
+        const SoaCnvInstr *instr = (const SoaCnvInstr *)(file_bytes + cnvs[i].bytecode_off);
+        for (uint32_t k = 0; k < cnvs[i].bytecode_count; k++) {
+            if ((instr[k].op == CNV_OP_RSP_TEXT || instr[k].op == CNV_OP_SAY || instr[k].op == CNV_OP_SHOW_MSG) &&
+                (((uint32_t)instr[k].arg_type << 16) | instr[k].arg_val) >= hdr.string_table_count) goto done;
+        }
+        for (uint32_t n = 0; n < cnvs[i].node_count; n++) {
+            if (nodes[n].say_str_id >= hdr.string_table_count || nodes[n].rsp_default_str_id >= hdr.string_table_count ||
+                !span_in_bounds(nodes[n].instr_start, nodes[n].instr_count, cnvs[i].bytecode_count)) goto done;
+        }
+    }
+
     /* Bounds checks on string table and pool */
     if (!span_in_bounds(hdr.string_table_off, (uint64_t)hdr.string_table_count * sizeof(SoaPakStringEntry), (uint64_t)fsize) ||
         !span_in_bounds(hdr.string_pool_off, hdr.string_pool_size, (uint64_t)fsize)) {
@@ -151,8 +231,9 @@ bool soa_pack_verify_file(const char *pak_path) {
         uint32_t de_off = str_entries[i].de_off;
         uint32_t de_len = str_entries[i].de_len;
 
-        if (!span_in_bounds(en_off, en_len, hdr.string_pool_size) ||
-            !span_in_bounds(de_off, de_len, hdr.string_pool_size)) {
+        if (!span_in_bounds(en_off, (uint64_t)en_len + 1, hdr.string_pool_size) ||
+            !span_in_bounds(de_off, (uint64_t)de_len + 1, hdr.string_pool_size) ||
+            pool_base[en_off + (uint64_t)en_len] != 0 || pool_base[de_off + (uint64_t)de_len] != 0) {
             fprintf(stderr, "String entry %u bounds error in pool\n", i);
             goto done;
         }
@@ -195,6 +276,8 @@ bool soa_pack_verify_file(const char *pak_path) {
                     i, (unsigned long long)a_off, (unsigned long long)a_size);
             goto done;
         }
+        for (size_t j = 0; j < sizeof(spans) / sizeof(spans[0]); j++)
+            if (a_size && spans[j].len && a_off < spans[j].off + spans[j].len && spans[j].off < a_off + a_size) goto done;
 
         if (assets[i].kind == SOA_ASSET_POX) {
             if (a_off % SOA_PAGE_SIZE != 0) {
@@ -247,37 +330,106 @@ bool soa_pack_verify_file(const char *pak_path) {
                 goto done;
             }
         } else if (assets[i].kind == SOA_ASSET_FONT_BMP) {
-            if (a_size == 0) {
-                fprintf(stderr, "BMP asset %u empty\n", i);
-                goto done;
-            }
-            if (a_size >= 4) {
-                uint32_t magic = 0;
-                memcpy(&magic, file_bytes + a_off, 4);
-                if (magic == SOA_BMP_MAGIC) {
-                    if (a_size < sizeof(SoaBmpHeader)) {
-                        fprintf(stderr, "BMP1 asset %u truncated\n", i);
+            const uint8_t *bytes = file_bytes + a_off;
+            SoaBmpHeader bh = {0};
+            if (a_size >= sizeof(bh)) memcpy(&bh, bytes, sizeof(bh));
+            if (a_size >= sizeof(bh) && bh.magic == SOA_BMP_MAGIC) {
+                if (bh.width == 0 || bh.height == 0 ||
+                    a_size != sizeof(bh) + (uint64_t)bh.width * bh.height * 2u) {
+                    fprintf(stderr, "BMP asset %u invalid header or size\n", i);
+                    goto done;
+                }
+            } else if (a_size >= 18 && bytes[0] == 'B' && bytes[1] == 'M') {
+                uint32_t bfOff, biSz;
+                memcpy(&bfOff, bytes + 10, sizeof(bfOff));
+                memcpy(&biSz, bytes + 14, sizeof(biSz));
+                if (biSz < 12 || bfOff < 14 + (uint64_t)biSz || bfOff > a_size) {
+                    fprintf(stderr, "BMP asset %u invalid DIB header\n", i);
+                    goto done;
+                }
+                if (biSz >= 40) {
+                    int32_t width, height;
+                    uint16_t planes, bpp;
+                    uint32_t compression, colors;
+                    if (a_size < 54) {
+                        fprintf(stderr, "BMP asset %u truncated DIB header\n", i);
                         goto done;
                     }
-                    SoaBmpHeader bh;
-                    memcpy(&bh, file_bytes + a_off, sizeof(SoaBmpHeader));
-                    if (a_size != sizeof(SoaBmpHeader) + (uint64_t)bh.width * (uint64_t)bh.height * 2u) {
-                        fprintf(stderr, "BMP1 asset %u invalid size\n", i);
+                    memcpy(&width, bytes + 18, sizeof(width));
+                    memcpy(&height, bytes + 22, sizeof(height));
+                    memcpy(&planes, bytes + 26, sizeof(planes));
+                    memcpy(&bpp, bytes + 28, sizeof(bpp));
+                    memcpy(&compression, bytes + 30, sizeof(compression));
+                    memcpy(&colors, bytes + 46, sizeof(colors));
+                    if (width <= 0 || height == 0 || height == INT32_MIN || planes != 1 ||
+                        (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) || compression != 0 ||
+                        !span_in_bounds(14, biSz, a_size)) {
+                        fprintf(stderr, "BMP asset %u invalid dimensions\n", i);
+                        goto done;
+                    }
+                    uint64_t palette = bpp <= 8 ? (colors ? colors : (1u << bpp)) : colors;
+                    uint64_t stride = (((uint64_t)width * bpp + 31) / 32) * 4;
+                    uint64_t rows = height < 0 ? (uint64_t)-(int64_t)height : (uint64_t)height;
+                    if ((bpp <= 8 && palette > (1u << bpp)) ||
+                        14u + (uint64_t)biSz + palette * 4 > bfOff ||
+                        !span_in_bounds(bfOff, stride * rows, a_size)) goto done;
+                } else {
+                    /* BITMAPCOREHEADER has three-byte palette entries. */
+                    uint16_t width, height, planes, bpp;
+                    if (biSz != 12 || a_size < 26) goto done;
+                    memcpy(&width, bytes + 18, 2); memcpy(&height, bytes + 20, 2);
+                    memcpy(&planes, bytes + 22, 2); memcpy(&bpp, bytes + 24, 2);
+                    if (!width || !height || planes != 1 || (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24)) goto done;
+                    uint64_t palette = bpp <= 8 ? (1u << bpp) : 0;
+                    uint64_t stride = (((uint64_t)width * bpp + 31) / 32) * 4;
+                    if (26 + palette * 3 > bfOff || !span_in_bounds(bfOff, stride * height, a_size)) goto done;
+                }
+            } else if (a_size > 0) {
+                for (uint64_t j = 0; j < a_size; j++) {
+                    if ((bytes[j] < 0x20 && bytes[j] != '\r' && bytes[j] != '\n' && bytes[j] != '\t') ||
+                        bytes[j] == 0x7f) {
+                        fprintf(stderr, "Font/interface text asset %u invalid character\n", i);
                         goto done;
                     }
                 }
+            } else {
+                fprintf(stderr, "Font/BMP asset %u unrecognized format\n", i);
+                goto done;
             }
         } else if (assets[i].kind == SOA_ASSET_SFX || assets[i].kind == SOA_ASSET_MUSIC) {
             if (a_size < sizeof(SoaAudioAssetHeader)) {
                 fprintf(stderr, "Audio asset %u too small\n", i);
                 goto done;
             }
-            const SoaAudioAssetHeader *aud = (const SoaAudioAssetHeader *)(file_bytes + a_off);
-            if (aud->magic != 0x31445541u || aud->sample_rate != 48000u) {
+            SoaAudioAssetHeader audio;
+            memcpy(&audio, file_bytes + a_off, sizeof(audio));
+            const SoaAudioAssetHeader *aud = &audio;
+            uint64_t blocks = ((uint64_t)aud->total_frames + 504u) / 505u;
+            if (blocks == 0) blocks = 1;
+            if (aud->magic != 0x31445541u || aud->sample_rate != 48000u || aud->channels != 2 ||
+                (uint64_t)aud->data_bytes != a_size - sizeof(audio) ||
+                !((aud->codec == 1 && aud->block_align == 4 &&
+                   (uint64_t)aud->total_frames * 4 == aud->data_bytes) ||
+                  (aud->codec == 2 && aud->block_align == 512 &&
+                   blocks * 512 == aud->data_bytes))) {
                 fprintf(stderr, "Audio asset %u invalid header\n", i);
                 goto done;
             }
+            if (aud->codec == 2) {
+                const uint8_t *data = file_bytes + a_off + sizeof(audio);
+                for (uint64_t b = 0; b < blocks; b++)
+                    if (data[b * 512 + 2] > 88 || data[b * 512 + 6] > 88) goto done;
+            }
         }
+    }
+
+    const SoaPakMapCluster *maps = (const SoaPakMapCluster *)(file_bytes + hdr.maps_off);
+    for (uint32_t i = 0; i < hdr.maps_count; i++) {
+        uint32_t id = maps[i].asset_id;
+        if (id >= hdr.asset_dir_count || assets[id].asset_id != id || assets[id].kind != SOA_ASSET_LVL ||
+            assets[id].offset % SOA_PAGE_SIZE || maps[i].cluster_page_offset != assets[id].offset / SOA_PAGE_SIZE ||
+            maps[i].cluster_byte_length != ((assets[id].size + (uint64_t)SOA_PAGE_SIZE - 1) & ~((uint64_t)SOA_PAGE_SIZE - 1)) ||
+            !span_in_bounds(maps[i].lvl_rel_off, maps[i].lvl_size, assets[id].size)) goto done;
     }
 
     uint64_t mods_bytes = (uint64_t)hdr.mod_count_tbl * sizeof(SoaPakModEntry);
@@ -295,7 +447,7 @@ bool soa_pack_verify_file(const char *pak_path) {
 
     ok = true;
 done:
-    munmap(mapping, fsize);
+    free(mapping);
     close(fd);
     return ok;
 }
@@ -392,6 +544,7 @@ static bool write_pak_file(SoaPackCtx *ctx, const char *out_path) {
     buf_append(&out, ctx->cnvs, ctx->cnvs_count * sizeof(SoaPakCnvEntry));
 
     /* Align data blob to page size */
+    if (out.size > SIZE_MAX - (SOA_PAGE_SIZE - 1u)) { buf_free(&out); return false; }
     size_t data_base_off = (out.size + SOA_PAGE_SIZE - 1) / SOA_PAGE_SIZE * SOA_PAGE_SIZE;
     if (out.size < data_base_off) {
         size_t pad = data_base_off - out.size;
@@ -411,6 +564,11 @@ static bool write_pak_file(SoaPackCtx *ctx, const char *out_path) {
     for (uint32_t i = 0; i < hdr.maps_count; i++) {
         uint32_t aid = map_tbl[i].asset_id;
         if (aid < hdr.asset_dir_count) {
+            if (asset_tbl[aid].offset / SOA_PAGE_SIZE > UINT32_MAX ||
+                (uint64_t)asset_tbl[aid].size + SOA_PAGE_SIZE - 1u > UINT32_MAX) {
+                buf_free(&out);
+                return false;
+            }
             map_tbl[i].cluster_page_offset = (uint32_t)(asset_tbl[aid].offset / SOA_PAGE_SIZE);
             map_tbl[i].cluster_byte_length = (uint32_t)((asset_tbl[aid].size + SOA_PAGE_SIZE - 1u) & ~(SOA_PAGE_SIZE - 1u));
         }
@@ -461,24 +619,20 @@ static bool write_pak_file(SoaPackCtx *ctx, const char *out_path) {
 }
 
 int main(int argc, char **argv) {
-    char input_dir[1024] = {0};
-    char output_pak[1024] = {0};
-    char mods_dir[1024] = {0};
-    char mods_config[1024] = {0};
-    char verify_pak[1024] = {0};
+    const char *input_dir = "", *output_pak = "", *mods_dir = "", *mods_config = "", *verify_pak = "";
     bool verbose = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
-            snprintf(input_dir, sizeof(input_dir), "%s", argv[++i]);
+            input_dir = argv[++i];
         } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
-            snprintf(output_pak, sizeof(output_pak), "%s", argv[++i]);
+            output_pak = argv[++i];
         } else if (strcmp(argv[i], "--mods-dir") == 0 && i + 1 < argc) {
-            snprintf(mods_dir, sizeof(mods_dir), "%s", argv[++i]);
+            mods_dir = argv[++i];
         } else if ((strcmp(argv[i], "--mods-config") == 0 || strcmp(argv[i], "--mods") == 0) && i + 1 < argc) {
-            snprintf(mods_config, sizeof(mods_config), "%s", argv[++i]);
+            mods_config = argv[++i];
         } else if (strcmp(argv[i], "--verify") == 0 && i + 1 < argc) {
-            snprintf(verify_pak, sizeof(verify_pak), "%s", argv[++i]);
+            verify_pak = argv[++i];
         } else if (strcmp(argv[i], "--verbose") == 0) {
             verbose = true;
         }
@@ -524,21 +678,27 @@ int main(int argc, char **argv) {
         }
     } else if (mods_dir[0] != '\0') {
         DIR *d = opendir(mods_dir);
+        bool scan_ok = d != NULL;
         if (d) {
             char **subdirs = NULL;
             size_t sub_cnt = 0, sub_cap = 0;
             struct dirent *ent;
-            while ((ent = readdir(d)) != NULL) {
+            for (;;) {
+                errno = 0;
+                ent = readdir(d);
+                if (!ent) { if (errno) scan_ok = false; break; }
                 if (ent->d_name[0] == '.') continue;
                 char full[2048];
                 size_t mlen = strlen(mods_dir), elen = strlen(ent->d_name);
-                if (mlen + 1 + elen >= sizeof(full)) continue;
+                if (mlen >= sizeof(full) || elen >= sizeof(full) - mlen - 1) { scan_ok = false; break; }
                 memcpy(full, mods_dir, mlen);
                 full[mlen] = '/';
                 memcpy(full + mlen + 1, ent->d_name, elen + 1);
                 struct stat st;
-                if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (stat(full, &st) != 0) { scan_ok = false; break; }
+                if (S_ISDIR(st.st_mode)) {
                     if (sub_cnt >= sub_cap) {
+                        if (sub_cap > SIZE_MAX / 2 / sizeof(char *)) { scan_ok = false; break; }
                         sub_cap = sub_cap ? sub_cap * 2 : 8;
                         char **ns = realloc(subdirs, sub_cap * sizeof(char *));
                         if (!ns) {
@@ -546,6 +706,7 @@ int main(int argc, char **argv) {
                             free(subdirs);
                             subdirs = NULL;
                             sub_cnt = 0;
+                            scan_ok = false;
                             break;
                         }
                         subdirs = ns;
@@ -556,12 +717,13 @@ int main(int argc, char **argv) {
                         free(subdirs);
                         subdirs = NULL;
                         sub_cnt = 0;
+                        scan_ok = false;
                         break;
                     }
                     subdirs[sub_cnt++] = dup;
                 }
             }
-            closedir(d);
+            if (closedir(d) != 0) scan_ok = false;
             for (size_t a = 0; a < sub_cnt; a++) {
                 for (size_t b = a + 1; b < sub_cnt; b++) {
                     if (strcmp(subdirs[a], subdirs[b]) > 0) {
@@ -570,10 +732,12 @@ int main(int argc, char **argv) {
                 }
             }
             for (size_t s = 0; s < sub_cnt; s++) {
+                if (!scan_ok) { free(subdirs[s]); continue; }
                 if (ctx.mod_files_count >= ctx.mod_files_cap) {
+                    if (ctx.mod_files_cap > SIZE_MAX / 2 / sizeof(SoaFileIndex)) { scan_ok = false; free(subdirs[s]); continue; }
                     size_t ncap = ctx.mod_files_cap ? ctx.mod_files_cap * 2 : 8;
                     SoaFileIndex *nm = realloc(ctx.mod_files, ncap * sizeof(SoaFileIndex));
-                    if (!nm) { free(subdirs[s]); continue; }
+                    if (!nm) { scan_ok = false; free(subdirs[s]); continue; }
                     ctx.mod_files = nm;
                     ctx.mod_files_cap = ncap;
                 }
@@ -582,11 +746,18 @@ int main(int argc, char **argv) {
                     ctx.mod_files_count++;
                 } else {
                     soa_findex_free(&ctx.mod_files[ctx.mod_files_count]);
+                    scan_ok = false;
                 }
                 free(subdirs[s]);
             }
             free(subdirs);
             if (ctx.mod_files_count > 0) ctx.has_mod_overlay = true;
+        }
+        if (!scan_ok) {
+            fprintf(stderr, "Failed to scan mods directory: %s\n", mods_dir);
+            soa_ctx_free(&ctx);
+            soa_mod_config_free(&mod_cfg);
+            return 1;
         }
     }
 
@@ -605,19 +776,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (!write_pak_file(&ctx, output_pak)) {
-        fprintf(stderr, "Failed to write pak file\n");
+    size_t output_len = strlen(output_pak);
+    char *temp_path = output_len <= SIZE_MAX - 5 ? malloc(output_len + 5) : NULL;
+    if (temp_path) { memcpy(temp_path, output_pak, output_len); memcpy(temp_path + output_len, ".tmp", 5); }
+    if (!temp_path || !write_pak_file(&ctx, temp_path) || !soa_pack_verify_file(temp_path) || rename(temp_path, output_pak) != 0) {
+        fprintf(stderr, "Failed to write, verify, or rename pak file: %s\n", output_pak);
+        if (temp_path) unlink(temp_path);
+        free(temp_path);
         soa_ctx_free(&ctx);
         soa_mod_config_free(&mod_cfg);
         return 1;
     }
-
-    if (!soa_pack_verify_file(output_pak)) {
-        fprintf(stderr, "Verification failed for %s\n", output_pak);
-        soa_ctx_free(&ctx);
-        soa_mod_config_free(&mod_cfg);
-        return 1;
-    }
+    free(temp_path);
 
     soa_ctx_free(&ctx);
     soa_mod_config_free(&mod_cfg);

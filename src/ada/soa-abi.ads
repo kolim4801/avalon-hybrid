@@ -137,8 +137,10 @@ package SoA.ABI is
       Hud_Dirty_Gen         : U16;
       Prefetch_Map_Asset_Id : U32;
       World_Idle_Can_Sleep  : Interfaces.C.Extensions.bool;
-   end record with Convention => C, Size => 1024;
-   pragma Compile_Time_Error (SoA_Shared_Context'Size /= 1024, "SoA_Shared_Context must be 128B");
+   end record with Convention => C, Size => 1024, Object_Size => 1024;
+   pragma Compile_Time_Error
+     (Standard'Address_Size /= 64 or else SoA_Shared_Context'Object_Size /= 1024,
+      "SoA_Shared_Context requires 64-bit addresses and a 128B layout");
 
    type Pak_Header is record
       Magic              : Byte_Array_8;

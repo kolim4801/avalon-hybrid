@@ -4,6 +4,21 @@
 #include <errno.h>
 #include <string.h>
 
+static int soa_pcm_recover(snd_pcm_t *pcm, int error, bool *prepared) {
+    *prepared = false;
+    if (error == -ESTRPIPE) {
+        int rc = snd_pcm_resume(pcm);
+        if (rc >= 0) return 0;
+        error = -EPIPE;
+    }
+    if (error == -EPIPE) {
+        *prepared = true;
+        int rc = snd_pcm_prepare(pcm);
+        return rc;
+    }
+    return snd_pcm_recover(pcm, error, 1);
+}
+
 bool soa_alsa_dma_init(SoaAudioDma *dma, bool headless) {
     if (!dma) return false;
     memset(dma, 0, sizeof(*dma));
@@ -68,12 +83,10 @@ uint32_t soa_alsa_dma_pump(SoaAudioDma *dma, const int16_t *stereo_ring, uint32_
     while (written < frames && retries < 4) {
         snd_pcm_sframes_t avail = snd_pcm_avail_update(pcm);
         if (avail < 0) {
-            if (avail == -EPIPE || avail == -ESTRPIPE) {
-                if (snd_pcm_prepare(pcm) < 0) break;
-                retries++;
-                continue;
-            }
-            if (snd_pcm_recover(pcm, (int)avail, 1) < 0) break;
+            bool prepared;
+            int rc = soa_pcm_recover(pcm, (int)avail, &prepared);
+            if (prepared) written = 0;
+            if (rc < 0) break;
             retries++;
             continue;
         }
@@ -87,15 +100,21 @@ uint32_t soa_alsa_dma_pump(SoaAudioDma *dma, const int16_t *stereo_ring, uint32_
         int rc = snd_pcm_mmap_begin(pcm, &areas, &offset, &chunk);
         if (rc < 0) {
             if (rc == -EPIPE || rc == -ESTRPIPE) {
-                if (snd_pcm_prepare(pcm) < 0) break;
+                bool prepared;
+                int recovery = soa_pcm_recover(pcm, rc, &prepared);
+                if (prepared) written = 0;
+                if (recovery < 0) break;
                 retries++;
                 continue;
             }
             break;
         }
-        if (chunk == 0) continue;
+        if (chunk == 0) {
+            (void)snd_pcm_mmap_commit(pcm, offset, 0);
+            break;
+        }
 
-        const int16_t *src = stereo_ring + (written * 2);
+        const int16_t *src = stereo_ring + (size_t)written * 2u;
         for (uint32_t ch = 0; ch < 2; ++ch) {
             uint8_t *dst = (uint8_t *)areas[ch].addr + (areas[ch].first + (offset * areas[ch].step)) / 8;
             size_t step = areas[ch].step / 8;
@@ -108,18 +127,26 @@ uint32_t soa_alsa_dma_pump(SoaAudioDma *dma, const int16_t *stereo_ring, uint32_
         snd_pcm_sframes_t committed = snd_pcm_mmap_commit(pcm, offset, chunk);
         if (committed < 0) {
             if (committed == -EPIPE || committed == -ESTRPIPE) {
-                if (snd_pcm_prepare(pcm) < 0) break;
+                bool prepared;
+                int recovery = soa_pcm_recover(pcm, (int)committed, &prepared);
+                if (prepared) written = 0;
+                if (recovery < 0) break;
                 retries++;
                 continue;
             }
             break;
         }
         dma->mmap_commits++;
+        if (committed == 0) break;
         written += (uint32_t)committed;
     }
 
     if (written > 0 && snd_pcm_state(pcm) == SND_PCM_STATE_PREPARED) {
-        (void)snd_pcm_start(pcm);
+        int rc = snd_pcm_start(pcm);
+        if (rc < 0) {
+            bool prepared;
+            if (soa_pcm_recover(pcm, rc, &prepared) < 0 || prepared) written = 0;
+        }
     }
     dma->frames_submitted += written;
     return written;

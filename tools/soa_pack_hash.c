@@ -51,14 +51,13 @@ bool soa_buf_reserve(SoaPackBuf *buf, size_t needed) {
 bool soa_buf_append(SoaPackBuf *buf, const void *src, size_t len) {
     if (!buf) return false;
     if (len == 0) return true;
+    if (!src) return false;
     if (len > SIZE_MAX - buf->size) return false;
 
     size_t new_size = buf->size + len;
     if (!soa_buf_reserve(buf, new_size)) return false;
 
-    if (src && len > 0) {
-        memcpy(buf->data + buf->size, src, len);
-    }
+    memcpy(buf->data + buf->size, src, len);
     buf->size = new_size;
     return true;
 }
@@ -191,12 +190,24 @@ static size_t norm_path_impl(const char *path, char *out, size_t out_cap) {
         }
         for (size_t i = 0; i < seg_len;) {
             uint8_t c = (uint8_t)start[i];
-            size_t n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+            size_t n = (c >= 0xC2 && c <= 0xDF) ? 2 :
+                       (c >= 0xE0 && c <= 0xEF) ? 3 :
+                       (c >= 0xF0 && c <= 0xF4) ? 4 : 1;
+            if (n > seg_len - i) {
+                n = 1;
+            } else {
+                for (size_t k = 1; k < n; k++) {
+                    if (((uint8_t)start[i + k] & 0xC0) != 0x80) {
+                        n = 1;
+                        break;
+                    }
+                }
+            }
             if (out && req < out_cap && n < out_cap - req) {
                 memmove(out + req, start + i, n);
                 if (c >= 'A' && c <= 'Z') {
                     out[req] = (char)(c - 'A' + 'a');
-                } else if (c == 0xC3) {
+                } else if (c == 0xC3 && n == 2 && i + 1 < seg_len) {
                     uint8_t next = (uint8_t)start[i + 1];
                     if (next == 0x84 || next == 0x96 || next == 0x9C) {
                         out[req + 1] = (char)(next + 0x20);
@@ -218,8 +229,13 @@ static size_t norm_path_impl(const char *path, char *out, size_t out_cap) {
     return req;
 }
 
-void soa_norm_path_buf(const char *path, char *out, size_t out_cap) {
-    (void)norm_path_impl(path, out, out_cap);
+bool soa_norm_path_buf(const char *path, char *out, size_t out_cap) {
+    size_t needed = norm_path_impl(path, out, out_cap);
+    if (needed == SIZE_MAX || needed >= out_cap || !out) {
+        if (out && out_cap) out[0] = '\0';
+        return false;
+    }
+    return true;
 }
 
 char *soa_norm_path_alloc(const char *path) {

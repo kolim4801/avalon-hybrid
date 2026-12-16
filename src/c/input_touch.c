@@ -1,5 +1,6 @@
 #include "input_touch.h"
 
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 
@@ -8,6 +9,23 @@ static const float SOA_TOUCH_SLOP_PX = 10.0f;
 static const float SOA_TOUCH_PAN_SLOP_PX = 24.0f;
 static const float SOA_TOUCH_PINCH_BAND = 0.25f;
 static const uint32_t SOA_TOUCH_TWO_TAP_MS = 500u;
+
+static int32_t clamp_i32_round(float v)
+{
+    if (!isfinite(v)) return 0;
+    double value = (double)v;
+    if (value < (double)INT32_MIN) value = (double)INT32_MIN;
+    if (value > (double)INT32_MAX) value = (double)INT32_MAX;
+    return (int32_t)llround(value);
+}
+
+static void sat_add_i32(int32_t *acc, int64_t delta)
+{
+    int64_t value = (int64_t)*acc + delta;
+    if (value < INT32_MIN) value = INT32_MIN;
+    if (value > INT32_MAX) value = INT32_MAX;
+    *acc = (int32_t)value;
+}
 
 static bool finger_is(const SoaTouchFinger *f, SDL_TouchID tid, SDL_FingerID id)
 {
@@ -25,8 +43,8 @@ static void move_pointer(SoaTouchState *t, float x, float y,
 {
     t->ptr_x = x;
     t->ptr_y = y;
-    *out_mx = (int32_t)lroundf(x);
-    *out_my = (int32_t)lroundf(y);
+    *out_mx = clamp_i32_round(x);
+    *out_my = clamp_i32_round(y);
     *out_redraw = true;
 }
 
@@ -79,6 +97,19 @@ void soa_touch_reset(SoaTouchState *t, uint32_t *buttons_mask)
     t->dirty[0] = t->dirty[1] = false;
     t->lift_x = t->lift_y = t->ptr_x = t->ptr_y = t->ring_p = 0.0f;
     t->pending_pan_dx = t->pending_pan_dy = 0;
+    t->pan_rem_x = t->pan_rem_y = 0.0f;
+}
+
+void soa_touch_set_viewport(SoaTouchState *t, bool enabled, int vp_x, int vp_y,
+                            int vp_w, int vp_h, int drawable_w, int drawable_h)
+{
+    t->explicit_viewport = enabled;
+    t->vp_x = vp_x;
+    t->vp_y = vp_y;
+    t->vp_w = vp_w;
+    t->vp_h = vp_h;
+    t->drawable_w = drawable_w;
+    t->drawable_h = drawable_h;
 }
 
 void soa_touch_sizes(SoaTouchState *t, int win_w, int win_h, int log_w, int log_h,
@@ -129,10 +160,27 @@ bool soa_touch_event(SoaTouchState *t, const SDL_Event *ev,
         return false;
 
     float x, y;
-    if (!soa_touch_map_point(ev->tfinger.x, ev->tfinger.y,
-                            t->win_w, t->win_h, t->log_w, t->log_h,
-                            t->integer_scale, t->stretch, &x, &y))
+    if (t->log_w <= 0 || t->log_h <= 0)
         return true;
+    if (t->explicit_viewport) {
+        if (t->vp_w <= 0 || t->vp_h <= 0 ||
+            t->drawable_w <= 0 || t->drawable_h <= 0)
+            return true;
+        x = (ev->tfinger.x * (float)t->drawable_w - (float)t->vp_x) *
+            (float)t->log_w / (float)t->vp_w;
+        y = (ev->tfinger.y * (float)t->drawable_h - (float)t->vp_y) *
+            (float)t->log_h / (float)t->vp_h;
+    } else {
+        x = ev->tfinger.x * (float)t->log_w;
+        y = ev->tfinger.y * (float)t->log_h;
+    }
+    if (!isfinite(x) || !isfinite(y))
+        return true;
+    if (ev->type == SDL_FINGERDOWN &&
+        (x < 0.0f || y < 0.0f || x >= (float)t->log_w || y >= (float)t->log_h))
+        return true;
+    x = fmaxf(0.0f, fminf(x, (float)(t->log_w - 1)));
+    y = fmaxf(0.0f, fminf(y, (float)(t->log_h - 1)));
     SDL_TouchID tid = ev->tfinger.touchId;
     SDL_FingerID id = ev->tfinger.fingerId;
     uint32_t now_ms = ev->tfinger.timestamp;
@@ -160,6 +208,7 @@ bool soa_touch_event(SoaTouchState *t, const SDL_Event *ev,
                 t->start_y = t->cent_y;
                 t->dist_dev = 0.0f;
                 t->pinched = t->pan = t->two_click = false;
+                t->pan_rem_x = t->pan_rem_y = 0.0f;
                 t->dirty[0] = t->dirty[1] = false;
                 t->ring_p = 0.0f;
                 t->mode = SOA_TM_TWO;
@@ -192,14 +241,11 @@ bool soa_touch_event(SoaTouchState *t, const SDL_Event *ev,
         } else if (t->mode == SOA_TM_TWO && (first || second)) {
             int fi = second ? 1 : 0;
             move_finger(&t->f[fi], x, y);
-            t->dirty[fi] = true;
             float cx = (t->f[0].x + t->f[1].x) * 0.5f;
             float cy = (t->f[0].y + t->f[1].y) * 0.5f;
             float d = record_distance(t, t->f[1].x - t->f[0].x,
                                      t->f[1].y - t->f[0].y);
-            /* Half-steps record tap disqualification but never emit pan motion. */
-            if (!t->pinched && t->dirty[0] && t->dirty[1]) {
-                t->dirty[0] = t->dirty[1] = false;
+            if (!t->pinched) {
                 if (t->dist_start > 1.0f &&
                     fabsf(d / t->dist_start - 1.0f) > SOA_TOUCH_PINCH_BAND) {
                     t->pinched = true;
@@ -207,14 +253,18 @@ bool soa_touch_event(SoaTouchState *t, const SDL_Event *ev,
                     if (!t->pan && hypotf(cx - t->start_x, cy - t->start_y) >
                                    SOA_TOUCH_PAN_SLOP_PX) {
                         t->pan = true;
+                        t->cent_x = cx;
+                        t->cent_y = cy;
                     } else if (t->pan) {
-                        /* The engage pair emits nothing; later pairs accumulate. */
-                        t->pending_pan_dx += (int32_t)lroundf(cx - t->cent_x);
-                        t->pending_pan_dy += (int32_t)lroundf(cy - t->cent_y);
+                        float px = cx - t->cent_x, py = cy - t->cent_y;
+                        int64_t dx = (int64_t)clamp_i32_round(px) - (int64_t)clamp_i32_round(t->pan_rem_x);
+                        int64_t dy = (int64_t)clamp_i32_round(py) - (int64_t)clamp_i32_round(t->pan_rem_y);
+                        sat_add_i32(&t->pending_pan_dx, dx);
+                        sat_add_i32(&t->pending_pan_dy, dy);
+                        t->pan_rem_x = px;
+                        t->pan_rem_y = py;
                         *out_redraw = true;
                     }
-                    t->cent_x = cx;
-                    t->cent_y = cy;
                 }
             }
         }
@@ -254,6 +304,15 @@ bool soa_touch_event(SoaTouchState *t, const SDL_Event *ev,
         int fi = second ? 1 : 0;
         move_finger(&t->f[fi], x, y);
         (void)record_distance(t, t->f[1].x - t->f[0].x, t->f[1].y - t->f[0].y);
+        if (t->pan && !t->pinched) {
+            float px = (t->f[0].x + t->f[1].x) * 0.5f - t->cent_x;
+            float py = (t->f[0].y + t->f[1].y) * 0.5f - t->cent_y;
+            sat_add_i32(&t->pending_pan_dx,
+                        (int64_t)clamp_i32_round(px) - (int64_t)clamp_i32_round(t->pan_rem_x));
+            sat_add_i32(&t->pending_pan_dy,
+                        (int64_t)clamp_i32_round(py) - (int64_t)clamp_i32_round(t->pan_rem_y));
+            *out_redraw = true;
+        }
         t->two_click = !t->pinched && !t->pan &&
                        t->dist_dev <= SOA_TOUCH_PINCH_BAND &&
                        t->f[0].sm <= SOA_TOUCH_SLOP_PX &&

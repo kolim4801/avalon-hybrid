@@ -9,9 +9,42 @@ package body SoA.Arenas is
    Static_Base      : System.Address;
    Save_Base        : System.Address;
    Level_Base       : System.Address;
+   Static_Size      : U64 := 0;
+   Save_Size        : U64 := 0;
    Level_Size       : U64 := 0;
    Level_Generation : U16 := 1;
    Reset_Counter    : U32 := 0;
+
+   function Valid_Range (Base : Address; Size : U64) return Boolean is
+     (Base /= Null_Address
+      and then Size <= U64 (Storage_Offset'Last)
+      and then Size <= U64 (Integer_Address'Last - To_Integer (Base)));
+
+   function Overlap (A, B : Address; A_Size, B_Size : U64) return Boolean is
+      Left  : constant Integer_Address := To_Integer (A);
+      Right : constant Integer_Address := To_Integer (B);
+   begin
+      return (if Left <= Right then U64 (Right - Left) < A_Size
+              else U64 (Left - Right) < B_Size);
+   end Overlap;
+
+   function Remaining (Base : Address; Size : U64; Pos : Integer_Address) return U64 is
+      Start : constant Integer_Address := To_Integer (Base);
+   begin
+      return (if Pos >= Start and then U64 (Pos - Start) < Size
+              then Size - U64 (Pos - Start) else 0);
+   end Remaining;
+
+   function Arena_Available (Ptr : Address) return U64 is
+      Pos : constant Integer_Address := To_Integer (Ptr);
+   begin
+      if not Arenas_Ready or else Ptr = Null_Address then
+         return 0;
+      end if;
+      return U64'Max (Remaining (Static_Base, Static_Size, Pos),
+                      U64'Max (Remaining (Save_Base, Save_Size, Pos),
+                               Remaining (Level_Base, Level_Size, Pos)));
+   end Arena_Available;
 
    procedure Configure_Arenas
      (Static_Ptr : System.Address;
@@ -23,12 +56,15 @@ package body SoA.Arenas is
       Ok         : out Boolean)
    is
    begin
-      if Static_Ptr = System.Null_Address
-        or else Save_Ptr = System.Null_Address
-        or else Level_Ptr = System.Null_Address
-        or else Static_Sz < Static_Cap_Min
+      if Static_Sz < Static_Cap_Min
         or else Save_Sz < Save_Cap_Min
         or else Level_Sz < Level_Cap_Min
+        or else not Valid_Range (Static_Ptr, Static_Sz)
+        or else not Valid_Range (Save_Ptr, Save_Sz)
+        or else not Valid_Range (Level_Ptr, Level_Sz)
+        or else Overlap (Static_Ptr, Save_Ptr, Static_Sz, Save_Sz)
+        or else Overlap (Static_Ptr, Level_Ptr, Static_Sz, Level_Sz)
+        or else Overlap (Save_Ptr, Level_Ptr, Save_Sz, Level_Sz)
       then
          Arenas_Ready := False;
          Ok := False;
@@ -38,6 +74,8 @@ package body SoA.Arenas is
       Static_Base      := Static_Ptr;
       Save_Base        := Save_Ptr;
       Level_Base       := Level_Ptr;
+      Static_Size      := Static_Sz;
+      Save_Size        := Save_Sz;
       Level_Size       := Level_Sz;
       Level_Generation := 1;
       Reset_Counter    := 0;
@@ -47,7 +85,7 @@ package body SoA.Arenas is
 
    procedure Zero_Memory (Dst : System.Address; Bytes : U64) is
    begin
-      if Dst = System.Null_Address or else Bytes = 0 then
+      if Bytes = 0 or else Bytes > Arena_Available (Dst) then
          return;
       end if;
       declare
@@ -61,7 +99,11 @@ package body SoA.Arenas is
    procedure Reset_Level_Arena is
    begin
       if Arenas_Ready and then Level_Base /= System.Null_Address then
-         Zero_Memory (Level_Base, U64'Min (Level_Size, 327_680));
+         --  Level_Arena is a demand-paged anonymous mmap slab under the
+         --  < 24 MB RSS gate (test_phase3_ch1_gate.c). Find_Path/Find_Path_Px
+         --  initialize Level_Path_Off; Load_Map_Internal clears active fog at
+         --  Level_Fog_Off. Bytes 4..12 MB are unused.
+         Zero_Memory (Level_Base, U64'Min (Level_Size, Level_Map_Off + 65_536));
          if Level_Generation = U16'Last then
             Level_Generation := 1;
          else
@@ -106,7 +148,7 @@ package body SoA.Arenas is
       Byte_Offset : U64) return System.Address
    is
    begin
-      if Base = System.Null_Address then
+      if Byte_Offset >= Arena_Available (Base) then
          return System.Null_Address;
       end if;
       return Base + Storage_Offset (Byte_Offset);

@@ -26,6 +26,7 @@ typedef struct SoaPakMapping {
     int fd;
     const uint8_t *base;
     size_t size;
+    uint64_t mapping_gen;
     SoaPakHeader hdr;
     uint64_t map_prefetch_calls;
     uint64_t uring_prefetch_ops;
@@ -36,8 +37,12 @@ typedef struct SoaPakMapping {
 #endif
 } SoaPakMapping;
 
+/* No initialization required; close before reopening. Up to 32 mappings may be open.
+ * Callers must synchronize mapping use with close and concurrent prefetches. */
 bool soa_pak_open(SoaPakMapping *m, const char *pak_path);
 void soa_pak_close(SoaPakMapping *m);
+bool soa_pak_retain(const SoaPakMapping *m);
+void soa_pak_release(const uint8_t *base, size_t size, uint64_t mapping_gen);
 const SoaPakAssetEntry *soa_pak_assets(const SoaPakMapping *m);
 const uint8_t *soa_pak_asset_ptr(const SoaPakMapping *m, uint32_t asset_id, uint32_t *out_size);
 uint32_t soa_pak_find_asset_by_name(const SoaPakMapping *m, const char *norm_name);

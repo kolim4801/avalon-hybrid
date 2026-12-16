@@ -140,18 +140,22 @@ package body SoA.Affixes is
       Target_Mask    : U8) return U8
    is
    begin
+      if Socket_Count not in 2 .. 4 or else S1 = 0 or else S2 = 0
+        or else (Socket_Count >= 3 and then S3 = 0)
+        or else (Socket_Count = 4 and then S4 = 0)
+      then
+         return 0;
+      end if;
       for I in Oathwords'Range loop
          declare
             O : constant Oathword_Def := Oathwords (I);
          begin
-            if (O.Target_Mask and Target_Mask) /= 0 and then O.Req_Len = Socket_Count then
-               if O.Req_Len = 2 and then O.Rune1 = S1 and then O.Rune2 = S2 then
-                  return O.Oath_Id;
-               elsif O.Req_Len = 3 and then O.Rune1 = S1 and then O.Rune2 = S2 and then O.Rune3 = S3 then
-                  return O.Oath_Id;
-               elsif O.Req_Len = 4 and then O.Rune1 = S1 and then O.Rune2 = S2 and then O.Rune3 = S3 and then O.Rune4 = S4 then
-                  return O.Oath_Id;
-               end if;
+            if (O.Target_Mask and Target_Mask) /= 0 and then O.Req_Len = Socket_Count
+              and then O.Rune1 = S1 and then O.Rune2 = S2
+              and then (Socket_Count < 3 or else O.Rune3 = S3)
+              and then (Socket_Count < 4 or else O.Rune4 = S4)
+            then
+               return O.Oath_Id;
             end if;
          end;
       end loop;

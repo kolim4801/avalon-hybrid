@@ -116,16 +116,16 @@ static_assert(sizeof(SoaBootConfig) == 16, "SoaBootConfig must be 16 bytes");
 
 typedef struct SoaSharedContext {
     const uint8_t *pak_base;
-    size_t pak_size;
+    uint64_t pak_size;
 
     uint8_t *static_arena;
-    size_t static_cap;
+    uint64_t static_cap;
 
     uint8_t *save_slab;
-    size_t save_cap;
+    uint64_t save_cap;
 
     uint8_t *level_arena;
-    size_t level_cap;
+    uint64_t level_cap;
 
     SoaDrawCmd *world_draw_queue;
     uint32_t world_draw_cap;
@@ -145,6 +145,13 @@ typedef struct SoaSharedContext {
     uint32_t prefetch_map_asset_id;
     bool world_idle_can_sleep;
 } SoaSharedContext;
+#ifdef __cplusplus
+static_assert(sizeof(SoaSharedContext) == 128, "SoaSharedContext must be 128 bytes");
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian host required");
+#else
+_Static_assert(sizeof(SoaSharedContext) == 128, "SoaSharedContext must be 128 bytes");
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian host required");
+#endif
 
 extern bool soa_core_init(SoaSharedContext *ctx);
 extern void soa_core_tick(SoaSharedContext *ctx, const SoaInputState *input);

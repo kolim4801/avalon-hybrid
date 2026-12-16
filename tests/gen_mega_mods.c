@@ -83,6 +83,12 @@ static void write_lvl_object(FILE *f, int32_t x, int32_t y, int32_t z, const cha
     free(buf);
 }
 
+static int finish_write(FILE *f) {
+    int failed = ferror(f);
+    if (fclose(f) != 0) failed = 1;
+    return failed ? -1 : 0;
+}
+
 static int write_bridge_lvl(const char *path, const char *npc_name, const char *cnv_stem, const char *next_map) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
@@ -127,8 +133,7 @@ static int write_bridge_lvl(const char *path, const char *npc_name, const char *
         write_lvl_object(f, 640, 640, 0, attrs);
     }
 
-    fclose(f);
-    return 0;
+    return finish_write(f);
 }
 
 static void write_pipe_row(FILE *f, const char **cols, size_t n) {
@@ -221,8 +226,7 @@ static int write_mod_items(const char *path, int mod_idx, int is_de) {
     acols[82] = orig_a;
     write_pipe_row(f, acols, 83);
 
-    fclose(f);
-    return 0;
+    return finish_write(f);
 }
 
 static int write_mod_titles(const char *path, int mod_idx, int is_de) {
@@ -247,8 +251,7 @@ static int write_mod_titles(const char *path, int mod_idx, int is_de) {
     cols[20] = orig_id;
     write_pipe_row(f, cols, 21);
 
-    fclose(f);
-    return 0;
+    return finish_write(f);
 }
 
 static int write_mod_cnv(const char *path, int mod_idx, int is_de) {
@@ -283,16 +286,14 @@ static int write_mod_cnv(const char *path, int mod_idx, int is_de) {
                 mod_idx, mod_idx, mod_idx);
     }
 
-    fclose(f);
-    return 0;
+    return finish_write(f);
 }
 
 static int write_text_file(const char *path, const char *content) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     fputs(content, f);
-    fclose(f);
-    return 0;
+    return finish_write(f);
 }
 
 int main(int argc, char **argv) {
@@ -303,6 +304,7 @@ int main(int argc, char **argv) {
     }
 
     char path[2048];
+    int n;
     for (int i = 0; i < 20; i++) {
         int mod_idx = i + 1;
         const char *mdir = MOD_DIRS[i];
@@ -315,28 +317,36 @@ int main(int argc, char **argv) {
             "Maps"
         };
         for (int s = 0; s < 5; s++) {
-            snprintf(path, sizeof(path), "%s/%s/%s", root, mdir, subdirs[s]);
+            n = snprintf(path, sizeof(path), "%s/%s/%s", root, mdir, subdirs[s]);
+            if (n < 0 || (size_t)n >= sizeof(path)) return 1;
             if (mkdir_p(path) != 0) return 1;
         }
 
-        snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Database/English/items_mod.db", root, mdir);
+        n = snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Database/English/items_mod.db", root, mdir);
+        if (n < 0 || (size_t)n >= sizeof(path)) return 1;
         if (write_mod_items(path, mod_idx, 0) != 0) return 1;
-        snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Database/German/items_mod.db", root, mdir);
+        n = snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Database/German/items_mod.db", root, mdir);
+        if (n < 0 || (size_t)n >= sizeof(path)) return 1;
         if (write_mod_items(path, mod_idx, 1) != 0) return 1;
 
-        snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Database/English/title_mod.db", root, mdir);
+        n = snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Database/English/title_mod.db", root, mdir);
+        if (n < 0 || (size_t)n >= sizeof(path)) return 1;
         if (write_mod_titles(path, mod_idx, 0) != 0) return 1;
-        snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Database/German/title_mod.db", root, mdir);
+        n = snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Database/German/title_mod.db", root, mdir);
+        if (n < 0 || (size_t)n >= sizeof(path)) return 1;
         if (write_mod_titles(path, mod_idx, 1) != 0) return 1;
 
-        snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Conversations/English/mod%02d_npc.cnv", root, mdir, mod_idx);
+        n = snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Conversations/English/mod%02d_npc.cnv", root, mdir, mod_idx);
+        if (n < 0 || (size_t)n >= sizeof(path)) return 1;
         if (write_mod_cnv(path, mod_idx, 0) != 0) return 1;
-        snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Conversations/German/mod%02d_npc.cnv", root, mdir, mod_idx);
+        n = snprintf(path, sizeof(path), "%s/%s/ArtLib/Resources/Conversations/German/mod%02d_npc.cnv", root, mdir, mod_idx);
+        if (n < 0 || (size_t)n >= sizeof(path)) return 1;
         if (write_mod_cnv(path, mod_idx, 1) != 0) return 1;
     }
 
     /* Concurrent 3-way .lvl merge patches targeting base map 6IKeep01 */
-    snprintf(path, sizeof(path), "%s/%s/Maps/6IKeep01.lvl_patch", root, MOD_DIRS[1]);
+    n = snprintf(path, sizeof(path), "%s/%s/Maps/6IKeep01.lvl_patch", root, MOD_DIRS[1]);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
     if (write_text_file(path,
             "spawn x=1110 y=1110 z=0 kind=1 hp=240 mana=80 alliance=1 name=\"Content Quartermaster\" name_de=\"Inhalts-Quartiermeister Überwächter\" cnv=mod02_npc\n"
             "prop x=1140 y=1110 z=0 frame=0 flags=1\n"
@@ -345,7 +355,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    snprintf(path, sizeof(path), "%s/%s/Maps/6IKeep01.lvl_patch", root, MOD_DIRS[2]);
+    n = snprintf(path, sizeof(path), "%s/%s/Maps/6IKeep01.lvl_patch", root, MOD_DIRS[2]);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
     if (write_text_file(path,
             "spawn x=1330 y=1330 z=0 kind=1 hp=210 mana=50 alliance=1 name=\"Scout Master\" name_de=\"Spähermeister Ätherblick\" cnv=mod03_npc\n"
             "prop x=1360 y=1330 z=0 frame=0 flags=1\n"
@@ -355,22 +366,28 @@ int main(int argc, char **argv) {
     }
 
     /* Tier 2 & Tier 3 bridge target .lvl maps matching mods.toml [[bridges]] */
-    snprintf(path, sizeof(path), "%s/%s/Maps/7shatteredprison.lvl", root, MOD_DIRS[6]);
+    n = snprintf(path, sizeof(path), "%s/%s/Maps/7shatteredprison.lvl", root, MOD_DIRS[6]);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
     if (write_bridge_lvl(path, "Shattered Warden", "mod07_npc", "8wardenvault") != 0) return 1;
 
-    snprintf(path, sizeof(path), "%s/%s/Maps/8wardenvault.lvl", root, MOD_DIRS[7]);
+    n = snprintf(path, sizeof(path), "%s/%s/Maps/8wardenvault.lvl", root, MOD_DIRS[7]);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
     if (write_bridge_lvl(path, "Vault Keeper", "mod08_npc", NULL) != 0) return 1;
 
-    snprintf(path, sizeof(path), "%s/%s/Maps/14librarychronicle.lvl", root, MOD_DIRS[8]);
+    n = snprintf(path, sizeof(path), "%s/%s/Maps/14librarychronicle.lvl", root, MOD_DIRS[8]);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
     if (write_bridge_lvl(path, "Archivist Elder", "mod09_npc", "15heritageforge") != 0) return 1;
 
-    snprintf(path, sizeof(path), "%s/%s/Maps/15heritageforge.lvl", root, MOD_DIRS[9]);
+    n = snprintf(path, sizeof(path), "%s/%s/Maps/15heritageforge.lvl", root, MOD_DIRS[9]);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
     if (write_bridge_lvl(path, "Dwarf Forgemaster", "mod10_npc", "22endgameshrine") != 0) return 1;
 
-    snprintf(path, sizeof(path), "%s/%s/Maps/22endgameshrine.lvl", root, MOD_DIRS[19]);
+    n = snprintf(path, sizeof(path), "%s/%s/Maps/22endgameshrine.lvl", root, MOD_DIRS[19]);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
     if (write_bridge_lvl(path, "Shrine Sentinel", "mod20_npc", "28astralfinale") != 0) return 1;
 
-    snprintf(path, sizeof(path), "%s/%s/Maps/28astralfinale.lvl", root, MOD_DIRS[19]);
+    n = snprintf(path, sizeof(path), "%s/%s/Maps/28astralfinale.lvl", root, MOD_DIRS[19]);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 1;
     if (write_bridge_lvl(path, "Astral Mithras Herald", "mod20_npc", NULL) != 0) return 1;
 
     printf("Generated 20 bilingual mega-mods under %s\n", root);

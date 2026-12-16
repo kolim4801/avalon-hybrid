@@ -187,8 +187,8 @@ static int check_touch_gestures(void) {
 }
 
 static int check_display_config(void) {
-    const char *dir = "/srv/storage/tmp/p6_cfg";
-    CHECK(mkdir(dir, 0755) == 0);
+    char dir[] = "/srv/storage/tmp/p6_cfg_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
     const SoaDisplayConfig saved = {
         .visual_mode = 3, .aspect_mode = 2, .borders_43 = true, .stretch = true, .fullscreen = false,
         .touch_overlay = 1, .show_minimap = true, .auto_pickup = false,
@@ -197,7 +197,9 @@ static int check_display_config(void) {
     SoaDisplayConfig loaded = {0};
     bool saved_ok = soa_display_cfg_save(dir, &saved);
     bool loaded_ok = saved_ok && soa_display_cfg_load(dir, &loaded);
-    int removed_file = unlink("/srv/storage/tmp/p6_cfg/avalon_display.cfg");
+    char config_path[sizeof(dir) + sizeof("/avalon_display.cfg")];
+    (void)snprintf(config_path, sizeof(config_path), "%s/avalon_display.cfg", dir);
+    int removed_file = unlink(config_path);
     int removed_dir = rmdir(dir);
     CHECK(saved_ok && loaded_ok);
     CHECK(removed_file == 0 && removed_dir == 0);
@@ -214,7 +216,7 @@ static int check_display_config(void) {
 }
 
 static int check_core_audio(const char *pak_path) {
-    SoaPakMapping pak;
+    SoaPakMapping pak = {0};
     CHECK(soa_pak_open(&pak, pak_path));
     uint8_t *slab = mmap(NULL, SOA_SLAB_BYTES, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -264,13 +266,14 @@ static int check_core_audio(const char *pak_path) {
                           (double)cardinal.player_y - start.player_y);
     soa_core_move_dir(0, 0);
     soa_core_get_state(&diagonal_start);
-    soa_core_move_dir(90, 90);
+    soa_core_move_dir(127, 127);
     for (unsigned i = 0; i < 4u; ++i) soa_core_tick(&ctx, &input);
     soa_core_get_state(&diagonal);
     double d_diag = hypot((double)diagonal.player_x - diagonal_start.player_x,
                           (double)diagonal.player_y - diagonal_start.player_y);
     soa_core_move_dir(0, 0);
     CHECK(d_card > 0.0 && d_diag > 0.0);
+    CHECK(diagonal.player_x > diagonal_start.player_x && diagonal.player_y > diagonal_start.player_y);
     /* Allow integer-pixel rounding while rejecting a sqrt(2) speed boost. */
     CHECK(d_diag >= d_card * 0.80 && d_diag <= d_card * 1.20);
 
@@ -292,12 +295,13 @@ static int check_core_audio(const char *pak_path) {
     CHECK(d_low_card > 0.0 && d_low_diag > 0.0);
     CHECK(d_low_diag >= d_low_card * 0.85 && d_low_diag <= d_low_card * 1.15);
 
+    CHECK(soa_core_trigger_campaign_action(7, 0));
     CHECK(soa_core_trigger_campaign_action(10, 0));
     SoaCombatFx fx[16] = {0};
     uint32_t fx_count = soa_core_pop_fx(fx, 16u);
-    CHECK(fx_count <= 16u);
+    CHECK(fx_count >= 1u && fx_count <= 16u);
     for (uint32_t i = 0; i < fx_count; ++i) CHECK(fx[i].kind <= 4u);
-    CHECK(soa_core_pop_fx(fx, 16u) == 0u);
+    if (fx_count < 16u) CHECK(soa_core_pop_fx(fx, 16u) == 0u);
 
     SoaAudioDma dma;
     SoaAudioStream aud;
@@ -331,10 +335,14 @@ static int check_core_audio(const char *pak_path) {
     soa_alsa_dma_shutdown(&dma);
 
     g_track_allocs = 0;
+#ifdef SOA_TEST_WRAP_MALLOC
     CHECK(g_tracked_allocs == 0u);
+#else
+    puts("ALLOC_CHECK_SKIPPED");
+#endif
     {
         SoaUiState ui;
-        soa_ui_init(&ui, "/tmp");
+        soa_ui_init(&ui, "/srv/storage/tmp");
         ui.border_active = true;
         ui.touch_bar_visible = true;
         SoaCoreState bst = {0};
@@ -392,7 +400,7 @@ static int check_core_audio(const char *pak_path) {
 
 static int check_aspect_render_ex(const char *pak_path, const char *avalon_bin,
                                   const char *aspect, bool with_borders, const char *touch_opt,
-                                  const char *header, size_t pixels) {
+                                  const char *header, size_t pixels, unsigned char *capture) {
     char path[] = "/srv/storage/tmp/p6_aspect_XXXXXX";
     int fd = mkstemp(path);
     CHECK(fd >= 0);
@@ -444,6 +452,8 @@ static int check_aspect_render_ex(const char *pak_path, const char *avalon_bin,
         unsigned char buf[4096], first_pixel[3] = {0};
         size_t total = 0u, count;
         while ((count = fread(buf, 1, sizeof(buf), file)) != 0u) {
+            if (capture != NULL && total <= pixels * 3u && count <= pixels * 3u - total)
+                memcpy(capture + total, buf, count);
             for (size_t i = 0; i < count; ++i) {
                 size_t offset = total + i;
                 if (offset < 3u) first_pixel[offset] = buf[i];
@@ -470,13 +480,23 @@ int main(int argc, char **argv) {
     CHECK(check_touch_gestures() == 0);
     CHECK(check_display_config() == 0);
     CHECK(check_core_audio(pak_path) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", false, NULL, "P6\n800 600\n255\n", 800u * 600u) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", true, "off", "P6\n1064 600\n255\n", 1064u * 600u) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", true, "on", "P6\n1064 600\n255\n", 1064u * 600u) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:10", true, NULL, "P6\n960 600\n255\n", 960u * 600u) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:9", true, NULL, "P6\n1064 600\n255\n", 1064u * 600u) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:10", true, "on", "P6\n960 600\n255\n", 960u * 600u) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:9", true, "on", "P6\n1064 600\n255\n", 1064u * 600u) == 0);
+    static unsigned char off[1064u * 600u * 3u], on[1064u * 600u * 3u];
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", false, NULL, "P6\n800 600\n255\n", 800u * 600u, NULL) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", true, "off", "P6\n1064 600\n255\n", 1064u * 600u, off) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", true, "on", "P6\n1064 600\n255\n", 1064u * 600u, on) == 0);
+    bool overlay_diff = false;
+    for (size_t y = 0; y < 600u; ++y) {
+        for (size_t x = 0; x < 1064u; ++x) {
+            if (x >= 132u && x < 932u) continue;
+            size_t pos = (y * 1064u + x) * 3u;
+            if (memcmp(off + pos, on + pos, 3u) != 0) overlay_diff = true;
+        }
+    }
+    CHECK(overlay_diff);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:10", true, NULL, "P6\n960 600\n255\n", 960u * 600u, NULL) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:9", true, NULL, "P6\n1064 600\n255\n", 1064u * 600u, NULL) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:10", true, "on", "P6\n960 600\n255\n", 960u * 600u, NULL) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:9", true, "on", "P6\n1064 600\n255\n", 1064u * 600u, NULL) == 0);
     printf("PHASE6_SMOOTHNESS_OK\n");
     return 0;
 }

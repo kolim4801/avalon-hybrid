@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <errno.h>
 
 #include "soa_pack_common.h"
 
@@ -68,9 +69,9 @@ void soa_strpool_free(SoaStrPool *sp) {
     memset(sp, 0, sizeof(*sp));
 }
 
-static void soa_strpool_rehash(SoaStrPool *sp, size_t new_cap) {
+static bool soa_strpool_rehash(SoaStrPool *sp, size_t new_cap) {
     SoaStrMapSlot *new_map = calloc(new_cap, sizeof(SoaStrMapSlot));
-    if (!new_map) return;
+    if (!new_map) return false;
 
     for (size_t i = 0; i < sp->map_cap; ++i) {
         if (sp->map[i].occupied) {
@@ -87,6 +88,7 @@ static void soa_strpool_rehash(SoaStrPool *sp, size_t new_cap) {
     free(sp->map);
     sp->map = new_map;
     sp->map_cap = new_cap;
+    return true;
 }
 
 uint32_t soa_strpool_intern(SoaStrPool *sp, const char *en_utf8, const char *de_utf8) {
@@ -131,8 +133,8 @@ uint32_t soa_strpool_intern(SoaStrPool *sp, const char *en_utf8, const char *de_
     }
 
     /* Rehash check (70% load) */
-    if ((sp->map_used + 1) * 10 >= sp->map_cap * 7) {
-        soa_strpool_rehash(sp, sp->map_cap * 2);
+    if (sp->map_used >= sp->map_cap / 2) {
+        if (sp->map_cap > SIZE_MAX / 2 || !soa_strpool_rehash(sp, sp->map_cap * 2)) return UINT32_MAX;
         idx = combined & (sp->map_cap - 1);
         while (sp->map[idx].occupied) {
             idx = (idx + 1) & (sp->map_cap - 1);
@@ -141,6 +143,8 @@ uint32_t soa_strpool_intern(SoaStrPool *sp, const char *en_utf8, const char *de_
 
     /* Grow entries */
     if (sp->count >= sp->cap) {
+        size_t max_cap = SIZE_MAX / 2 / sizeof(SoaPakStringEntry);
+        if (sp->cap > UINT32_MAX / 2 || sp->cap > max_cap) return UINT32_MAX;
         size_t new_cap = sp->cap * 2;
         SoaPakStringEntry *new_entries = realloc(sp->entries, new_cap * sizeof(SoaPakStringEntry));
         if (!new_entries) return UINT32_MAX;
@@ -148,15 +152,20 @@ uint32_t soa_strpool_intern(SoaStrPool *sp, const char *en_utf8, const char *de_
         sp->cap = new_cap;
     }
 
+    bool same = en_len == de_len && memcmp(en_utf8, de_utf8, en_len) == 0;
+    if (sp->pool.size > UINT32_MAX || en_len >= UINT32_MAX - sp->pool.size ||
+        (!same && de_len >= UINT32_MAX - sp->pool.size - en_len - 1)) return UINT32_MAX;
+    if (sp->count == UINT32_MAX) return UINT32_MAX;
+    size_t old_size = sp->pool.size;
     uint32_t en_off = (uint32_t)sp->pool.size;
     if (!soa_buf_append(&sp->pool, en_utf8, en_len + 1)) return UINT32_MAX;
 
     uint32_t de_off;
-    if (en_len == de_len && memcmp(en_utf8, de_utf8, en_len) == 0) {
+    if (same) {
         de_off = en_off;
     } else {
         de_off = (uint32_t)sp->pool.size;
-        if (!soa_buf_append(&sp->pool, de_utf8, de_len + 1)) return UINT32_MAX;
+        if (!soa_buf_append(&sp->pool, de_utf8, de_len + 1)) { sp->pool.size = old_size; return UINT32_MAX; }
     }
 
     uint32_t new_id = sp->count++;
@@ -190,7 +199,8 @@ uint32_t soa_strpool_intern_cp1252(SoaStrPool *sp, const char *en_cp1252, const 
     if (de_cp1252) {
         de_utf = soa_cp1252_to_utf8((const uint8_t *)de_cp1252, strlen(de_cp1252), NULL);
     }
-    uint32_t res = soa_strpool_intern(sp, en_utf ? en_utf : en_cp1252, de_utf ? de_utf : de_cp1252);
+    uint32_t res = ((en_cp1252 && !en_utf) || (de_cp1252 && !de_utf)) ? UINT32_MAX :
+        soa_strpool_intern(sp, en_utf, de_utf);
     free(en_utf);
     free(de_utf);
     return res;
@@ -239,17 +249,23 @@ void soa_findex_free(SoaFileIndex *idx) {
 
 static bool findex_walk(SoaFileIndex *idx, const char *root_dir, const char *curr_rel) {
     char full_path[4096];
-    if (curr_rel && curr_rel[0] != '\0') {
-        snprintf(full_path, sizeof(full_path), "%s/%s", root_dir, curr_rel);
-    } else {
+    int n = curr_rel && curr_rel[0] != '\0' ?
+        snprintf(full_path, sizeof(full_path), "%s/%s", root_dir, curr_rel) :
         snprintf(full_path, sizeof(full_path), "%s", root_dir);
-    }
+    if (n < 0 || (size_t)n >= sizeof(full_path)) return false;
 
     DIR *d = opendir(full_path);
     if (!d) return false;
 
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (!ent) {
+            bool ok = errno == 0;
+            if (closedir(d) != 0) ok = false;
+            return ok;
+        }
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
@@ -259,7 +275,8 @@ static bool findex_walk(SoaFileIndex *idx, const char *root_dir, const char *cur
         size_t sub_rel_len = (clen > 0 ? clen + 1 : 0) + elen;
         size_t sub_full_len = rlen + 1 + sub_rel_len;
         if (sub_rel_len >= 4096 || sub_full_len >= 4096) {
-            continue;
+            closedir(d);
+            return false;
         }
         char sub_rel[4096];
         if (clen > 0) {
@@ -276,12 +293,13 @@ static bool findex_walk(SoaFileIndex *idx, const char *root_dir, const char *cur
         memcpy(sub_full + rlen + 1, sub_rel, sub_rel_len + 1);
 
         struct stat st;
-        if (stat(sub_full, &st) != 0) continue;
+        if (stat(sub_full, &st) != 0) { closedir(d); return false; }
 
         if (S_ISDIR(st.st_mode)) {
-            findex_walk(idx, root_dir, sub_rel);
+            if (!findex_walk(idx, root_dir, sub_rel)) { closedir(d); return false; }
         } else if (S_ISREG(st.st_mode)) {
             if (idx->count >= idx->cap) {
+                if (idx->cap > SIZE_MAX / 2 / sizeof(SoaFileEntry)) { closedir(d); return false; }
                 size_t new_cap = idx->cap ? idx->cap * 2 : 256;
                 SoaFileEntry *new_entries = realloc(idx->entries, new_cap * sizeof(SoaFileEntry));
                 if (!new_entries) {
@@ -293,18 +311,18 @@ static bool findex_walk(SoaFileIndex *idx, const char *root_dir, const char *cur
             }
 
             char *norm = soa_norm_path_alloc(sub_rel);
-            if (!norm) continue;
+            if (!norm) { closedir(d); return false; }
+            char *abs_path = strdup(sub_full);
+            if (!abs_path) { free(norm); closedir(d); return false; }
 
             idx->entries[idx->count] = (SoaFileEntry){
                 .rel_norm = norm,
-                .abs_path = strdup(sub_full),
+                .abs_path = abs_path,
                 .hash = soa_fnv1a64(norm, strlen(norm))
             };
             idx->count++;
         }
     }
-    closedir(d);
-    return true;
 }
 
 static int findex_compare(const void *a, const void *b) {
@@ -326,25 +344,33 @@ bool soa_findex_build(SoaFileIndex *idx, const char *root_dir) {
 
     if (idx->count > 0) {
         qsort(idx->entries, idx->count, sizeof(SoaFileEntry), findex_compare);
+        for (size_t i = 1; i < idx->count; i++) {
+            if (strcmp(idx->entries[i - 1].rel_norm, idx->entries[i].rel_norm) == 0) {
+                fprintf(stderr, "Duplicate normalized path: %s\n", idx->entries[i].rel_norm);
+                soa_findex_free(idx);
+                return false;
+            }
+        }
     }
     return true;
 }
 
 const SoaFileEntry *soa_findex_find(const SoaFileIndex *idx, const char *rel_path) {
     if (!idx || !rel_path || idx->count == 0) return NULL;
+    if (strlen(rel_path) >= 1024) return NULL;
     char buf[1024];
-    soa_norm_path_buf(rel_path, buf, sizeof(buf));
+    if (!soa_norm_path_buf(rel_path, buf, sizeof(buf))) return NULL;
 
-    int l = 0, r = (int)idx->count - 1;
-    while (l <= r) {
-        int m = l + (r - l) / 2;
+    size_t l = 0, r = idx->count;
+    while (l < r) {
+        size_t m = l + (r - l) / 2;
         int cmp = strcmp(idx->entries[m].rel_norm, buf);
         if (cmp == 0) {
             return &idx->entries[m];
         } else if (cmp < 0) {
             l = m + 1;
         } else {
-            r = m - 1;
+            r = m;
         }
     }
     return NULL;
@@ -352,8 +378,9 @@ const SoaFileEntry *soa_findex_find(const SoaFileIndex *idx, const char *rel_pat
 
 const SoaFileEntry *soa_findex_find_pox(const SoaFileIndex *idx, const char *gif_or_pox_path) {
     if (!idx || !gif_or_pox_path) return NULL;
+    if (strlen(gif_or_pox_path) >= 1024) return NULL;
     char norm[1024];
-    soa_norm_path_buf(gif_or_pox_path, norm, sizeof(norm));
+    if (!soa_norm_path_buf(gif_or_pox_path, norm, sizeof(norm))) return NULL;
 
     /* Try direct */
     const SoaFileEntry *found = soa_findex_find(idx, norm);
@@ -393,11 +420,13 @@ const SoaFileEntry *soa_findex_find_pox(const SoaFileIndex *idx, const char *gif
 
     for (size_t i = 0; i < 4; ++i) {
         char trial[1024];
-        snprintf(trial, sizeof(trial), "%s%s", prefixes[i], pox_buf);
+        int n = snprintf(trial, sizeof(trial), "%s%s", prefixes[i], pox_buf);
+        if (n < 0 || (size_t)n >= sizeof(trial)) continue;
         found = soa_findex_find(idx, trial);
         if (found) return found;
 
-        snprintf(trial, sizeof(trial), "%s%s", prefixes[i], norm);
+        n = snprintf(trial, sizeof(trial), "%s%s", prefixes[i], norm);
+        if (n < 0 || (size_t)n >= sizeof(trial)) continue;
         found = soa_findex_find(idx, trial);
         if (found) return found;
     }
@@ -468,9 +497,9 @@ void soa_ctx_free(SoaPackCtx *ctx) {
     memset(ctx, 0, sizeof(*ctx));
 }
 
-static void soa_ctx_rehash_asset_map(SoaPackCtx *ctx, size_t new_cap) {
+static bool soa_ctx_rehash_asset_map(SoaPackCtx *ctx, size_t new_cap) {
     SoaAssetMapSlot *new_map = calloc(new_cap, sizeof(SoaAssetMapSlot));
-    if (!new_map) return;
+    if (!new_map) return false;
 
     for (size_t i = 0; i < ctx->asset_map_cap; ++i) {
         if (ctx->asset_map[i].asset_idx != 0) {
@@ -485,6 +514,7 @@ static void soa_ctx_rehash_asset_map(SoaPackCtx *ctx, size_t new_cap) {
     free(ctx->asset_map);
     ctx->asset_map = new_map;
     ctx->asset_map_cap = new_cap;
+    return true;
 }
 
 static bool soa_ctx_rehash_blob_dedup(SoaPackCtx *ctx, size_t new_cap) {
@@ -509,9 +539,10 @@ bool soa_ctx_add_asset(SoaPackCtx *ctx, const char *norm_name, enum SoaPakAssetK
                        uint32_t cluster_id, size_t align, const void *bytes, uint32_t size,
                        uint32_t *out_asset_id) {
     if (!ctx || !norm_name) return false;
+    if (strlen(norm_name) >= 1024) return false;
 
     char norm_buf[1024];
-    soa_norm_path_buf(norm_name, norm_buf, sizeof(norm_buf));
+    if (!soa_norm_path_buf(norm_name, norm_buf, sizeof(norm_buf))) return false;
     uint64_t name_hash = soa_fnv1a64(norm_buf, strlen(norm_buf));
 
     if (ctx->asset_map_cap > 0) {
@@ -550,36 +581,43 @@ bool soa_ctx_add_asset(SoaPackCtx *ctx, const char *norm_name, enum SoaPakAssetK
             }
             idx = (idx + 1) & (ctx->blob_dedup_cap - 1);
         }
-        if (!reuse && (ctx->blob_dedup_used + 1) * 10 >= ctx->blob_dedup_cap * 7) {
+        if (!reuse && ctx->blob_dedup_used >= ctx->blob_dedup_cap / 2) {
             if (ctx->blob_dedup_cap > SIZE_MAX / 2 ||
                 !soa_ctx_rehash_blob_dedup(ctx, ctx->blob_dedup_cap * 2)) return false;
         }
     }
 
+    if (ctx->assets_count == UINT32_MAX || ctx->next_asset_id == UINT32_MAX) return false;
+    if (ctx->assets_count >= ctx->assets_cap) {
+        size_t max_cap = SIZE_MAX / 2 / sizeof(SoaPakAssetEntry);
+        if (ctx->assets_cap > UINT32_MAX / 2 || ctx->assets_cap > max_cap) return false;
+        uint32_t new_cap = ctx->assets_cap ? ctx->assets_cap * 2 : 256;
+        SoaPakAssetEntry *new_arr = realloc(ctx->assets, (size_t)new_cap * sizeof(*new_arr));
+        if (!new_arr) return false;
+        ctx->assets = new_arr;
+        ctx->assets_cap = new_cap;
+    }
+    if (ctx->asset_map_cap == 0 || ctx->assets_count >= ctx->asset_map_cap / 2) {
+        if (ctx->asset_map_cap > SIZE_MAX / 2 / sizeof(SoaAssetMapSlot) ||
+            !soa_ctx_rehash_asset_map(ctx, ctx->asset_map_cap ? ctx->asset_map_cap * 2 : 1024)) return false;
+    }
+    size_t old_blob_size = ctx->data_blob.size;
     if (!reuse) {
         size_t rem = ctx->data_blob.size % a;
         if (rem != 0 && !soa_buf_append_zero(&ctx->data_blob, a - rem)) return false;
         offset = ctx->data_blob.size;
         if (has_payload) {
-            if (!soa_buf_append(&ctx->data_blob, bytes, size)) return false;
-            size_t idx = (chash ^ ((uint64_t)size * 0x9e3779b97f4a7c15ULL)) & (ctx->blob_dedup_cap - 1);
-            while (ctx->blob_dedup[idx].occupied) idx = (idx + 1) & (ctx->blob_dedup_cap - 1);
-            ctx->blob_dedup[idx] = (SoaBlobDedupSlot){
-                .content_hash = chash, .offset = offset, .size = size, .occupied = true
-            };
-            ctx->blob_dedup_used++;
+            if (!soa_buf_append(&ctx->data_blob, bytes, size)) { ctx->data_blob.size = old_blob_size; return false; }
         }
     }
 
     uint32_t name_str_id = soa_strpool_intern(&ctx->strs, norm_buf, norm_buf);
-    if (name_str_id == UINT32_MAX) return false;
-
-    if (ctx->assets_count >= ctx->assets_cap) {
-        size_t new_cap = ctx->assets_cap ? ctx->assets_cap * 2 : 256;
-        SoaPakAssetEntry *new_arr = realloc(ctx->assets, new_cap * sizeof(SoaPakAssetEntry));
-        if (!new_arr) return false;
-        ctx->assets = new_arr;
-        ctx->assets_cap = new_cap;
+    if (name_str_id == UINT32_MAX) { ctx->data_blob.size = old_blob_size; return false; }
+    if (!reuse && has_payload) {
+        size_t idx = (chash ^ ((uint64_t)size * 0x9e3779b97f4a7c15ULL)) & (ctx->blob_dedup_cap - 1);
+        while (ctx->blob_dedup[idx].occupied) idx = (idx + 1) & (ctx->blob_dedup_cap - 1);
+        ctx->blob_dedup[idx] = (SoaBlobDedupSlot){ .content_hash = chash, .offset = offset, .size = size, .occupied = true };
+        ctx->blob_dedup_used++;
     }
 
     uint32_t asset_id = ctx->next_asset_id++;
@@ -598,11 +636,6 @@ bool soa_ctx_add_asset(SoaPackCtx *ctx, const char *norm_name, enum SoaPakAssetK
     uint32_t current_idx = ctx->assets_count;
     ctx->assets_count++;
 
-    /* Rehash check */
-    if ((ctx->asset_map_cap == 0) || ((current_idx + 1) * 10 >= ctx->asset_map_cap * 7)) {
-        soa_ctx_rehash_asset_map(ctx, ctx->asset_map_cap ? ctx->asset_map_cap * 2 : 1024);
-    }
-
     size_t map_idx = name_hash & (ctx->asset_map_cap - 1);
     while (ctx->asset_map[map_idx].asset_idx != 0) {
         map_idx = (map_idx + 1) & (ctx->asset_map_cap - 1);
@@ -616,8 +649,9 @@ bool soa_ctx_add_asset(SoaPackCtx *ctx, const char *norm_name, enum SoaPakAssetK
 
 uint32_t soa_ctx_find_asset(const SoaPackCtx *ctx, const char *name) {
     if (!ctx || !name || ctx->asset_map_cap == 0) return SOA_INVALID_ASSET_ID;
+    if (strlen(name) >= 1024) return SOA_INVALID_ASSET_ID;
     char norm_buf[1024];
-    soa_norm_path_buf(name, norm_buf, sizeof(norm_buf));
+    if (!soa_norm_path_buf(name, norm_buf, sizeof(norm_buf))) return SOA_INVALID_ASSET_ID;
     uint64_t name_hash = soa_fnv1a64(norm_buf, strlen(norm_buf));
 
     size_t idx = name_hash & (ctx->asset_map_cap - 1);
@@ -657,7 +691,9 @@ const SoaFileEntry *soa_ctx_resolve_pox_file(const SoaPackCtx *ctx, const char *
 /* Push helper */
 static bool ctx_push_elem(void **arr, uint32_t *count, uint32_t *cap, size_t elem_size, const void *rec, uint32_t *out_idx) {
     if (!arr || !count || !cap || !rec) return false;
+    if (*count == UINT32_MAX) return false;
     if (*count >= *cap) {
+        if (*cap > UINT32_MAX / 2 || (size_t)*cap > SIZE_MAX / 2 / elem_size) return false;
         uint32_t new_cap = *cap ? *cap * 2 : 128;
         void *new_arr = realloc(*arr, new_cap * elem_size);
         if (!new_arr) return false;
@@ -683,6 +719,8 @@ bool soa_ctx_push_xref(SoaPackCtx *ctx, const SoaXrefEntry *rec, uint32_t *out_i
 }
 
 bool soa_ctx_push_map(SoaPackCtx *ctx, const SoaPakMapCluster *rec, uint32_t *out_idx) {
+    if (!ctx || !rec || rec->asset_id >= ctx->assets_count ||
+        ctx->assets[rec->asset_id].asset_id != rec->asset_id || ctx->assets[rec->asset_id].kind != SOA_ASSET_LVL) return false;
     return ctx_push_elem((void **)&ctx->maps, &ctx->maps_count, &ctx->maps_cap, sizeof(SoaPakMapCluster), rec, out_idx);
 }
 

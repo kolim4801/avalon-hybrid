@@ -1,13 +1,20 @@
 #include "platform_sdl.h"
+#include "platform_gles.h"
 #include <SDL2/SDL.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <ctype.h>
 
 static const uint8_t font_8x16[] = {
     0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, /* 0x20   */
@@ -135,7 +142,7 @@ static uint32_t soa_utf8_next(const char **p) {
 
 void soa_sdl_draw_utf8(uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t y, const char *utf8, uint16_t fg, uint16_t bg) {
     if (!fb || w <= 0 || h <= 0 || !utf8) return;
-    int32_t cx = x;
+    int64_t cx = x;
     const char *p = utf8;
     while (*p) {
         uint32_t cp = soa_utf8_next(&p);
@@ -150,10 +157,10 @@ void soa_sdl_draw_utf8(uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t y,
         else if (cp == 0xDF) glyph = &font_8x16[101 * 16];
         else glyph = &font_8x16[('?' - 0x20) * 16];
         for (int r = 0; r < 16; ++r) {
-            if (y + r >= 0 && y + r < h) {
+            if ((int64_t)y + r >= 0 && (int64_t)y + r < h) {
                 for (int c = 0; c < 8; ++c) {
                     if (cx + c >= 0 && cx + c < w)
-                        fb[(y + r) * w + (cx + c)] = (glyph[r] & (0x80 >> c)) ? fg : bg;
+                        fb[(size_t)((int64_t)y + r) * (size_t)w + (size_t)(cx + c)] = (glyph[r] & (0x80 >> c)) ? fg : bg;
                 }
             }
         }
@@ -167,7 +174,7 @@ void soa_sdl_render_hud_overlay(uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h,
     int32_t start_y = fb_h - hud_h;
     for (int y = start_y; y < fb_h; ++y)
         for (int x = 0; x < fb_w; ++x)
-            fb_rgb565[y * fb_w + x] = (y == start_y) ? 0xC504 : 0x1082;
+            fb_rgb565[(size_t)y * (size_t)fb_w + (size_t)x] = (y == start_y) ? 0xC504 : 0x1082;
 
     char buf[128];
     // Line 1
@@ -254,8 +261,10 @@ static const struct {
 bool soa_display_cfg_load(const char *save_dir, SoaDisplayConfig *cfg) {
     char path[4096], data[2048];
     if (!cfg || !soa_cfg_path(path, sizeof(path), save_dir, "")) return false;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     size_t used = 0;
     bool ok = true;
     for (;;) {
@@ -320,11 +329,12 @@ bool soa_display_cfg_save(const char *save_dir, const SoaDisplayConfig *cfg) {
         (unsigned)cfg->stretch, (unsigned)cfg->fullscreen, (unsigned)cfg->touch_overlay,
         (unsigned)cfg->show_minimap, (unsigned)cfg->auto_pickup, (unsigned)cfg->lang_hint);
     if (n < 0 || (size_t)n >= sizeof(data)) return false;
-    static unsigned int seq = 0;
+    static _Atomic uint32_t seq = 0;
     int fd = -1;
     for (unsigned int attempt = 0; attempt < 16u; ++attempt) {
         char suffix[48];
-        snprintf(suffix, sizeof(suffix), ".tmp.%lu.%u", (unsigned long)getpid(), seq++);
+        uint32_t serial = atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed);
+        snprintf(suffix, sizeof(suffix), ".tmp.%lu.%" PRIu32, (unsigned long)getpid(), serial);
         if (!soa_cfg_path(temporary, sizeof(temporary), save_dir, suffix)) return false;
         fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0 || errno != EEXIST) break;
@@ -349,10 +359,51 @@ static bool soa_linear_filter(const SoaSdlPlatform *p) {
     return p->disp.visual_mode == SOA_VISUAL_LINEAR || p->disp.visual_mode == SOA_VISUAL_CRT;
 }
 
-void soa_sdl_apply_display(SoaSdlPlatform *p, int log_w, int log_h) {
-    if (!p || log_w <= 0 || log_h <= 0) return;
+static bool soa_gl_hardware(void) {
+    typedef const unsigned char *(SDLCALL *GetStringFn)(unsigned int);
+    GetStringFn get_string = (GetStringFn)SDL_GL_GetProcAddress("glGetString");
+    const char *name = get_string ? (const char *)get_string(0x1f01u) : NULL;
+    if (!name || !*name) return false;
+    char lower[256];
+    size_t i = 0;
+    for (; name[i] && i + 1 < sizeof(lower); ++i)
+        lower[i] = (char)tolower((unsigned char)name[i]);
+    lower[i] = '\0';
+    return !strstr(lower, "llvmpipe") && !strstr(lower, "softpipe") &&
+           !strstr(lower, "swrast") && !strstr(lower, "swr") &&
+           !strstr(lower, "swiftshader");
+}
+
+static void soa_prepare_crt_texture(SoaSdlPlatform *p, int height) {
+    int ch = height < 2048 ? height : 2048;
+    if (p->crt_tex && p->crt_tex_h == ch) return;
+    SDL_DestroyTexture((SDL_Texture *)p->crt_tex);
+    p->crt_tex = NULL;
+    p->crt_tex_h = 0;
+
+    SDL_Texture *tex = SDL_CreateTexture((SDL_Renderer *)p->renderer, SDL_PIXELFORMAT_ARGB8888,
+                                         SDL_TEXTUREACCESS_STATIC, 1, ch);
+    if (!tex) return;
+    uint32_t rows[2048];
+    for (int y = 0; y < ch; ++y) rows[y] = (y & 1) ? 0x24000000u : 0u;
+    if (SDL_UpdateTexture(tex, NULL, rows, (int)sizeof(rows[0])) < 0 ||
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND) < 0) {
+        SDL_DestroyTexture(tex);
+        return;
+    }
+    p->crt_tex = tex;
+    p->crt_tex_h = ch;
+}
+
+bool soa_sdl_apply_display(SoaSdlPlatform *p, int log_w, int log_h) {
+    if (!p || log_w <= 0 || log_w > INT_MAX / 2 || log_h <= 0) return false;
     bool linear = soa_linear_filter(p);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear ? "1" : "0");
+    if (!p->headless && p->gles_ctx) {
+        soa_gles_set_visual((SoaGlesContext *)p->gles_ctx, log_w, log_h, linear,
+                            p->disp.visual_mode == SOA_VISUAL_INTEGER, p->disp.stretch,
+                            p->disp.visual_mode == SOA_VISUAL_CRT);
+    }
     SDL_Renderer *ren = (SDL_Renderer *)p->renderer;
     if (!p->headless && ren) {
         if (log_w != p->width || log_h != p->height || !p->linear_tex || !p->sharp_tex) {
@@ -364,10 +415,11 @@ void soa_sdl_apply_display(SoaSdlPlatform *p, int log_w, int log_h) {
             SDL_Texture *sharp = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB565,
                                                    SDL_TEXTUREACCESS_STREAMING, log_w, log_h);
             SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear ? "1" : "0");
-            if (!smooth || !sharp) {
+            if (!smooth || !sharp || SDL_SetTextureScaleMode(smooth, SDL_ScaleModeLinear) < 0 ||
+                SDL_SetTextureScaleMode(sharp, SDL_ScaleModeNearest) < 0) {
                 SDL_DestroyTexture(smooth);
                 SDL_DestroyTexture(sharp);
-                return;
+                return false;
             }
             SDL_DestroyTexture((SDL_Texture *)p->linear_tex);
             SDL_DestroyTexture((SDL_Texture *)p->sharp_tex);
@@ -378,6 +430,7 @@ void soa_sdl_apply_display(SoaSdlPlatform *p, int log_w, int log_h) {
         SDL_RenderSetLogicalSize(ren, p->disp.stretch ? 0 : log_w, p->disp.stretch ? 0 : log_h);
         SDL_RenderSetIntegerScale(ren, !p->disp.stretch && p->disp.visual_mode == SOA_VISUAL_INTEGER
                                       ? SDL_TRUE : SDL_FALSE);
+        if (p->disp.visual_mode == SOA_VISUAL_CRT) soa_prepare_crt_texture(p, log_h);
     }
     p->width = log_w;
     p->height = log_h;
@@ -386,10 +439,30 @@ void soa_sdl_apply_display(SoaSdlPlatform *p, int log_w, int log_h) {
     p->last_mouse_x = (int32_t)p->cur_fx;
     p->last_mouse_y = (int32_t)p->cur_fy;
     p->needs_redraw = true;
+    return true;
 }
 
 #define SOA_TOAST_W (64 * 8 + 16)
 #define SOA_TOAST_H 28
+
+static bool soa_prepare_toast_texture(SoaSdlPlatform *p) {
+    SDL_Texture *tex = SDL_CreateTexture((SDL_Renderer *)p->renderer, SDL_PIXELFORMAT_ARGB8888,
+                                         SDL_TEXTUREACCESS_STREAMING, SOA_TOAST_W, SOA_TOAST_H);
+    if (!tex) return false;
+    if (SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND) < 0) {
+        SDL_DestroyTexture(tex);
+        return false;
+    }
+    p->toast_tex = tex;
+    return true;
+}
+
+static void soa_open_controller(SoaSdlPlatform *p) {
+    int count = SDL_NumJoysticks();
+    for (int i = 0; i < count && !p->controller; ++i) {
+        if (SDL_IsGameController(i)) p->controller = SDL_GameControllerOpen(i);
+    }
+}
 
 bool soa_sdl_init(SoaSdlPlatform *p, int w, int h, bool headless) {
     return soa_sdl_init_ex(p, w, h, headless, NULL);
@@ -421,27 +494,76 @@ bool soa_sdl_init_ex(SoaSdlPlatform *p, int w, int h, bool headless, const SoaDi
     bool gamecontroller = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) == 0;
     if (!gamecontroller && SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) < 0) return false;
     p->initialized = true; /* Allow the common cleanup path on partial failure. */
-    p->window = SDL_CreateWindow("SoA", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, w, h,
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-        (p->disp.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
-    if (!p->window) { soa_sdl_shutdown(p); return false; }
-    p->renderer = SDL_CreateRenderer((SDL_Window *)p->window, -1,
-                                     SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (!p->renderer) { soa_sdl_shutdown(p); return false; }
-    soa_sdl_apply_display(p, w, h);
-    p->toast_tex = SDL_CreateTexture((SDL_Renderer *)p->renderer, SDL_PIXELFORMAT_ARGB8888,
-                                     SDL_TEXTUREACCESS_STREAMING, SOA_TOAST_W, SOA_TOAST_H);
-    if (!p->texture || !p->toast_tex) { soa_sdl_shutdown(p); return false; }
-    SDL_SetTextureBlendMode((SDL_Texture *)p->toast_tex, SDL_BLENDMODE_BLEND);
-    if (gamecontroller) {
-        for (int i = 0; i < SDL_NumJoysticks(); ++i) {
-            if (SDL_IsGameController(i)) {
-                p->controller = SDL_GameControllerOpen(i);
-                if (p->controller) break;
+    const char *req_hw_env = getenv("SOA_REQUIRE_HW_GPU");
+    bool req_hw = req_hw_env && strcmp(req_hw_env, "1") == 0;
+    const char *force_sdl_env = getenv("SOA_FORCE_SDL_RENDERER");
+    bool force_sdl = force_sdl_env && strcmp(force_sdl_env, "1") == 0;
+    uint32_t win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+                         (p->disp.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+    if (!force_sdl) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+        SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+        p->window = SDL_CreateWindow("SoA", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                     w, h, win_flags | SDL_WINDOW_OPENGL);
+        if (p->window) {
+            p->gles_ctx = soa_gles_init(p->window, w, h, soa_linear_filter(p),
+                                        p->disp.visual_mode == SOA_VISUAL_INTEGER,
+                                        p->disp.stretch,
+                                        p->disp.visual_mode == SOA_VISUAL_CRT);
+            if (!p->gles_ctx) {
+                SDL_DestroyWindow((SDL_Window *)p->window);
+                p->window = NULL;
             }
         }
     }
-    p->last_poll_ms = SDL_GetTicks();
+    if (p->gles_ctx && req_hw && !soa_gl_hardware()) {
+        fprintf(stderr, "[avalon] GLES renderer rejected (hardware acceleration required)\n");
+        soa_sdl_shutdown(p);
+        return false;
+    }
+    if (p->gles_ctx && req_hw) (void)SDL_GL_SetSwapInterval(0);
+    if (!p->gles_ctx) {
+        p->window = SDL_CreateWindow("SoA", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                     w, h, win_flags);
+        if (!p->window) { soa_sdl_shutdown(p); return false; }
+        p->renderer = SDL_CreateRenderer((SDL_Window *)p->window, -1,
+                                         SDL_RENDERER_ACCELERATED | (req_hw ? 0u : SDL_RENDERER_PRESENTVSYNC));
+        if (!p->renderer) {
+            SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
+            p->renderer = SDL_CreateRenderer((SDL_Window *)p->window, -1, SDL_RENDERER_ACCELERATED);
+        }
+        if (!p->renderer && !req_hw) {
+            p->renderer = SDL_CreateRenderer((SDL_Window *)p->window, -1, SDL_RENDERER_SOFTWARE);
+        }
+        if (!p->renderer) { soa_sdl_shutdown(p); return false; }
+        SDL_RendererInfo info;
+        bool have_info = SDL_GetRendererInfo((SDL_Renderer *)p->renderer, &info) == 0;
+        bool gl_renderer = have_info && info.name &&
+            (strcmp(info.name, "opengl") == 0 || strcmp(info.name, "opengles2") == 0 ||
+             strcmp(info.name, "opengles") == 0);
+        if (req_hw && (!have_info || (info.flags & SDL_RENDERER_ACCELERATED) == 0 ||
+                       (gl_renderer && !soa_gl_hardware()))) {
+            fprintf(stderr, "[avalon] SDL renderer rejected (hardware acceleration required): %s\n",
+                    have_info ? (info.name ? info.name : "?") : SDL_GetError());
+            soa_sdl_shutdown(p);
+            return false;
+        }
+        if (have_info) {
+            fprintf(stderr, "[avalon] renderer sdl (%s; flags=0x%x; hw=%d)\n",
+                    info.name ? info.name : "?", (unsigned)info.flags,
+                    (info.flags & SDL_RENDERER_ACCELERATED) != 0 ? 1 : 0);
+        }
+    }
+    if (!soa_sdl_apply_display(p, w, h) || (p->renderer && !soa_prepare_toast_texture(p))) {
+        soa_sdl_shutdown(p);
+        return false;
+    }
+    if (gamecontroller) soa_open_controller(p);
+    p->last_poll_ms = p->last_cursor_ms = SDL_GetTicks();
     SDL_ShowCursor(SDL_DISABLE);
     return true;
 }
@@ -496,10 +618,15 @@ void soa_sdl_shutdown(SoaSdlPlatform *p) {
     if (!p->headless) {
         if (p->hw_cursor) { SDL_SetCursor(NULL); SDL_FreeCursor((SDL_Cursor *)p->hw_cursor); }
         if (p->controller) SDL_GameControllerClose((SDL_GameController *)p->controller);
+        SDL_DestroyTexture((SDL_Texture *)p->crt_tex);
         SDL_DestroyTexture((SDL_Texture *)p->toast_tex);
         SDL_DestroyTexture((SDL_Texture *)p->linear_tex);
         SDL_DestroyTexture((SDL_Texture *)p->sharp_tex);
         SDL_DestroyRenderer((SDL_Renderer *)p->renderer);
+        if (p->gles_ctx) {
+            soa_gles_shutdown((SoaGlesContext *)p->gles_ctx);
+            p->gles_ctx = NULL;
+        }
         SDL_DestroyWindow((SDL_Window *)p->window);
         SDL_Quit();
     }
@@ -524,8 +651,28 @@ static void soa_pointer(SoaSdlPlatform *p, float x, float y) {
     p->last_mouse_y = (int32_t)p->cur_fy;
 }
 
+static void soa_integrate_pad_cursor(SoaSdlPlatform *p, uint32_t now) {
+    if (!SDL_TICKS_PASSED(now, p->last_cursor_ms)) return;
+    uint32_t dt = now - p->last_cursor_ms;
+    p->last_cursor_ms = now;
+    if (p->input_source != SOA_INPUT_SRC_PAD ||
+        (p->rstick_dx == 0.0f && p->rstick_dy == 0.0f)) return;
+    int32_t old_x = p->last_mouse_x, old_y = p->last_mouse_y;
+    float seconds = (float)dt / 1000.0f;
+    soa_pointer(p, p->cur_fx + p->rstick_dx * 600.0f * seconds,
+                   p->cur_fy + p->rstick_dy * 600.0f * seconds);
+    if (old_x != p->last_mouse_x || old_y != p->last_mouse_y) p->needs_redraw = true;
+}
+
 static void soa_mouse_pointer(SoaSdlPlatform *p, int x, int y) {
     float fx = (float)x, fy = (float)y;
+    if (p->gles_ctx) {
+        soa_gles_window_to_logical((SoaGlesContext *)p->gles_ctx, p->window, p->width, p->height,
+                                   p->disp.visual_mode == SOA_VISUAL_INTEGER, p->disp.stretch,
+                                   x, y, &fx, &fy);
+        soa_pointer(p, fx, fy);
+        return;
+    }
     if (p->disp.stretch) {
         int w, h;
         SDL_GetWindowSize((SDL_Window *)p->window, &w, &h);
@@ -541,6 +688,28 @@ static void soa_touch_sync(SoaSdlPlatform *p, uint32_t now, uint32_t *edges) {
         SDL_GetWindowSize((SDL_Window *)p->window, &w, &h);
         stretch = p->disp.stretch;
         iscale = p->disp.visual_mode == SOA_VISUAL_INTEGER && !stretch;
+    }
+    int vx, vy, vw, vh, dw, dh;
+    if (p->gles_ctx && soa_gles_get_drawable_viewport((SoaGlesContext *)p->gles_ctx, p->window,
+                                                       &vx, &vy, &vw, &vh, &dw, &dh)) {
+        if (p->touch.mode != SOA_TM_NONE &&
+            (!p->touch.explicit_viewport || p->touch.vp_x != vx ||
+             p->touch.vp_y != dh - vy - vh || p->touch.vp_w != vw ||
+             p->touch.vp_h != vh || p->touch.drawable_w != dw || p->touch.drawable_h != dh)) {
+            soa_touch_reset(&p->touch, &p->touch_buttons_held);
+            p->needs_redraw = true;
+        }
+        soa_touch_set_viewport(&p->touch, true, vx, dh - vy - vh, vw, vh, dw, dh);
+    } else {
+        dw = w; dh = h;
+        if (p->renderer) (void)SDL_GetRendererOutputSize((SDL_Renderer *)p->renderer, &dw, &dh);
+        if ((p->touch.explicit_viewport || p->touch.drawable_w != dw ||
+             p->touch.drawable_h != dh) && p->touch.mode != SOA_TM_NONE) {
+            soa_touch_reset(&p->touch, &p->touch_buttons_held);
+            p->needs_redraw = true;
+        }
+        /* SDL already normalizes finger events to the renderer's logical area. */
+        soa_touch_set_viewport(&p->touch, false, 0, 0, 0, 0, dw, dh);
     }
     soa_touch_update(&p->touch, w, h, p->width, p->height, iscale, stretch,
         p->last_mouse_x, p->last_mouse_y, now, &p->touch_buttons_held, edges,
@@ -644,12 +813,19 @@ static bool soa_display_key(SoaSdlPlatform *p, SDL_Keycode k) {
         if (p->shift_held) {
             static const char *const en[] = {"Linear", "Sharp Pixel", "Integer Sharp", "CRT Scanlines"};
             static const char *const german[] = {"Linear", "Scharf", "Ganzzahlig", "CRT-Zeilen"};
-            p->disp.visual_mode = (uint8_t)((p->disp.visual_mode + 1u) % 4u);
-            soa_sdl_apply_display(p, p->width, p->height);
+            uint8_t old_mode = p->disp.visual_mode;
+            p->disp.visual_mode = (uint8_t)((old_mode + 1u) % 4u);
+            if (!soa_sdl_apply_display(p, p->width, p->height)) {
+                p->disp.visual_mode = old_mode;
+                return true;
+            }
             soa_sdl_set_toast(p, (de ? german : en)[p->disp.visual_mode], 1800);
         } else if (p->ctrl_held) {
             p->disp.stretch = !p->disp.stretch;
-            soa_sdl_apply_display(p, p->width, p->height);
+            if (!soa_sdl_apply_display(p, p->width, p->height)) {
+                p->disp.stretch = !p->disp.stretch;
+                return true;
+            }
             soa_sdl_set_toast(p, de ?
                 (p->disp.stretch ? "ANZEIGE: GESTRECKT" : "ANZEIGE: SEITENVERHÄLTNIS") :
                 (p->disp.stretch ? "DISPLAY: STRETCH FIT" : "DISPLAY: ASPECT FIT"), 1800);
@@ -674,9 +850,36 @@ static bool soa_display_key(SoaSdlPlatform *p, SDL_Keycode k) {
     return false;
 }
 
+static void soa_reset_render_textures(SoaSdlPlatform *p) {
+    if (p->renderer) {
+        bool had_crt = p->crt_tex != NULL;
+        SDL_DestroyTexture((SDL_Texture *)p->linear_tex);
+        SDL_DestroyTexture((SDL_Texture *)p->sharp_tex);
+        SDL_DestroyTexture((SDL_Texture *)p->crt_tex);
+        SDL_DestroyTexture((SDL_Texture *)p->toast_tex);
+        p->texture = p->linear_tex = p->sharp_tex = p->crt_tex = p->toast_tex = NULL;
+        p->crt_tex_h = 0;
+        if (!soa_sdl_apply_display(p, p->width, p->height))
+            SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "Framebuffer texture reset failed: %s", SDL_GetError());
+        if (had_crt && p->disp.visual_mode != SOA_VISUAL_CRT) soa_prepare_crt_texture(p, p->height);
+        (void)soa_prepare_toast_texture(p);
+    }
+    p->needs_redraw = true;
+    if (p->toast_text[0] != '\0') p->toast_dirty = true;
+}
+
 static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
-                                uint32_t *buttons_mask, uint32_t *pressed_edge_mask, bool *quit) {
+                                uint32_t *buttons_mask, uint32_t *pressed_edge_mask,
+                                SDL_Point *press, bool *quit) {
+    /* Advance with the old velocity before axis or input-source changes. */
+    soa_integrate_pad_cursor(p, ev->common.timestamp);
     if (ev->type == SDL_QUIT) { if (quit) *quit = true; }
+    else if (ev->type == SDL_RENDER_DEVICE_RESET || ev->type == SDL_RENDER_TARGETS_RESET) {
+        soa_reset_render_textures(p);
+    }
+    else if ((ev->type == SDL_CONTROLLERBUTTONDOWN || ev->type == SDL_CONTROLLERBUTTONUP ||
+              ev->type == SDL_CONTROLLERAXISMOTION || ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) &&
+             !(SDL_GetWindowFlags((SDL_Window *)p->window) & SDL_WINDOW_INPUT_FOCUS)) return;
     else if (ev->type == SDL_CONTROLLERDEVICEADDED) {
         if (!p->controller && SDL_IsGameController(ev->cdevice.which))
             p->controller = SDL_GameControllerOpen(ev->cdevice.which);
@@ -689,6 +892,7 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
             p->pad_physical_held = p->pad_buttons_held = 0;
             p->lt_held = p->rt_held = false;
             soa_pad_axes(p);
+            soa_open_controller(p);
         }
     } else if (ev->type == SDL_CONTROLLERBUTTONDOWN || ev->type == SDL_CONTROLLERBUTTONUP) {
         if (!soa_controller_is(p, ev->cbutton.which) || ev->cbutton.button >= 32) return;
@@ -721,6 +925,8 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
             } else if (b == SDL_CONTROLLER_BUTTON_LEFTSTICK) bit = SOA_IN_CHAR_SHEET;
             p->pad_bindings[b] = bit;
             *pressed_edge_mask |= bit;
+            if ((bit & SOA_IN_MOUSE_L) && press->x < 0)
+                *press = (SDL_Point){p->last_mouse_x, p->last_mouse_y};
         } else p->pad_bindings[b] = 0;
         soa_pad_buttons(p);
     } else if (ev->type == SDL_CONTROLLERAXISMOTION) {
@@ -745,13 +951,19 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
         }
     } else if (ev->type == SDL_FINGERDOWN || ev->type == SDL_FINGERMOTION || ev->type == SDL_FINGERUP) {
         soa_input_source(p, SOA_INPUT_SRC_TOUCH);
+        uint32_t old_edges = *pressed_edge_mask;
+        float start_x = p->touch.start_x, start_y = p->touch.start_y;
+        SoaTouchMode old_mode = p->touch.mode;
         soa_touch_sync(p, ev->tfinger.timestamp, pressed_edge_mask);
         (void)soa_touch_event(&p->touch, ev, &p->touch_buttons_held, pressed_edge_mask,
                              &p->last_mouse_x, &p->last_mouse_y, &p->needs_redraw);
+        if (press->x < 0 && old_mode == SOA_TM_PENDING &&
+            ((*pressed_edge_mask & ~old_edges) & (SOA_IN_MOUSE_L | SOA_IN_MOUSE_R)))
+            *press = (SDL_Point){(int)start_x, (int)start_y};
         p->cur_fx = (float)p->last_mouse_x;
         p->cur_fy = (float)p->last_mouse_y;
     } else if (ev->type == SDL_MOUSEMOTION) {
-        if (ev->motion.which == SDL_TOUCH_MOUSEID && p->input_source == SOA_INPUT_SRC_TOUCH) return;
+        if (ev->motion.which == SDL_TOUCH_MOUSEID) return;
         soa_input_source(p, SOA_INPUT_SRC_MOUSE);
         int32_t prev_x = p->last_mouse_x, prev_y = p->last_mouse_y;
         soa_mouse_pointer(p, ev->motion.x, ev->motion.y);
@@ -759,18 +971,21 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
             p->needs_redraw = true;
         }
     } else if (ev->type == SDL_MOUSEBUTTONDOWN || ev->type == SDL_MOUSEBUTTONUP) {
-        if (ev->button.which == SDL_TOUCH_MOUSEID && p->input_source == SOA_INPUT_SRC_TOUCH) return;
+        if (ev->button.which == SDL_TOUCH_MOUSEID) return;
         soa_input_source(p, SOA_INPUT_SRC_MOUSE);
         soa_mouse_pointer(p, ev->button.x, ev->button.y);
         uint32_t bit = ev->button.button == SDL_BUTTON_LEFT ? SOA_IN_MOUSE_L :
                        ev->button.button == SDL_BUTTON_RIGHT ? SOA_IN_MOUSE_R : 0;
         if (ev->type == SDL_MOUSEBUTTONDOWN) {
+            if (bit != 0 && (p->mouse_buttons_held & bit) == 0) {
+                if (press->x < 0) *press = (SDL_Point){p->last_mouse_x, p->last_mouse_y};
+                *pressed_edge_mask |= bit;
+            }
             p->mouse_buttons_held |= bit;
-            *pressed_edge_mask |= bit;
         } else p->mouse_buttons_held &= ~bit;
         p->needs_redraw = true;
     } else if (ev->type == SDL_MOUSEWHEEL) {
-        if (ev->wheel.which == SDL_TOUCH_MOUSEID && p->input_source == SOA_INPUT_SRC_TOUCH) return;
+        if (ev->wheel.which == SDL_TOUCH_MOUSEID) return;
         soa_input_source(p, SOA_INPUT_SRC_MOUSE);
     } else if (ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) {
         SDL_Keycode k = ev->key.keysym.sym;
@@ -784,22 +999,24 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
         p->shift_held = (mods & KMOD_SHIFT) != 0;
         p->ctrl_held = (mods & KMOD_CTRL) != 0;
         p->alt_held = (mods & KMOD_ALT) != 0;
-        if (down && !ev->key.repeat && soa_display_key(p, k)) return;
-        /* Consume repeats and releases of display shortcuts as well. */
-        if (k == SDLK_F11 || k == SDLK_F10 || k == SDLK_n ||
-            ((k == SDLK_RETURN || k == SDLK_KP_ENTER) && p->alt_held)) return;
-        uint32_t dir = k == SDLK_UP ? 1 : k == SDLK_DOWN ? 2 : k == SDLK_LEFT ? 4 : k == SDLK_RIGHT ? 8 : 0;
+        if (down && (ev->key.repeat || soa_display_key(p, k))) return;
+        SDL_Scancode sc = ev->key.keysym.scancode;
+        if (sc <= SDL_SCANCODE_UNKNOWN || sc >= SDL_NUM_SCANCODES) return;
+        uint32_t dir = sc == SDL_SCANCODE_UP ? 1 : sc == SDL_SCANCODE_DOWN ? 2 :
+                       sc == SDL_SCANCODE_LEFT ? 4 : sc == SDL_SCANCODE_RIGHT ? 8 : 0;
         if (down) p->held_dirs |= dir;
         else p->held_dirs &= ~dir;
-        uint32_t bit = soa_key_binding(k);
-        if (down) {
-            if (!ev->key.repeat) *pressed_edge_mask |= bit;
-            p->key_buttons_held |= bit;
-        } else p->key_buttons_held &= ~bit;
+        uint32_t bit = down ? soa_key_binding(k) : 0;
+        p->key_bindings[sc] = bit;
+        *pressed_edge_mask |= bit;
+        p->key_buttons_held = 0;
+        for (size_t i = 0; i < SDL_NUM_SCANCODES; ++i)
+            p->key_buttons_held |= p->key_bindings[i];
     } else if (ev->type == SDL_WINDOWEVENT) {
         if (ev->window.event == SDL_WINDOWEVENT_CLOSE) { if (quit) *quit = true; }
         else if (ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
             p->key_buttons_held = p->mouse_buttons_held = p->held_dirs = 0;
+            memset(p->key_bindings, 0, sizeof(p->key_bindings));
             p->pad_physical_held = p->pad_buttons_held = 0;
             memset(p->pad_bindings, 0, sizeof(p->pad_bindings));
             memset(p->pad_axes, 0, sizeof(p->pad_axes));
@@ -809,10 +1026,55 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
             p->rstick_dx = p->rstick_dy = 0.0f;
             soa_touch_reset(&p->touch, &p->touch_buttons_held);
             p->needs_redraw = true;
+        } else if (ev->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+            const uint8_t *keys = SDL_GetKeyboardState(NULL);
+            memset(p->key_bindings, 0, sizeof(p->key_bindings));
+            p->key_buttons_held = p->held_dirs = 0;
+            for (int i = 1; i < SDL_NUM_SCANCODES; ++i) {
+                if (!keys[i]) continue;
+                p->key_bindings[i] = soa_key_binding(SDL_GetKeyFromScancode((SDL_Scancode)i));
+                p->key_buttons_held |= p->key_bindings[i];
+            }
+            p->held_dirs = (keys[SDL_SCANCODE_UP] ? 1u : 0u) |
+                           (keys[SDL_SCANCODE_DOWN] ? 2u : 0u) |
+                           (keys[SDL_SCANCODE_LEFT] ? 4u : 0u) |
+                           (keys[SDL_SCANCODE_RIGHT] ? 8u : 0u);
+            SDL_Keymod mods = SDL_GetModState();
+            p->shift_held = (mods & KMOD_SHIFT) != 0;
+            p->ctrl_held = (mods & KMOD_CTRL) != 0;
+            p->alt_held = (mods & KMOD_ALT) != 0;
+            if (p->controller) {
+                p->pad_physical_held = p->pad_buttons_held = 0;
+                memset(p->pad_bindings, 0, sizeof(p->pad_bindings));
+                memset(p->pad_axes, 0, sizeof(p->pad_axes));
+                p->lt_held = p->rt_held = false;
+                p->stick_dx = p->stick_dy = 0;
+                p->rstick_dx = p->rstick_dy = 0.0f;
+                SDL_GameController *controller = (SDL_GameController *)p->controller;
+                SDL_GameControllerUpdate();
+                SDL_Event sample = {0};
+                uint32_t ignored_buttons = 0, ignored_edges = 0;
+                SDL_Point ignored_press = {-1, -1};
+                sample.caxis.which = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller));
+                sample.type = SDL_CONTROLLERAXISMOTION;
+                for (int i = 0; i < SDL_CONTROLLER_AXIS_MAX; ++i) {
+                    sample.caxis.axis = (uint8_t)i;
+                    sample.caxis.value = SDL_GameControllerGetAxis(controller, (SDL_GameControllerAxis)i);
+                    soa_handle_sdl_event(p, &sample, &ignored_buttons, &ignored_edges, &ignored_press, NULL);
+                }
+                sample.type = SDL_CONTROLLERBUTTONDOWN;
+                for (int i = 0; i < SDL_CONTROLLER_BUTTON_MAX && i < 32; ++i) {
+                    if (!SDL_GameControllerGetButton(controller, (SDL_GameControllerButton)i)) continue;
+                    sample.cbutton.button = (uint8_t)i;
+                    soa_handle_sdl_event(p, &sample, &ignored_buttons, &ignored_edges, &ignored_press, NULL);
+                }
+                p->display_panel_edge = p->minimap_toggle_edge = false;
+            }
+            p->needs_redraw = true;
+            soa_touch_sync(p, ev->window.timestamp, pressed_edge_mask);
         } else if (ev->window.event == SDL_WINDOWEVENT_EXPOSED ||
                    ev->window.event == SDL_WINDOWEVENT_SHOWN ||
-                   ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
-                   ev->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                   ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
             p->needs_redraw = true;
             soa_touch_sync(p, p->touch.t0_ms, pressed_edge_mask);
         }
@@ -847,32 +1109,32 @@ bool soa_sdl_poll_wait(SoaSdlPlatform *p, int timeout_ms, SoaInputState *out_in,
         if (wait_ms > 0 && (uint32_t)wait_ms > remaining) wait_ms = (int)remaining;
     }
     SDL_Event ev;
+    /* SoaInputState carries one coordinate pair for all edges in a poll. */
+    SDL_Point press = {-1, -1};
     if (wait_ms > 0 && SDL_WaitEventTimeout(&ev, wait_ms))
-        soa_handle_sdl_event(p, &ev, &out_in->buttons_mask, &out_in->pressed_edge_mask, quit);
+        soa_handle_sdl_event(p, &ev, &out_in->buttons_mask, &out_in->pressed_edge_mask, &press, quit);
     while (SDL_PollEvent(&ev))
-        soa_handle_sdl_event(p, &ev, &out_in->buttons_mask, &out_in->pressed_edge_mask, quit);
+        soa_handle_sdl_event(p, &ev, &out_in->buttons_mask, &out_in->pressed_edge_mask, &press, quit);
     uint32_t now = SDL_GetTicks();
     uint32_t dt = now - p->last_poll_ms;
     p->last_poll_ms = now;
     out_in->tick_dt_ms = dt;
-    if (p->input_source == SOA_INPUT_SRC_PAD && (p->rstick_dx != 0.0f || p->rstick_dy != 0.0f)) {
-        int32_t old_x = p->last_mouse_x, old_y = p->last_mouse_y;
-        float seconds = (float)dt / 1000.0f;
-        soa_pointer(p, p->cur_fx + p->rstick_dx * 600.0f * seconds,
-                       p->cur_fy + p->rstick_dy * 600.0f * seconds);
-        if (old_x != p->last_mouse_x || old_y != p->last_mouse_y) p->needs_redraw = true;
-    }
+    soa_integrate_pad_cursor(p, now);
+    uint32_t old_edges = out_in->pressed_edge_mask;
+    bool pending = p->touch.mode == SOA_TM_PENDING;
+    float start_x = p->touch.start_x, start_y = p->touch.start_y;
     soa_touch_sync(p, now, &out_in->pressed_edge_mask);
+    if (press.x < 0 && pending && ((out_in->pressed_edge_mask & ~old_edges) & SOA_IN_MOUSE_R))
+        press = (SDL_Point){(int)start_x, (int)start_y};
     if (p->toast_text[0] && SDL_TICKS_PASSED(now, p->toast_until_ms)) {
         p->toast_text[0] = '\0';
-        p->toast_dirty = false;
         p->needs_redraw = true;
     }
     soa_movement(p);
     out_in->buttons_mask = soa_buttons(p);
     p->prev_buttons_mask = out_in->buttons_mask;
-    out_in->mouse_x = p->last_mouse_x;
-    out_in->mouse_y = p->last_mouse_y;
+    out_in->mouse_x = press.x >= 0 ? press.x : p->last_mouse_x;
+    out_in->mouse_y = press.x >= 0 ? press.y : p->last_mouse_y;
     return true;
 }
 
@@ -881,20 +1143,23 @@ static SDL_Rect soa_overlay_rect(const SoaSdlPlatform *p, SDL_Rect out,
                                   int x, int y, int w, int h) {
     int left = out.x + (int)((int64_t)x * out.w / p->width);
     int top = out.y + (int)((int64_t)y * out.h / p->height);
-    int right = out.x + (int)((int64_t)(x + w) * out.w / p->width);
-    int bottom = out.y + (int)((int64_t)(y + h) * out.h / p->height);
+    int right = out.x + (int)(((int64_t)x + w) * out.w / p->width);
+    int bottom = out.y + (int)(((int64_t)y + h) * out.h / p->height);
     return (SDL_Rect){left, top, right - left, bottom - top};
 }
 
 static int soa_toast_width(const char *text) {
     int glyphs = 0;
-    while (*text) { (void)soa_utf8_next(&text); ++glyphs; }
+    while (*text && glyphs < (SOA_TOAST_W - 16) / 8) { (void)soa_utf8_next(&text); ++glyphs; }
     return glyphs * 8 + 16;
 }
 
-static void soa_toast_upload(SoaSdlPlatform *p, int width) {
+static uint32_t g_toast_px[SOA_TOAST_W * SOA_TOAST_H];
+
+static const uint32_t *soa_toast_build(SoaSdlPlatform *p, int width, bool abgr_rgba) {
+    if (width < SOA_TOAST_H) width = SOA_TOAST_H;
+    if (width > SOA_TOAST_W) width = SOA_TOAST_W;
     static uint16_t rgb[SOA_TOAST_W * SOA_TOAST_H];
-    static uint32_t argb[SOA_TOAST_W * SOA_TOAST_H];
     for (size_t i = 0; i < sizeof(rgb) / sizeof(rgb[0]); ++i) rgb[i] = 0x1082;
     soa_sdl_draw_utf8(rgb, SOA_TOAST_W, SOA_TOAST_H, 8, 6, p->toast_text, 0xffff, 0x1082);
     for (int y = 0; y < SOA_TOAST_H; ++y) {
@@ -906,34 +1171,92 @@ static void soa_toast_upload(SoaSdlPlatform *p, int width) {
                 (x - cx) * (x - cx) + (y - cy) * (y - cy) <= (SOA_TOAST_H / 2) * (SOA_TOAST_H / 2));
             uint16_t c = rgb[y * SOA_TOAST_W + x];
             uint32_t r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
-            argb[y * SOA_TOAST_W + x] = inside ? 0xf0000000u |
-                (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) |
-                (b << 3) | (b >> 2) : 0;
+            uint32_t r8 = (r << 3) | (r >> 2), g8 = (g << 2) | (g >> 4), b8 = (b << 3) | (b >> 2);
+            if (!inside) {
+                g_toast_px[y * SOA_TOAST_W + x] = 0u;
+            } else if (abgr_rgba) {
+                uint8_t *dst = (uint8_t *)&g_toast_px[y * SOA_TOAST_W + x];
+                dst[0] = (uint8_t)r8;
+                dst[1] = (uint8_t)g8;
+                dst[2] = (uint8_t)b8;
+                dst[3] = 0xf0u;
+            } else {
+                g_toast_px[y * SOA_TOAST_W + x] = 0xf0000000u | (r8 << 16) | (g8 << 8) | b8;
+            }
         }
     }
-    if (SDL_UpdateTexture((SDL_Texture *)p->toast_tex, NULL, argb, SOA_TOAST_W * 4) == 0)
-        p->toast_dirty = false;
+    return g_toast_px;
+}
+
+static bool soa_toast_upload(SoaSdlPlatform *p, int width) {
+    const uint32_t *argb = soa_toast_build(p, width, false);
+    return SDL_UpdateTexture((SDL_Texture *)p->toast_tex, NULL, argb, SOA_TOAST_W * 4) == 0;
 }
 
 bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565) {
     if (!p || !p->initialized) return false;
     if (p->headless) return true;
-    if (!fb_rgb565 || !p->texture || !p->renderer) return false;
+    if (!fb_rgb565) return false;
+    if (p->gles_ctx) {
+        SoaGlesRect ring_rects[4];
+        int ring_n = 0;
+        int x, y;
+        float progress;
+        if (soa_touch_ring(&p->touch, &x, &y, &progress)) {
+            int amount = (int)lroundf(fmaxf(0.0f, fminf(progress, 1.0f)) * 96.0f);
+            int top = amount < 24 ? amount : 24;
+            int right = amount > 24 ? (amount < 48 ? amount - 24 : 24) : 0;
+            int bottom = amount > 48 ? (amount < 72 ? amount - 48 : 24) : 0;
+            int left = amount > 72 ? amount - 72 : 0;
+            SoaGlesRect cand[4] = {
+                {x - 12, y - 12, top, 2},
+                {x + 10, y - 12, 2, right},
+                {x + 12 - bottom, y + 10, bottom, 2},
+                {x - 12, y + 12 - left, 2, left}
+            };
+            for (int i = 0; i < 4; ++i) {
+                if (cand[i].w > 0 && cand[i].h > 0) ring_rects[ring_n++] = cand[i];
+            }
+        }
+        bool toast_vis = p->toast_text[0] && !SDL_TICKS_PASSED(SDL_GetTicks(), p->toast_until_ms);
+        int draw_width = 0, toast_x = 0;
+        bool tdirty = false;
+        if (toast_vis) {
+            int width = soa_toast_width(p->toast_text);
+            draw_width = width < p->width ? width : p->width;
+            toast_x = (p->width - draw_width) / 2;
+            if (p->toast_dirty) {
+                (void)soa_toast_build(p, width, true);
+                tdirty = true;
+            }
+        }
+        if (!soa_gles_present((SoaGlesContext *)p->gles_ctx, fb_rgb565, p->width, p->height,
+                              ring_rects, ring_n, toast_vis ? g_toast_px : NULL,
+                              SOA_TOAST_W, SOA_TOAST_H, toast_x, 12, draw_width, tdirty)) {
+            return false;
+        }
+        if (tdirty) p->toast_dirty = false;
+        p->needs_redraw = false;
+        return true;
+    }
+    if (!p->renderer) return false;
+    if (!p->texture && !soa_sdl_apply_display(p, p->width, p->height)) return false;
+    if (!p->toast_tex) (void)soa_prepare_toast_texture(p);
     SDL_Renderer *ren = (SDL_Renderer *)p->renderer;
     SDL_Rect out_rect = {0, 0, p->width, p->height};
     if (p->disp.stretch && SDL_GetRendererOutputSize(ren, &out_rect.w, &out_rect.h) < 0) return false;
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
     if (SDL_UpdateTexture((SDL_Texture *)p->texture, NULL, fb_rgb565, p->width * 2) < 0 ||
         SDL_RenderClear(ren) < 0 ||
-        SDL_RenderCopy(ren, (SDL_Texture *)p->texture, NULL, &out_rect) < 0) return false;
+        SDL_RenderCopy(ren, (SDL_Texture *)p->texture, NULL, &out_rect) < 0) {
+        soa_reset_render_textures(p);
+        return false;
+    }
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    if (p->disp.visual_mode == SOA_VISUAL_CRT) {
-        SDL_SetRenderDrawColor(ren, 0, 0, 0, 36);
-        for (int y = 1; y < p->height; y += 2) {
-            SDL_Rect scan = soa_overlay_rect(p, out_rect, 0, y, p->width, 1);
-            if (scan.h == 0) scan.h = 1;
-            SDL_RenderFillRect(ren, &scan);
-        }
+    if (p->disp.visual_mode == SOA_VISUAL_CRT && p->height > 0) {
+        int ch = p->height <= 2048 ? p->height : 2048;
+        if (!p->crt_tex || p->crt_tex_h != ch) soa_prepare_crt_texture(p, p->height);
+        if (p->crt_tex) SDL_RenderCopy(ren, (SDL_Texture *)p->crt_tex, NULL, &out_rect);
     }
     int x, y;
     float progress;
@@ -953,18 +1276,23 @@ bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565) {
         for (size_t i = 0; i < sizeof(ring) / sizeof(ring[0]); ++i)
             if (ring[i].w > 0 && ring[i].h > 0) SDL_RenderFillRect(ren, &ring[i]);
     }
+    bool toast_uploaded = false;
     if (p->toast_tex && p->toast_text[0] && !SDL_TICKS_PASSED(SDL_GetTicks(), p->toast_until_ms)) {
         int width = soa_toast_width(p->toast_text);
-        if (p->toast_dirty) soa_toast_upload(p, width);
+        if (p->toast_dirty) {
+            if (!soa_toast_upload(p, width)) return false;
+            toast_uploaded = true;
+        }
         SDL_Rect src = {0, 0, width, SOA_TOAST_H};
         int draw_width = width < p->width ? width : p->width;
         SDL_Rect dst = soa_overlay_rect(p, out_rect, (p->width - draw_width) / 2, 12,
                                         draw_width, SOA_TOAST_H);
-        SDL_RenderCopy(ren, (SDL_Texture *)p->toast_tex, &src, &dst);
+        if (SDL_RenderCopy(ren, (SDL_Texture *)p->toast_tex, &src, &dst) < 0) return false;
     }
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
     SDL_RenderPresent(ren);
+    if (toast_uploaded) p->toast_dirty = false;
     p->needs_redraw = false;
     return true;
 }

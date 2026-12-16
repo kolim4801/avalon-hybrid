@@ -1,5 +1,15 @@
 #!/bin/sh
 set -eu
-SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+SCRIPT_PATH=$(readlink -f -- "$0" 2>/dev/null) || {
+    SCRIPT_PATH=$0
+    links=0
+    while [ -L "$SCRIPT_PATH" ]; do
+        links=$((links + 1))
+        [ "$links" -le 40 ] || { printf 'Too many script symlinks.\n' >&2; exit 1; }
+        target=$(readlink "$SCRIPT_PATH") || { printf 'Cannot resolve script symlink.\n' >&2; exit 1; }
+        case $target in /*) SCRIPT_PATH=$target ;; *) SCRIPT_PATH=$(dirname -- "$SCRIPT_PATH")/$target ;; esac
+    done
+}
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)
 export AVALON_PKG_DIR="$SCRIPT_DIR"
 exec "$SCRIPT_DIR/bin/avalon-setup-gui" "$@"

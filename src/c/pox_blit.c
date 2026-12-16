@@ -13,6 +13,7 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
     if (!pak || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) {
         return false;
     }
+    if ((size_t)fb_h > SIZE_MAX / sizeof(*fb_rgb565) / (size_t)fb_w) return false;
 
     uint32_t asset_sz = 0;
     const uint8_t *data = soa_pak_asset_ptr(pak, pox_asset_id, &asset_sz);
@@ -49,9 +50,7 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
         return false;
     }
 
-    int32_t ox = (int32_t)screen_x + (int32_t)fh->adj_y; /* wait, fh->adj_x, fh->adj_y */
-    /* Let's be precise: ox = screen_x + fh->adj_x, oy = screen_y + fh->adj_y */
-    ox = (int32_t)screen_x + (int32_t)fh->adj_x;
+    int32_t ox = (int32_t)screen_x + (int32_t)fh->adj_x;
     int32_t oy = (int32_t)screen_y + (int32_t)fh->adj_y;
 
     int32_t cx0 = soa_max_i32(0, clip_x0);
@@ -80,20 +79,21 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
         const uint8_t *p = rle_base + sl->rle_byte_off;
         const uint8_t *p_end = rle_base + fh->rle_size;
 
-        int32_t lx = (int32_t)ox + (int32_t)sl->start_x;
+        int64_t lx = sl->start_x;
 
         while (p < p_end) {
             uint8_t opcode = *p++;
             if (opcode == 1) {
-                if (p + 4 > p_end) break;
+                if ((size_t)(p_end - p) < 4) break;
                 uint32_t cnt = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
                 p += 4;
+                if ((size_t)(p_end - p) / 2 < cnt) break;
                 for (uint32_t i = 0; i < cnt; ++i) {
-                    if (p + 2 > p_end) break;
                     uint16_t src_px = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
                     p += 2;
-                    if (lx >= cx0 && lx < cx1) {
-                        int32_t fb_idx = sy * fb_w + lx;
+                    int64_t screen_lx = (int64_t)ox + lx;
+                    if (lx >= 0 && lx < fh->width && screen_lx >= cx0 && screen_lx < cx1) {
+                        size_t fb_idx = (size_t)sy * (size_t)fb_w + (size_t)screen_lx;
                         uint16_t dst_px = fb_rgb565[fb_idx];
                         fb_rgb565[fb_idx] = soa_rgb565_shade_blend(src_px, light_rgb565, dst_px, blend_mode);
                         pixels_drawn_local++;
@@ -101,7 +101,7 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
                     lx++;
                 }
             } else if (opcode == 2) {
-                if (p + 4 > p_end) break;
+                if ((size_t)(p_end - p) < 4) break;
                 int32_t skip = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
                 p += 4;
                 lx += skip / 2;
@@ -235,6 +235,7 @@ bool soa_write_rgb565_ppm(const char *path, const uint16_t *fb_rgb565, int32_t w
     if (!path || !fb_rgb565 || w <= 0 || h <= 0) {
         return false;
     }
+    if ((size_t)h > SIZE_MAX / sizeof(*fb_rgb565) / (size_t)w) return false;
 
     FILE *f = fopen(path, "wb");
     if (!f) {
@@ -255,7 +256,7 @@ bool soa_write_rgb565_ppm(const char *path, const uint16_t *fb_rgb565, int32_t w
                 chunk = 4096;
             }
             for (int32_t i = 0; i < chunk; ++i) {
-                uint16_t px = fb_rgb565[y * w + x_off + i];
+                uint16_t px = fb_rgb565[(size_t)y * (size_t)w + (size_t)x_off + (size_t)i];
                 uint8_t r5 = (px >> 11) & 0x1F;
                 uint8_t g6 = (px >> 5) & 0x3F;
                 uint8_t b5 = px & 0x1F;
@@ -272,6 +273,6 @@ bool soa_write_rgb565_ppm(const char *path, const uint16_t *fb_rgb565, int32_t w
         }
     }
 
-    fclose(f);
-    return true;
+    bool ok = ferror(f) == 0;
+    return fclose(f) == 0 && ok;
 }

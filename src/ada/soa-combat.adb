@@ -1,26 +1,45 @@
 with Interfaces; use Interfaces;
 package body SoA.Combat is
+   subtype I64 is Integer_64;
+
+   Min_Attack_Recovery : constant := 4;
+   Max_Attack_Recovery : constant := 63;
+   Min_Cast_Recovery   : constant := 4;
+   Attack_Step        : constant := 10;
+   Hit_Step           : constant := 4;
+   Cast_Step          : constant := 5;
+
+   function Floor_Div (Value, Step : I64) return I64 is
+     ((Value - Value mod Step) / Step);
 
    function Compute_Breakpoints (C : Combat_State) return Breakpoint_Summary is
       B : Breakpoint_Summary;
-      --  25 Hz breakpoints: shaving Attack_Recovery down cleanly shows distance to next tick
-      Sum_CS : constant I32 := C.Coordination + C.Strength;
+      Sum_CS : constant I64 := I64 (C.Coordination) + I64 (C.Strength);
+      Recharge : constant I64 := I64 (C.Recharge_Rate) - 10;
+      function Tier (Base, Recovery : I32) return U8 is
+        (U8 (I64'Min (I64 (U8'Last), I64'Max (0, I64 (Base) - I64 (Recovery)))));
    begin
       B.Attack_Recovery_Ticks := C.Attack_Recovery;
       B.Hit_Recovery_Ticks    := C.Hit_Recovery;
       B.Cast_Recovery_Ticks   := C.Cast_Recovery;
       B.Restriction_Total     := C.Restriction;
       B.Attack_Speed_Next :=
-        (if C.Attack_Recovery <= 4 then 0 else 10 - (Sum_CS mod 10));
+        (if C.Attack_Recovery <= Min_Attack_Recovery then 0
+         elsif C.Attack_Recovery = Max_Attack_Recovery
+           and then C.Breakpoints.Attack_Recovery_Ticks = Max_Attack_Recovery
+         then C.Breakpoints.Attack_Speed_Next
+         else I32 (Attack_Step - (Sum_CS mod Attack_Step)));
       B.Hit_Recovery_Next :=
-        (if C.Hit_Recovery <= 2 then 0 else 4 - (C.Constitution mod 4));
+        (if C.Hit_Recovery <= 2 then 0
+         elsif C.Hit_Recovery = 63 and then C.Breakpoints.Hit_Recovery_Ticks = 63
+         then C.Breakpoints.Hit_Recovery_Next
+         else I32 (Hit_Step - (I64 (C.Constitution) mod Hit_Step)));
       B.Cast_Speed_Next :=
-        (if C.Cast_Recovery <= 4 then 0
-         elsif C.Recharge_Rate < 10 then 10 - C.Recharge_Rate
-         else 5 - ((C.Recharge_Rate - 10) mod 5));
-      B.IAS_Tier := U8 (I32'Max (0, 12 - C.Attack_Recovery));
-      B.FHR_Tier := U8 (I32'Max (0, 15 - C.Hit_Recovery));
-      B.FCR_Tier := U8 (I32'Max (0, 10 - C.Cast_Recovery));
+        (if C.Cast_Recovery <= Min_Cast_Recovery then 0
+         else I32 (Cast_Step - (Recharge mod Cast_Step)));
+      B.IAS_Tier := Tier (12, C.Attack_Recovery);
+      B.FHR_Tier := Tier (15, C.Hit_Recovery);
+      B.FCR_Tier := Tier (10, C.Cast_Recovery);
       return B;
    end Compute_Breakpoints;
 
@@ -35,6 +54,8 @@ package body SoA.Combat is
    is
       Tot : Gear_Totals;
       S   : Combat_State;
+      Attack_Rating : I64;
+      Raw_Attack_Recovery, Raw_Hit_Recovery : I64;
    begin
       Compute_Gear_Totals (Pak_Base, Pak_Size, Header, Gear, Combat_On, Tot);
 
@@ -51,9 +72,9 @@ package body SoA.Combat is
       S.Recharge_Rate := I32 (Base.Base_Stats (12)) + I32 (Tot.Stat_Mods (12)) + 10;
 
       --  Authentic Character.pas formulas
-      S.Max_Hp := I32 (Base.Base_Stats (13)) + I32 (Tot.Stat_Mods (13)) + 20 + (S.Constitution / 2);
-      S.Max_Mana := I32 (Base.Base_Stats (14)) + I32 (Tot.Stat_Mods (14)) + 10 +
-                    (S.Mysticism / 2) + (S.Constitution / 4);
+      S.Max_Hp := I32'Max (1, I32 (Base.Base_Stats (13)) + I32 (Tot.Stat_Mods (13)) + 20 + (S.Constitution / 2));
+      S.Max_Mana := I32'Max (1, I32 (Base.Base_Stats (14)) + I32 (Tot.Stat_Mods (14)) + 10 +
+                    (S.Mysticism / 2) + (S.Constitution / 4));
       S.Attack_Bonus := I32 (Base.Base_Stats (15)) + I32 (Tot.Stat_Mods (15)) +
                         (S.Strength / 5) + (S.Coordination / 2) + S.Combat - (S.Restriction / 10);
       S.Defense := I32 (Base.Base_Stats (16)) + I32 (Tot.Stat_Mods (16)) + 10 +
@@ -61,22 +82,19 @@ package body SoA.Combat is
       S.Bow_Bonus := S.Attack_Bonus + S.Coordination + (S.Perception / 2) +
                      (S.Combat / 4) - (S.Restriction / 5);
 
-      S.Attack_Recovery := 12 + I32 (Tot.Stat_Mods (7)) -
-                           ((S.Coordination + S.Strength) / 10) + (S.Restriction / 10);
-      if S.Attack_Recovery < 4 then
-         S.Attack_Recovery := 4;
-      elsif S.Attack_Recovery > 63 then
-         S.Attack_Recovery := 63;
-      end if;
+      Attack_Rating := I64 (S.Coordination) + I64 (S.Strength);
+      Raw_Attack_Recovery := 12 + I64 (Tot.Stat_Mods (7)) -
+        Floor_Div (Attack_Rating, Attack_Step) + I64 (S.Restriction / 10);
+      S.Attack_Recovery := I32 (I64'Max
+        (Min_Attack_Recovery, I64'Min (Max_Attack_Recovery, Raw_Attack_Recovery)));
 
-      S.Hit_Recovery := 15 + I32 (Tot.Stat_Mods (8)) - (S.Constitution / 4);
-      if S.Hit_Recovery < 2 then
-         S.Hit_Recovery := 2;
-      elsif S.Hit_Recovery > 63 then
-         S.Hit_Recovery := 63;
-      end if;
+      Raw_Hit_Recovery := 15 + I64 (Tot.Stat_Mods (8)) -
+        Floor_Div (I64 (S.Constitution), Hit_Step);
+      S.Hit_Recovery := I32 (I64'Max (2, I64'Min (63, Raw_Hit_Recovery)));
 
-      S.Cast_Recovery := I32'Max (4, 10 - ((S.Recharge_Rate - 10) / 5) + (S.Restriction / 25));
+      S.Cast_Recovery := I32'Max
+        (Min_Cast_Recovery,
+         10 - I32 (Floor_Div (I64 (S.Recharge_Rate) - 10, Cast_Step)) + (S.Restriction / 25));
       S.Threshold_Of_Pain := I32'Max (1, S.Max_Hp / 5);
 
       S.Life_Leech_Pct := I32 (Tot.Life_Leech_Pct);
@@ -88,6 +106,16 @@ package body SoA.Combat is
       S.Grants_Shadow := Tot.Grants_Shadow;
       S.Grants_Flame_Thorns := Tot.Grants_Flame_Thorns;
       S.Breakpoints := Compute_Breakpoints (S);
+      if Raw_Attack_Recovery > Max_Attack_Recovery then
+         --  Include the steps hidden by the cap while the raw recovery is available.
+         S.Breakpoints.Attack_Speed_Next := I32 (I64'Min (I64 (I32'Last),
+           I64 (S.Breakpoints.Attack_Speed_Next) +
+           (Raw_Attack_Recovery - Max_Attack_Recovery) * Attack_Step));
+      end if;
+      if Raw_Hit_Recovery > 63 then
+         S.Breakpoints.Hit_Recovery_Next := I32 (I64'Min (I64 (I32'Last),
+           I64 (S.Breakpoints.Hit_Recovery_Next) + (Raw_Hit_Recovery - 63) * Hit_Step));
+      end if;
 
       Out_Stat := S;
    end Recalculate_Stats;
@@ -104,7 +132,9 @@ package body SoA.Combat is
       Final_Dmg     : out I32;
       Triggered_CC  : out I32)
    is
-      Dmg     : I32 := I32'Max (0, Base_Dmg);
+      Dmg     : I64 := I64 (I32'Max (0, Base_Dmg));
+      Old_Target_Hp : constant I32 := I32'Max (0, Defender.Hp);
+      Actual_Dmg : I32;
       CC      : I32 := I32'Max (0, Stun_Ticks);
       Roll_V  : constant U16 := Attacker_Seed mod 100;
       DR_Shift: Natural;
@@ -114,29 +144,36 @@ package body SoA.Combat is
             I32 (Roll_V) < Attacker_Stat.Crushing_Blow_Pct and then
             Defender.Hp > 0
          then
-            Dmg := Dmg + I32'Max (1, Defender.Hp / (if Defender.Is_Unique_Boss then 8 else 4));
+            Dmg := Dmg + I64'Max (1, I64 (Old_Target_Hp) / (if Defender.Is_Unique_Boss then 8 else 4));
          end if;
          if Attacker_Stat.CTC_Frost_Pct > 0 and then Roll_V < U16 (Attacker_Stat.CTC_Frost_Pct) then
-            Dmg := Dmg + 12 + Attacker_Stat.Spell_Ranks * 4;
+            Dmg := Dmg + 12 + I64 (Attacker_Stat.Spell_Ranks) * 4;
          end if;
          if Attacker_Stat.CTC_Flame_Pct > 0 and then
             ((Roll_V + 37) mod 100) < U16 (Attacker_Stat.CTC_Flame_Pct)
          then
-            Dmg := Dmg + 15 + Attacker_Stat.Spell_Ranks * 5;
+            Dmg := Dmg + 15 + I64 (Attacker_Stat.Spell_Ranks) * 5;
          end if;
       end if;
 
-      Defender.Hp := I32'Max (0, Defender.Hp - Dmg);
-      Final_Dmg := Dmg;
+      Final_Dmg := I32 (I64'Max (0, I64'Min (I64 (I32'Last), Dmg)));
+      Actual_Dmg := I32'Min (Final_Dmg, Old_Target_Hp);
+      Defender.Hp := Old_Target_Hp - Actual_Dmg;
 
-      if Ruleset = ARPG_D2 and then Dmg > 0 then
-         if Attacker.Hp > 0 and then Attacker_Stat.Life_Leech_Pct > 0 then
-            Attacker.Hp := I32'Min
-              (Attacker.Max_Hp, Attacker.Hp + I32'Max (1, (Dmg * Attacker_Stat.Life_Leech_Pct) / 100));
+      if Ruleset = ARPG_D2 and then Actual_Dmg > 0 then
+         if Attacker.Hp > 0 and then Attacker.Hp < Attacker.Max_Hp
+           and then Attacker_Stat.Life_Leech_Pct > 0
+         then
+            Attacker.Hp := I32 (I64'Min
+              (I64 (Attacker.Max_Hp), I64 (Attacker.Hp) +
+               I64'Max (1, I64 (Actual_Dmg) * I64 (Attacker_Stat.Life_Leech_Pct) / 100)));
          end if;
-         if Attacker.Hp > 0 and then Attacker_Stat.Mana_Leech_Pct > 0 then
-            Attacker.Mana := I32'Min
-              (Attacker.Max_Mana, Attacker.Mana + I32'Max (1, (Dmg * Attacker_Stat.Mana_Leech_Pct) / 100));
+         if Attacker.Hp > 0 and then Attacker.Mana < Attacker.Max_Mana
+           and then Attacker_Stat.Mana_Leech_Pct > 0
+         then
+            Attacker.Mana := I32 (I64'Min
+              (I64 (Attacker.Max_Mana), I64 (Attacker.Mana) +
+               I64'Max (1, I64 (Actual_Dmg) * I64 (Attacker_Stat.Mana_Leech_Pct) / 100)));
          end if;
       end if;
 
@@ -146,23 +183,22 @@ package body SoA.Combat is
       end if;
 
       --  v1.2 Anti-cheese: diminishing CC returns on Champions / Unique Bosses (100% -> 50% -> 25% -> immune)
-      if CC > 0 and then Defender.Hp > 0 then
-         if Defender.Is_Champion or else Defender.Is_Unique_Boss then
-            if Defender.CC_Count >= 3 then
-               CC := 0;
-            else
-               DR_Shift := Natural (Defender.CC_Count);
-               CC := CC / (2 ** DR_Shift);
-               Defender.CC_Count := Defender.CC_Count + 1;
-            end if;
+      if Defender.Hp = 0 then
+         CC := 0;
+      elsif CC > 0 and then (Defender.Is_Champion or else Defender.Is_Unique_Boss) then
+         if Defender.CC_Count >= 3 then
+            CC := 0;
+         else
+            DR_Shift := Natural (Defender.CC_Count);
+            CC := CC / (2 ** DR_Shift);
+            Defender.CC_Count := Defender.CC_Count + 1;
          end if;
       end if;
 
+      CC := I32'Min (I32 (U16'Last), CC);
       if CC > 0 then
-         Defender.CC_Ticks := U16 (I32'Min (65_000, CC));
-         if I32 (Defender.CC_Ticks) > Defender.Recovery_Ticks then
-            Defender.Recovery_Ticks := I32 (Defender.CC_Ticks);
-         end if;
+         Defender.CC_Ticks := U16'Max (Defender.CC_Ticks, U16 (CC));
+         Defender.Recovery_Ticks := I32'Max (Defender.Recovery_Ticks, I32 (Defender.CC_Ticks));
       end if;
       Triggered_CC := CC;
    end Apply_Hit;

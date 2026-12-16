@@ -22,8 +22,8 @@ package body Parity_Api is
       if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Items_Count > 0 then
          Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Base_Id), IR, Ok);
          if Ok then
-            Out_W := U16'Max (1, U16'Min (6, IR.Inv_W));
-            Out_H := U16'Max (1, U16'Min (8, IR.Inv_H));
+            Out_W := U16'Max (1, U16'Min (Backpack_W, IR.Inv_W));
+            Out_H := U16'Max (1, U16'Min (Backpack_H, IR.Inv_H));
             return;
          end if;
       end if;
@@ -43,8 +43,8 @@ package body Parity_Api is
 
       if Ok then
          Out_Snap := (Base_Id          => It.Base_Id,
-                      Inv_W            => U16'Max (1, U16'Min (6, IR.Inv_W)),
-                      Inv_H            => U16'Max (1, U16'Min (8, IR.Inv_H)),
+                      Inv_W            => U16'Max (1, U16'Min (Backpack_W, IR.Inv_W)),
+                      Inv_H            => U16'Max (1, U16'Min (Backpack_H, IR.Inv_H)),
                       Tint_Rgb565      => SoA.Affixes.Rarity_Tint_Rgb565 (R, Eth, False, False),
                       Inv_Pox_Asset_Id => (if IR.Inv_Pox_Asset_Id /= Invalid_Asset_Id then IR.Inv_Pox_Asset_Id else Small_Sack_Id),
                       Name_Str_Id      => IR.Name_Str_Id,
@@ -66,6 +66,27 @@ package body Parity_Api is
       end if;
    end Fill_Item_Snap;
 
+   function Container_In_Range (S : Save_World_Record) return Boolean is
+      Hero, Chest : Entity_Record;
+      Ok : Boolean;
+   begin
+      if S.Active_Container >= U8 (Max_Containers) then
+         return False;
+      end if;
+      declare
+         C : Container_Slot_Rec renames Containers (Natural (S.Active_Container));
+      begin
+         if not C.Used or else not C.Opened or else not Slot_Is_Valid (C.Ent_Slot) then
+            return False;
+         end if;
+         Get_Entity (Player_Ent, Hero, Ok);
+         if not Ok then return False; end if;
+         Get_Entity (Slot_Handle (C.Ent_Slot), Chest, Ok);
+         return Ok and then Chest.Active and then Chest.Kind = Kind_Chest
+           and then Near (Hero.X_Px, Hero.Y_Px, Chest.X_Px, Chest.Y_Px, 84);
+      end;
+   end Container_In_Range;
+
    function Try_Interact_Nearby
      (Ctx : in out SoA_Shared_Context; S : in out Save_World_Record; P_Rec : in out Entity_Record) return Boolean
    is
@@ -84,11 +105,17 @@ package body Parity_Api is
                      Touch_Hud (S);
                      return True;
                   end if;
-               elsif N_Rec.Kind = Kind_Chest and then Near (P_Rec.X_Px, P_Rec.Y_Px, N_Rec.X_Px, N_Rec.Y_Px, 80) then
+               elsif N_Rec.Kind = Kind_Chest and then N_Rec.Active
+                 and then Near (P_Rec.X_Px, P_Rec.Y_Px, N_Rec.X_Px, N_Rec.Y_Px, 80)
+               then
                   for CI in Containers'Range loop
                      if Containers (CI).Used and then Containers (CI).Ent_Slot = U16 (Slot) then
                         S.Active_Container := U8 (CI);
                         Containers (CI).Opened := True;
+                        P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px;
+                        S.Path_Len := 0; S.Path_Idx := 0;
+                        P_Rec.Sub_X := 0; P_Rec.Sub_Y := 0; P_Rec.Action := 0;
+                        Set_Entity (Player_Ent, P_Rec, Ok);
                         N_Rec.Frame_Idx := Containers (CI).Open_Frame;
                         Set_Entity (H_Ent, N_Rec, Ok);
                         Enqueue_Audio (Ctx, Sfx_Door_Id, 160, Stereo_Pan (P_Rec.X_Px, N_Rec.X_Px), 0);
@@ -368,7 +395,7 @@ package body Parity_Api is
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
          S   : Save_World_Record  with Address => Save_Ptr, Import => True;
-         type Snap_Arr is array (0 .. 11) of SoA_Item_Snap_C with Convention => C;
+         type Snap_Arr is array (0 .. Max_Container_Items - 1) of SoA_Item_Snap_C with Convention => C;
          Dst : Snap_Arr with Address => Out_Arr, Import => True;
       begin
          if S.Active_Container < U8 (Max_Containers) then
@@ -376,10 +403,14 @@ package body Parity_Api is
                CI : constant Natural := Natural (S.Active_Container);
             begin
                if Containers (CI).Used and then Containers (CI).Item_Count > 0 then
-                  for I in 0 .. Natural (Containers (CI).Item_Count) - 1 loop
-                     exit when Count >= Cap or else Count >= 12;
-                     Fill_Item_Snap (Ctx, Containers (CI).Items (I), U8 (I), 0, 1, Dst (Natural (Count)));
-                     Count := Count + 1;
+                  for I in 0 .. Natural'Min (Max_Container_Items, Natural (Containers (CI).Item_Count)) - 1 loop
+                     exit when Count >= Cap or else Count >= U32 (Max_Container_Items);
+                     if Containers (CI).Item_W (I) > 0 and then Containers (CI).Item_H (I) > 0 then
+                        Fill_Item_Snap (Ctx, Containers (CI).Items (I), Containers (CI).Item_X (I), Containers (CI).Item_Y (I), 1, Dst (Natural (Count)));
+                        Dst (Natural (Count)).Inv_W := U16 (Containers (CI).Item_W (I));
+                        Dst (Natural (Count)).Inv_H := U16 (Containers (CI).Item_H (I));
+                        Count := Count + 1;
+                     end if;
                   end loop;
                end if;
             end;
@@ -397,16 +428,30 @@ package body Parity_Api is
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
          S   : Save_World_Record  with Address => Save_Ptr, Import => True;
       begin
-         if S.Active_Container >= U8 (Max_Containers) then
+         if not Container_In_Range (S) then
             return Interfaces.C.Extensions.bool (False);
          end if;
          declare
-            CI    : constant Natural := Natural (S.Active_Container);
-            Idx   : constant Natural := Natural (Slot_Idx);
-            IW, IH : U16;
-            Added : Boolean;
+            CI      : constant Natural := Natural (S.Active_Container);
+            Count   : constant Natural := Natural (Containers (CI).Item_Count);
+            Idx     : Natural := Count;
+            Visible : Natural := 0;
+            IW, IH  : U16;
+            Added   : Boolean;
          begin
-            if not Containers (CI).Used or else Idx >= Natural (Containers (CI).Item_Count) then
+            if not Containers (CI).Used or else Natural (Slot_Idx) >= Count then
+               return Interfaces.C.Extensions.bool (False);
+            end if;
+            for K in 0 .. Count - 1 loop
+               if Containers (CI).Item_W (K) > 0 and then Containers (CI).Item_H (K) > 0 then
+                  if Visible = Natural (Slot_Idx) then
+                     Idx := K;
+                     exit;
+                  end if;
+                  Visible := Visible + 1;
+               end if;
+            end loop;
+            if Idx = Count then
                return Interfaces.C.Extensions.bool (False);
             end if;
             Get_Item_Box (Ctx, Containers (CI).Items (Idx).Base_Id, IW, IH);
@@ -416,11 +461,13 @@ package body Parity_Api is
                Touch_Hud (S);
                return Interfaces.C.Extensions.bool (False);
             end if;
-            for K in Idx .. Natural (Containers (CI).Item_Count) - 2 loop
+            for K in Idx .. Count - 2 loop
                Containers (CI).Items (K) := Containers (CI).Items (K + 1);
             end loop;
             Containers (CI).Item_Count := Containers (CI).Item_Count - 1;
+            Containers (CI).Modified := True;
             Containers (CI).Items (Natural (Containers (CI).Item_Count)) := (Base_Id => 0, others => <>);
+            Rebuild_Container_Grid (Ctx, CI);
             Set_Status (S, "Item taken", "Gegenstand genommen");
             Touch_Hud (S);
             return Interfaces.C.Extensions.bool (True);
@@ -430,6 +477,7 @@ package body Parity_Api is
 
    function Container_Take_All return Interfaces.C.Extensions.bool is
       Took : Boolean := False;
+      Idx  : U8 := 0;
    begin
       if Save_Ptr = Null_Address then
          return Interfaces.C.Extensions.bool (False);
@@ -437,15 +485,18 @@ package body Parity_Api is
       declare
          S : Save_World_Record with Address => Save_Ptr, Import => True;
       begin
-         if S.Active_Container >= U8 (Max_Containers) then
+         if not Container_In_Range (S) then
             return Interfaces.C.Extensions.bool (False);
          end if;
          declare
             CI : constant Natural := Natural (S.Active_Container);
          begin
-            while Containers (CI).Used and then Containers (CI).Item_Count > 0 loop
-               exit when not Boolean (Container_Take (0));
-               Took := True;
+            while Containers (CI).Used and then Idx < Containers (CI).Item_Count loop
+               if Boolean (Container_Take (Idx)) then
+                  Took := True;
+               else
+                  Idx := Idx + 1;
+               end if;
             end loop;
             if Containers (CI).Item_Count = 0 then
                S.Active_Container := 255;
@@ -457,6 +508,133 @@ package body Parity_Api is
          end;
       end;
    end Container_Take_All;
+
+   procedure Get_Container_Grid (Out_W, Out_H : System.Address) is
+      W : U8 := 14;
+      H : U8 := 14;
+   begin
+      if Save_Ptr /= Null_Address then
+         declare
+            S : Save_World_Record with Address => Save_Ptr, Import => True;
+         begin
+            if S.Active_Container < U8 (Max_Containers)
+              and then Containers (Natural (S.Active_Container)).Used
+            then
+               W := Containers (Natural (S.Active_Container)).Grid_W;
+               H := Containers (Natural (S.Active_Container)).Grid_H;
+            end if;
+         end;
+      end if;
+      if Out_W /= Null_Address then
+         declare
+            Dst : U8 with Address => Out_W, Import => True;
+         begin
+            Dst := W;
+         end;
+      end if;
+      if Out_H /= Null_Address then
+         declare
+            Dst : U8 with Address => Out_H, Import => True;
+         begin
+            Dst := H;
+         end;
+      end if;
+   end Get_Container_Grid;
+
+   function Container_Put_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool is
+   begin
+      if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         if not Container_In_Range (S) then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         declare
+            CI        : constant Natural := Natural (S.Active_Container);
+            Raw_Idx   : Natural := 0;
+            Found_Bp  : Boolean := False;
+            Count     : Natural := 0;
+            IW, IH    : U16;
+            GX, GY    : U8;
+            Found_Pos : Boolean := False;
+         begin
+            if not Containers (CI).Used or else Natural (Containers (CI).Item_Count) >= Max_Container_Items then
+               return Interfaces.C.Extensions.bool (False);
+            end if;
+            for I in 0 .. Max_Backpack_Items - 1 loop
+               if S.Gear.Backpack_Used (I) then
+                  if Count = Natural (Bp_Idx) then
+                     Raw_Idx := I;
+                     Found_Bp := True;
+                     exit;
+                  end if;
+                  Count := Count + 1;
+               end if;
+            end loop;
+            if not Found_Bp then
+               return Interfaces.C.Extensions.bool (False);
+            end if;
+            Get_Item_Box (Ctx, S.Gear.Backpack (Raw_Idx).Base_Id, IW, IH);
+            if IW > U16 (Containers (CI).Grid_W) or else IH > U16 (Containers (CI).Grid_H) then
+               Set_Status (S, "No room in container", "Kein Platz im Behälter");
+               Touch_Hud (S);
+               return Interfaces.C.Extensions.bool (False);
+            end if;
+            Find_Container_Space (CI, U8 (IW), U8 (IH), GX, GY, Found_Pos);
+            if not Found_Pos then
+               Set_Status (S, "No room in container", "Kein Platz im Behälter");
+               Touch_Hud (S);
+               return Interfaces.C.Extensions.bool (False);
+            end if;
+            Containers (CI).Items (Natural (Containers (CI).Item_Count)) := S.Gear.Backpack (Raw_Idx);
+            Containers (CI).Item_Count := Containers (CI).Item_Count + 1;
+            Containers (CI).Modified := True;
+            Remove_From_Backpack (S.Gear, Raw_Idx);
+            Rebuild_Container_Grid (Ctx, CI);
+            Set_Status (S, "Item stored", "Gegenstand verstaut");
+            Touch_Hud (S);
+            return Interfaces.C.Extensions.bool (True);
+         end;
+      end;
+   end Container_Put_Backpack;
+
+   function Container_Put_All return Interfaces.C.Extensions.bool is
+      Moved : Boolean := False;
+      Skip  : Natural := 0;
+   begin
+      if Save_Ptr = Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         while Skip < Max_Backpack_Items loop
+            declare
+               Active_Cnt : Natural := 0;
+            begin
+               for I in 0 .. Max_Backpack_Items - 1 loop
+                  if S.Gear.Backpack_Used (I) then
+                     Active_Cnt := Active_Cnt + 1;
+                  end if;
+               end loop;
+               exit when Skip >= Active_Cnt;
+            end;
+            if Boolean (Container_Put_Backpack (U8 (Skip))) then
+               Moved := True;
+            else
+               Skip := Skip + 1;
+            end if;
+         end loop;
+         if Moved then
+            Touch_Hud (S);
+         end if;
+         return Interfaces.C.Extensions.bool (Moved);
+      end;
+   end Container_Put_All;
 
    function Inv_Equip_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool is
    begin
@@ -485,29 +663,44 @@ package body Parity_Api is
             It          : constant Item_Instance := S.Gear.Backpack (Raw_Idx);
             IR          : Item_Record;
             IR_Ok       : Boolean := False;
-            Target_Slot : Equip_Slot := Slot_Weapon;
+            Target_Slot : Equip_Slot;
+            Supported_Mask : constant U32 :=
+              Shift_Left (U32'(1), Natural (Equip_Slot'Last) + 1) - 1;
          begin
-            if Has_Pak_Cache and then Pak_Header_Cache.Items_Count > 0 then
+            if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Items_Count > 0 then
                Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (It.Base_Id), IR, IR_Ok);
             end if;
-            if IR_Ok then
-               for Bit in 0 .. 16 loop
-                  if (IR.Slots_Mask and Shift_Left (U32'(1), Bit)) /= 0 then
-                     Target_Slot := Equip_Slot (Bit);
-                     exit;
-                  end if;
-               end loop;
-            end if;
-            if not IR_Ok or else IR.Slots_Mask = 0 then
-               if IR_Ok and then (IR.Item_Type = 0 or else IR.Item_Type = 1) then
+            if not IR_Ok then return Interfaces.C.Extensions.bool (False); end if;
+            if IR.Slots_Mask = 0 then
+               if IR.Item_Type = 0 or else IR.Item_Type = 1 then
                   Target_Slot := Slot_Weapon;
-               elsif IR_Ok and then IR.Item_Type = 6 then
+               elsif IR.Item_Type = 6 then
                   Target_Slot := Slot_Shield;
-               elsif IR_Ok and then IR.Item_Type = 2 then
+               elsif IR.Item_Type = 2 then
                   Target_Slot := Slot_Chest3;
                else
                   Target_Slot := Slot_Chest1;
                end if;
+            else
+               if (IR.Slots_Mask and Supported_Mask) = 0 then
+                  return Interfaces.C.Extensions.bool (False);
+               end if;
+               Target_Slot := Equip_Slot'First;
+               while (IR.Slots_Mask and Shift_Left (U32'(1), Natural (Target_Slot))) = 0 loop
+                  Target_Slot := Equip_Slot'Succ (Target_Slot);
+               end loop;
+               for Slot in Equip_Slot loop
+                  if (IR.Slots_Mask and Shift_Left (U32'(1), Natural (Slot))) /= 0
+                    and then (if S.Gear.Using_Alt_Set and then Slot = Slot_Weapon
+                              then not S.Gear.Alt_Weapon_Present
+                              elsif S.Gear.Using_Alt_Set and then Slot = Slot_Shield
+                              then not S.Gear.Alt_Shield_Present
+                              else not S.Gear.Equip_Present (Slot))
+                  then
+                     Target_Slot := Slot;
+                     exit;
+                  end if;
+               end loop;
             end if;
             declare
                Old_Pres : Boolean;
@@ -635,43 +828,70 @@ package body Parity_Api is
          declare
             It     : constant Item_Instance := S.Gear.Backpack (Raw_Idx);
             P_Rec  : Entity_Record;
-            P_Ok   : Boolean := False;
-            Lv_Idx : U16;
-            Sp_Ok  : Boolean := False;
+            Ok     : Boolean;
             DX, DY : I32;
-            H_Drop : Entity_Handle;
-            Ent_Ok : Boolean := False;
             IR_Ok  : Boolean := False;
             IR     : Item_Record;
-            Rec    : Entity_Record;
          begin
-            Get_Entity (Player_Ent, P_Rec, P_Ok);
-            if not P_Ok then return Interfaces.C.Extensions.bool (False); end if;
-            Remove_From_Backpack (S.Gear, Raw_Idx);
-            Spawn_Level_Item (It, Lv_Idx, Sp_Ok);
+            Get_Entity (Player_Ent, P_Rec, Ok);
+            if not Ok then return Interfaces.C.Extensions.bool (False); end if;
             DX := P_Rec.X_Px + 12;
             DY := P_Rec.Y_Px + 8;
             Snap_To_Walkable (Ctx, S, DX, DY);
-            if Has_Pak_Cache and then Pak_Header_Cache.Items_Count > 0 then
+            if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Items_Count > 0 then
                Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (It.Base_Id), IR, IR_Ok);
             end if;
-            Alloc_Entity (Kind_Item, H_Drop, Ent_Ok);
-            if Ent_Ok then
-               Get_Entity (H_Drop, Rec, Ent_Ok);
-               Rec.X_Px := DX; Rec.Y_Px := DY; Rec.Target_X := DX; Rec.Target_Y := DY;
-               Rec.Pox_Asset_Id := (if IR_Ok and then IR.Inv_Pox_Asset_Id /= Invalid_Asset_Id then IR.Inv_Pox_Asset_Id else Small_Sack_Id);
-               Rec.Name_Str_Id := (if IR_Ok then IR.Name_Str_Id else 0);
-               Rec.Cnv_Id := Invalid_Idx_U16;
-               Rec.Tint_Rgb565 := SoA.Affixes.Rarity_Tint_Rgb565 (Get_Rarity (It), Is_Ethereal (It), False, False);
-               Rec.Hp := 1; Rec.Max_Hp := 1;
-               Rec.Equip_Items (Slot_Weapon) := (if Sp_Ok then Lv_Idx else Invalid_Idx_U16);
-               Set_Entity (H_Drop, Rec, Ent_Ok);
-            end if;
+            Spawn_Ground_Item
+              (It, (X_Px => DX, Y_Px => DY, Target_X => DX, Target_Y => DY,
+                    Pox_Asset_Id => (if IR_Ok and then IR.Inv_Pox_Asset_Id /= Invalid_Asset_Id
+                                     then IR.Inv_Pox_Asset_Id else Small_Sack_Id),
+                    Name_Str_Id => (if IR_Ok then IR.Name_Str_Id else 0),
+                    Tint_Rgb565 => SoA.Affixes.Rarity_Tint_Rgb565
+                      (Get_Rarity (It), Is_Ethereal (It), False, False),
+                    others => <>), Ok);
+            if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+            Remove_From_Backpack (S.Gear, Raw_Idx);
             Touch_Hud (S);
             return Interfaces.C.Extensions.bool (True);
          end;
       end;
    end Inv_Drop_Backpack;
+
+   function Inv_Move_Backpack (Bp_Idx, GX, GY : U8) return Interfaces.C.Extensions.bool is
+   begin
+      if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx     : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S       : Save_World_Record  with Address => Save_Ptr, Import => True;
+         Raw_Idx : Natural := 0;
+         Found   : Boolean := False;
+         Count   : Natural := 0;
+         IW, IH  : U16;
+         Moved   : Boolean := False;
+      begin
+         for I in 0 .. Max_Backpack_Items - 1 loop
+            if S.Gear.Backpack_Used (I) then
+               if Count = Natural (Bp_Idx) then
+                  Raw_Idx := I;
+                  Found := True;
+                  exit;
+               end if;
+               Count := Count + 1;
+            end if;
+         end loop;
+         if not Found then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Get_Item_Box (Ctx, S.Gear.Backpack (Raw_Idx).Base_Id, IW, IH);
+         Move_Backpack_Item (S.Gear, Bp_Idx, U16 (GX), U16 (GY), IW, IH, Moved);
+         if Moved then
+            Touch_Hud (S);
+         end if;
+         return Interfaces.C.Extensions.bool (Moved);
+      end;
+   end Inv_Move_Backpack;
 
    function Pickup_Ground_Idx (Idx : U8) return Interfaces.C.Extensions.bool is
    begin
@@ -709,6 +929,12 @@ package body Parity_Api is
    end Pickup_Ground_Idx;
 
    function Interact_At (World_X, World_Y : I32) return Interfaces.C.Extensions.bool is
+      function Click_Distance_Squared (X, Y : I32) return Integer_64 is
+         DX : constant Integer_64 := Integer_64 (X) - Integer_64 (World_X);
+         DY : constant Integer_64 := Integer_64 (Y) - Integer_64 (World_Y);
+      begin
+         return DX * DX + DY * DY;
+      end Click_Distance_Squared;
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address or else not Has_Pak_Cache then
          return Interfaces.C.Extensions.bool (False);
@@ -718,96 +944,146 @@ package body Parity_Api is
          S        : Save_World_Record  with Address => Save_Ptr, Import => True;
          P_Rec    : Entity_Record;
          Rec      : Entity_Record;
-         P_Ok, Ok : Boolean := False;
+         Ok       : Boolean;
          Trig     : Lvl_Trigger;
          DCX, DCY : I32;
          H        : Entity_Handle;
+         Best_D2  : Integer_64 := Integer_64'Last;
+         Best_H   : Entity_Handle;
+         Best_Rec : Entity_Record;
+         Best_Found : Boolean := False;
+         Best_Door : Integer := -1;
+         Door_Trig : Lvl_Trigger;
+         Door_X    : I32 := 0;
       begin
-         Get_Entity (Player_Ent, P_Rec, P_Ok);
-         if not P_Ok then return Interfaces.C.Extensions.bool (False); end if;
-         for I in 0 .. 63 loop
-            exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
-            if Trig.Kind = 2 then
-               Door_Center_Px (Trig, DCX, DCY);
-               if Near (World_X, World_Y, DCX, DCY, 56) and then Near (P_Rec.X_Px, P_Rec.Y_Px, DCX, DCY, 80) then
-                  if Trig.Req_Title_Id /= 0 and then not Has_Title_Bit (S, U32 (Trig.Req_Title_Id)) then
-                     Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
-                  else
-                     if Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Trig.Set_Title_Id)); end if;
-                     S.Door_Open_Mask := S.Door_Open_Mask xor Shift_Left (U64'(1), I);
-                     Refresh_Fog (Ctx, S);
-                     Enqueue_Audio (Ctx, Sfx_Door_Id, 200, Stereo_Pan (P_Rec.X_Px, DCX), 0);
-                     Set_Status (S, "Door toggled", "Tür umgeschaltet");
-                     S.Target_Door_Idx := Invalid_Idx_U16;
-                     P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px;
-                     S.Path_Len := 0; S.Path_Idx := 0;
-                     Set_Entity (Player_Ent, P_Rec, Ok);
-                  end if;
-                  Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
-                  Touch_Hud (S);
-                  return Interfaces.C.Extensions.bool (True);
-               end if;
-            end if;
-         end loop;
+         Get_Entity (Player_Ent, P_Rec, Ok);
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
          for Slot in 0 .. Max_Entities - 1 loop
             if Slot_Is_Valid (U16 (Slot)) then
                H := Slot_Handle (U16 (Slot));
                Get_Entity (H, Rec, Ok);
                if Ok and then Rec.Active then
-                  if Rec.Kind = Kind_Chest and then Near (World_X, World_Y, Rec.X_Px, Rec.Y_Px, 48)
-                    and then Near (P_Rec.X_Px, P_Rec.Y_Px, Rec.X_Px, Rec.Y_Px, 84)
-                  then
+                  declare
+                     Eligible : constant Boolean :=
+                       (case Rec.Kind is
+                          when Kind_Chest =>
+                            Near (World_X, World_Y, Rec.X_Px, Rec.Y_Px, 48)
+                            and then Near (P_Rec.X_Px, P_Rec.Y_Px, Rec.X_Px, Rec.Y_Px, 84),
+                          when Kind_Item =>
+                            Near (World_X, World_Y, Rec.X_Px, Rec.Y_Px, 42)
+                            and then Near (P_Rec.X_Px, P_Rec.Y_Px, Rec.X_Px, Rec.Y_Px, 72),
+                          when Kind_Npc =>
+                            Near (World_X, World_Y, Rec.X_Px, Rec.Y_Px, 48)
+                            and then Near (P_Rec.X_Px, P_Rec.Y_Px, Rec.X_Px, Rec.Y_Px, 96),
+                          when Kind_Enemy =>
+                            Rec.Hp > 0 and then Near (World_X, World_Y, Rec.X_Px, Rec.Y_Px, 42),
+                          when others => False);
+                  begin
+                     if Eligible then
+                        declare
+                           D2 : constant Integer_64 := Click_Distance_Squared (Rec.X_Px, Rec.Y_Px);
+                        begin
+                           if D2 < Best_D2 then
+                              Best_D2 := D2;
+                              Best_H := H;
+                              Best_Rec := Rec;
+                              Best_Found := True;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end if;
+            end if;
+         end loop;
+         for I in Door_Triggers'Range loop
+            exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
+            if Trig.Kind = 2 then
+               Door_Center_Px (Trig, DCX, DCY);
+               if Near (World_X, World_Y, DCX, DCY, 56) and then Near (P_Rec.X_Px, P_Rec.Y_Px, DCX, DCY, 80) then
+                  declare
+                     D2 : constant Integer_64 := Click_Distance_Squared (DCX, DCY);
+                  begin
+                     if D2 < Best_D2 then
+                        Best_D2 := D2;
+                        Best_Door := I;
+                        Door_Trig := Trig;
+                        Door_X := DCX;
+                     end if;
+                  end;
+               end if;
+            end if;
+         end loop;
+         if Best_Door >= 0 then
+            if Door_Trig.Req_Title_Id /= 0 and then not Has_Title_Bit (S, U32 (Door_Trig.Req_Title_Id)) then
+               Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
+            else
+               if Door_Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Door_Trig.Set_Title_Id)); end if;
+               S.Door_Open_Mask := S.Door_Open_Mask xor Shift_Left (U64'(1), Natural (Best_Door));
+               Refresh_Fog (Ctx, S);
+               Enqueue_Audio (Ctx, Sfx_Door_Id, 200, Stereo_Pan (P_Rec.X_Px, Door_X), 0);
+               Set_Status (S, "Door toggled", "Tür umgeschaltet");
+               S.Target_Door_Idx := Invalid_Idx_U16;
+               P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px;
+               S.Path_Len := 0; S.Path_Idx := 0;
+               Set_Entity (Player_Ent, P_Rec, Ok);
+            end if;
+         else
+            if not Best_Found then
+               return Interfaces.C.Extensions.bool (False);
+            end if;
+            case Best_Rec.Kind is
+               when Kind_Chest | Kind_Item =>
+                  if Best_Rec.Kind = Kind_Chest then
                      for CI in Containers'Range loop
-                        if Containers (CI).Used and then Containers (CI).Ent_Slot = U16 (Slot) then
+                        if Containers (CI).Used and then Containers (CI).Ent_Slot = Best_H.Idx then
                            S.Active_Container := U8 (CI);
                            Containers (CI).Opened := True;
-                           Rec.Frame_Idx := Containers (CI).Open_Frame;
-                           Set_Entity (H, Rec, Ok);
-                           Enqueue_Audio (Ctx, Sfx_Door_Id, 160, Stereo_Pan (P_Rec.X_Px, Rec.X_Px), 0);
+                           Best_Rec.Frame_Idx := Containers (CI).Open_Frame;
+                           Set_Entity (Best_H, Best_Rec, Ok);
+                           Enqueue_Audio (Ctx, Sfx_Door_Id, 160, Stereo_Pan (P_Rec.X_Px, Best_Rec.X_Px), 0);
                            Set_Status (S, "Container opened", "Behälter geöffnet");
-                           S.Target_Chest_Slot := Invalid_Idx_U16; P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px; S.Path_Len := 0; S.Path_Idx := 0; Set_Entity (Player_Ent, P_Rec, Ok);
+                           S.Target_Chest_Slot := Invalid_Idx_U16;
+                           P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px;
+                           S.Path_Len := 0; S.Path_Idx := 0;
+                           P_Rec.Sub_X := 0; P_Rec.Sub_Y := 0; P_Rec.Action := 0;
+                           Set_Entity (Player_Ent, P_Rec, Ok);
                            Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
                            Touch_Hud (S);
                            return Interfaces.C.Extensions.bool (True);
                         end if;
                      end loop;
-                     Collect_Loot (S, H, Rec, Ok);
-                     if Ok then
-                        Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
-                        Touch_Hud (S);
-                     end if;
-                     return Interfaces.C.Extensions.bool (Ok);
-                  elsif Rec.Kind = Kind_Item and then Near (World_X, World_Y, Rec.X_Px, Rec.Y_Px, 42)
-                    and then Near (P_Rec.X_Px, P_Rec.Y_Px, Rec.X_Px, Rec.Y_Px, 72)
-                  then
-                     Collect_Loot (S, H, Rec, Ok);
-                     if Ok then
-                        Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
-                        Touch_Hud (S);
-                     end if;
-                     return Interfaces.C.Extensions.bool (Ok);
-                  elsif Rec.Kind = Kind_Npc and then Near (World_X, World_Y, Rec.X_Px, Rec.Y_Px, 48)
-                    and then Near (P_Rec.X_Px, P_Rec.Y_Px, Rec.X_Px, Rec.Y_Px, 96)
-                  then
-                     Cnv_Speaker_Name_Id := Rec.Name_Str_Id;
-                     if Rec.Cnv_Id /= Invalid_Idx_U16 then
-                        Open_Conversation_By_Id_With_Titles
-                          (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Rec.Cnv_Id), Cnv_State,
-                           S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
-                     else
-                        Open_Conversation_With_Titles
-                          (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, "corvus1.cnv", Cnv_State,
-                           S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
-                     end if;
-                     Apply_Cnv_Effects (Ctx, S);
-                     Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
-                     Touch_Hud (S);
-                     return Interfaces.C.Extensions.bool (True);
                   end if;
-               end if;
-            end if;
-         end loop;
-         return Interfaces.C.Extensions.bool (False);
+                  Collect_Loot (S, Best_H, Best_Rec, Ok);
+                  if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+               when Kind_Npc =>
+                  if Best_Rec.Cnv_Id /= Invalid_Idx_U16 then
+                     Open_Conversation_By_Id_With_Titles
+                       (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Best_Rec.Cnv_Id), Cnv_State,
+                        S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
+                  else
+                     Open_Conversation_With_Titles
+                       (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, "corvus1.cnv", Cnv_State,
+                        S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
+                  end if;
+                  if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+                  Cnv_Speaker_Name_Id := Best_Rec.Name_Str_Id;
+                  Apply_Cnv_Effects (Ctx, S);
+               when Kind_Enemy =>
+                  S.Direct_Move_X := 0; S.Direct_Move_Y := 0;
+                  S.Target_Enemy_Slot := Best_H.Idx;
+                  S.Target_Door_Idx := Invalid_Idx_U16;
+                  S.Target_Npc_Slot := Invalid_Idx_U16;
+                  S.Target_Chest_Slot := Invalid_Idx_U16;
+                  Plan_Path (Ctx, S, P_Rec, Best_Rec.X_Px, Best_Rec.Y_Px);
+                  Set_Entity (Player_Ent, P_Rec, Ok);
+                  if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+               when others =>
+                  return Interfaces.C.Extensions.bool (False);
+            end case;
+         end if;
+         Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (True);
       end;
    end Interact_At;
 

@@ -5,7 +5,7 @@ package body SoA.Types is
    begin
       R.Len := U16 (N);
       for I in 1 .. N loop
-         R.Data (I) := S (S'First + I - 1);
+         R.Data (I) := S (S'First + (I - 1));
       end loop;
       return R;
    end Make_BStr;

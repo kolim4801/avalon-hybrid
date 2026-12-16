@@ -27,6 +27,14 @@ typedef struct SoaKmsPlaneState {
     void *saved_crtc;
     uint8_t mode_blob[128];
     bool has_mode;
+    uint32_t fb_ids[2];
+    uint32_t dumb_handles[2];
+    uint32_t dumb_pitches[2];
+    uint64_t dumb_sizes[2];
+    void *dumb_maps[2];
+    unsigned int front_idx;
+    bool flip_done;
+    bool flip_uncertain;
 } SoaKmsPlaneState;
 
 bool soa_kms_init(SoaKmsPlaneState *kms, uint32_t w, uint32_t h);

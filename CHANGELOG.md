@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.4 — 2026-12-16
+
+- **Direct OpenGL ES 2.0 Hardware GPU Backend (`src/c/platform_gles.{c,h}`, `src/c/platform_sdl.c`):** Added direct EGL/GLES2 presentation (`gles2-direct`) with `SOA_REQUIRE_HW_GPU=1` strict verification and `SOA_FORCE_SDL_RENDERER=1` HW SDL fallback, verified live on MSI Claw (Intel LNL) and Khadas VIM1S (Mali-G31 Panfrost).
+- **Win32 VM Parity Refinements (`src/ada/soa-items.adb`, `src/ada/soa-world-parity_api.adb`, `src/c/ui_overlays.c`, `src/c/ui_panels.c`, `src/c/lvl_render.c`):** Refined exact `10×12` inventory grid spacing, container transfer (`obinvcharactertoobjectinventory.bmp`), and original room/terrain visibility (`INV_CONTAINER_PARITY_OK`).
+- **7-Round Full-Port Audit & Hardening (All 85 Files):** Resolved every finding across Ada core (`soa-world.adb`, `soa-pathfinding.adb`, `soa-cnv_vm.adb`, `soa-world-parity_api.adb`, `soa-abi.adb`), C runtime/Vulkan/KMS/audio/touch (`pak_mmap.c`, `platform_gles.c`, `platform_sdl.c`, `platform_kms.c`, `audio_stream.c`, `input_touch.c`, `pox_gpu_init.c`, `pox_gpu_rle.c`, `pox_rle.frag`, `lvl_render.c`, `ui_overlays.c`, `ui_panels.c`), and `soa-pack` (`soa_pack_mods.c` empty-EN shadowing fix preserving German text, Anthology `CollisionHeight=-1 -> 0` clamp, overflow/bounds hardening across `soa_pack*.c` and `stage_soamigos_mods.py`), reaching 0 genuine bugs in Round 7.
+- **Verification:** `make test-all` (`PHASE1`–`PHASE7`), Ada `-gnata` ASan/UBSan suite (`GNATA_ASAN_SUITE_OK`), static analysis clean (`gcc -O1 -fanalyzer`, `clang --analyze`, `shellcheck -S warning`, `py_compile`), and stripped release binaries under `545 KB` (`ZERO_HEAP_X86_OK`, `ZERO_HEAP_AARCH64_OK`).
+
 ## v1.0.3 — 2026-12-15
 
 ### Collision, Fog of War, Interactivity & Citadel Parchment Parity

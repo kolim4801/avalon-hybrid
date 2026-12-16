@@ -18,3 +18,5 @@ mods/
 Conversations/
 Journal/
 Movies/
+__pycache__/
+*.pyc

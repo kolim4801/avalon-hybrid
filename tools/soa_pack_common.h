@@ -51,7 +51,7 @@ uint32_t soa_fnv1a32_ci(const char *s);
  * - converts CP1252 input to UTF-8 and folds German uppercase umlauts
  */
 char *soa_norm_path_alloc(const char *path);
-void soa_norm_path_buf(const char *path, char *out, size_t out_cap);
+bool soa_norm_path_buf(const char *path, char *out, size_t out_cap);
 
 /* Windows-1252 -> UTF-8 conversion (exact full 0x80..0x9F and 0xA0..0xFF table).
  * Returns heap-allocated NUL-terminated UTF-8 string (caller frees), or NULL on OOM.

@@ -18,7 +18,7 @@ package SoA.Entities is
    type Entity_Record is record
       Active              : Boolean := False;
       Kind                : Entity_Kind := Kind_None;
-      Gen                 : U16 := 1;
+      Gen                 : U16 := 0;
       X_Px                : I32 := 0;
       Y_Px                : I32 := 0;
       Target_X            : I32 := 0;

@@ -11,10 +11,11 @@ package SoA.Campaign is
    type Rig_Kind is (Rig_Human, Rig_Elf, Rig_ShaAhoul, Rig_Dwarf);
 
    type Parent_Hero_Snapshot is record
-      Valid        : Boolean := False;
-      Training_Pts : U32 := 0;
-      Base_Stats   : Stat_Mod_Array := (others => 0);
-      Class_Id     : U8 := 0; -- 0=Fighter, 1=Scout, 2=Battlemage
+      Valid              : Boolean := False;
+      Training_Pts       : U32 := 0;
+      Base_Stats         : Stat_Mod_Array := [others => 0];
+      Class_Id           : U8 := 0; -- 0=Fighter, 1=Scout, 2=Battlemage
+      Saved_Rig_Override : Rig_Kind := Rig_Human;
    end record;
 
    type Uber_Kind is (Uber_None, Uber_Astral_Mithras, Uber_Thance_Lich_Council);
@@ -39,7 +40,7 @@ package SoA.Campaign is
       Overrun_Rotation    : U16 := 0;
       Ward_Sigils         : U8 := 0; -- 0..3 sigils for Uber Raid
       Active_Uber         : Uber_Kind := Uber_None;
-      Active_Titles       : Active_Titles_Arr := (others => Invalid_Idx_U16);
+      Active_Titles       : Active_Titles_Arr := [others => Invalid_Idx_U16];
       Title_Count         : U16 := 0;
    end record;
 
@@ -73,7 +74,7 @@ package SoA.Campaign is
 
    procedure Exit_Library_Chronicle
      (C          : in out Campaign_State;
-      Hero_Stats : out Stat_Mod_Array);
+      Hero_Stats : in out Stat_Mod_Array);
 
    --  v1.2 Endgame: Overrun Sectors (D2R Terror Zones) & 3-Sigil Uber Raids & Difficulty Tiers
    procedure Rotate_Overrun_Sector (C : in out Campaign_State; Seed : U16);

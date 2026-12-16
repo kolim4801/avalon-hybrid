@@ -67,6 +67,10 @@ typedef struct SoaUiState {
     int16_t  cnv_x0;
     int16_t  cnv_x1;
     uint8_t  cnv_vis_count;
+    int16_t  held_bp_idx;
+    uint8_t  ground_scroll_idx;
+    uint16_t journal_scroll;
+    uint16_t ui_notice_ticks;
     char     save_dir[256];
     char     ui_notice[128];
 } SoaUiState;

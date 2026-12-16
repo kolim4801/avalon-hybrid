@@ -12,7 +12,7 @@
 #define CHECK(cond) do { \
     if (!(cond)) { \
         fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__, #cond); \
-        return 1; \
+        rc = 1; goto cleanup; \
     } \
 } while (0)
 
@@ -40,14 +40,18 @@ static bool has_non_ascii(const char *buf, uint32_t len) {
 int main(int argc, char **argv) {
     const char *pak_path = argc > 1 ? argv[1] : "/srv/storage/tmp/avalon_base_1.pak";
 
-    SoaPakMapping pak;
+    int rc = 0;
+    bool core_initialized = false;
+    const size_t slab_size = 16u * 1024u * 1024u;
+    uint8_t *slab = MAP_FAILED;
+    SoaPakMapping pak = {0};
     CHECK(soa_pak_open(&pak, pak_path));
 
-    const size_t slab_size = 16u * 1024u * 1024u;
-    uint8_t *slab = (uint8_t *)mmap(NULL, slab_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    slab = (uint8_t *)mmap(NULL, slab_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(slab != MAP_FAILED);
 
     soa_init();
+    core_initialized = true;
 
     SoaSharedContext ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -103,7 +107,7 @@ int main(int argc, char **argv) {
     char cnv_choices[6 * 128];
     uint32_t cnv_cnt = 99u;
     memset(cnv_choices, 0, sizeof(cnv_choices));
-    soa_core_get_cnv_texts(SOA_LANG_EN, en_banner, sizeof(en_banner), cnv_choices, 128u, &cnv_cnt);
+    soa_core_get_cnv_texts(SOA_LANG_EN, en_banner, sizeof(en_banner), cnv_choices, 128u, 6u, &cnv_cnt);
     CHECK(cnv_cnt == 0u);
 
     int32_t atk = 0, hit = 0, cast = 0, restr = -1;
@@ -132,22 +136,37 @@ int main(int argc, char **argv) {
         CHECK(soa_core_get_doctrine() == (d % 4));
     }
 
+    CHECK(pak.hdr.maps_count >= 3);
+    CHECK(pak.hdr.maps_off <= pak.size &&
+          (uint64_t)pak.hdr.maps_count * sizeof(SoaPakMapCluster) <= pak.size - pak.hdr.maps_off);
+    SoaPakMapCluster map1, map2;
+    memcpy(&map1, pak.base + pak.hdr.maps_off + sizeof(map1), sizeof(map1));
+    memcpy(&map2, pak.base + pak.hdr.maps_off + 2 * sizeof(map2), sizeof(map2));
+    CHECK(map1.asset_id != SOA_INVALID_ASSET_ID && map2.asset_id != SOA_INVALID_ASSET_ID);
+    CHECK(map1.asset_id != map2.asset_id);
     ctx.prefetch_map_asset_id = SOA_INVALID_ASSET_ID;
     soa_core_load_map(0);
-    CHECK(ctx.prefetch_map_asset_id != SOA_INVALID_ASSET_ID);
+    CHECK(ctx.prefetch_map_asset_id == map1.asset_id);
+    ctx.prefetch_map_asset_id = SOA_INVALID_ASSET_ID;
     soa_core_load_map(1);
-    CHECK(ctx.prefetch_map_asset_id != SOA_INVALID_ASSET_ID);
+    CHECK(ctx.prefetch_map_asset_id == map2.asset_id);
 
     CHECK(soa_core_run_phase2_selftest());
     CHECK(soa_core_run_phase3_selftest());
 
     g_track_allocs = 0;
+    #ifdef SOA_TEST_WRAP_MALLOC
     CHECK(g_tracked_allocs == 0);
+#else
+    puts("ALLOC_CHECK_SKIPPED (unwrapped debug build)");
+#endif
 
-    soa_final();
-    munmap(slab, slab_size);
+cleanup:
+    g_track_allocs = 0;
+    if (core_initialized) soa_final();
+    if (slab != MAP_FAILED) munmap(slab, slab_size);
     soa_pak_close(&pak);
 
-    printf("PHASE2_CORE_OK\n");
-    return 0;
+    if (rc == 0) printf("PHASE2_CORE_OK\n");
+    return rc;
 }

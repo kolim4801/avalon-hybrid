@@ -9,6 +9,8 @@ package SoA.Cnv_VM is
 
    type U32_Choices is array (0 .. Max_Choices - 1) of U32;
    type Title_Bitset is array (0 .. 511) of U8;
+   type Extra_Title_Array is array (0 .. 15) of U32;
+   type Action_Queue is array (0 .. 31) of Cnv_Instr;
 
    type Cnv_VM_State is record
       Active             : Boolean := False;
@@ -16,14 +18,14 @@ package SoA.Cnv_VM is
       Cur_Node_Idx       : U32 := 0;
       Say_Str_Id         : U32 := 0;
       Choice_Count       : U8 := 0;
-      Choice_Text_Ids    : U32_Choices := (others => 0);
-      Choice_Next_Nodes  : U32_Choices := (others => 16#FFFF#);
-      Last_Choice_Start  : U32_Choices := (others => 0);
+      Choice_Text_Ids    : U32_Choices := [others => 0];
+      Choice_Next_Nodes  : U32_Choices := [others => 16#FFFF#];
+      Last_Choice_Start  : U32_Choices := [others => 16#FFFF_FFFF#];
       Quest_Added        : U32 := 0;
       Quest_Removed      : U32 := 0;
       Title_Added        : U32 := 0;
       Title_Removed      : U32 := 0;
-      Owned_Titles       : Title_Bitset := (others => 0);
+      Owned_Titles       : Title_Bitset := [others => 0];
       Open_Merchant      : Boolean := False;
       Open_Train         : Boolean := False;
       Show_Msg_Str_Id    : U32 := 0;
@@ -36,6 +38,11 @@ package SoA.Cnv_VM is
       Bridge_Imprisoned  : Boolean := False;
       Chronicle_Enter    : Boolean := False;
       Chronicle_Exit     : Boolean := False;
+      Extra_Added        : Extra_Title_Array := [others => 0];
+      Capacity_Exceeded  : Boolean := False;
+      --  Implemented script actions, in bytecode order.
+      Queued_Actions     : Action_Queue := [others => (0, 0, 0)];
+      Queued_Action_Count : U8 := 0;
    end record;
 
    procedure Open_Conversation

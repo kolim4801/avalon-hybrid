@@ -92,6 +92,7 @@ package SoA.World is
       Say_Cap     : U32;
       Choices_Buf : System.Address;
       C_Stride    : U32;
+      Max_Choices : U32;
       Out_Cnt     : System.Address) return U32
      with Export => True, Convention => C, External_Name => "soa_core_get_cnv_texts";
 
@@ -219,6 +220,15 @@ package SoA.World is
    function C_Container_Take_All return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_container_take_all";
 
+   procedure C_Get_Container_Grid (Out_W : System.Address; Out_H : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_get_container_grid";
+
+   function C_Container_Put_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_container_put_backpack";
+
+   function C_Container_Put_All return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_container_put_all";
+
    function C_Inv_Equip_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_inv_equip_backpack";
 
@@ -227,6 +237,9 @@ package SoA.World is
 
    function C_Inv_Drop_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_inv_drop_backpack";
+
+   function C_Inv_Move_Backpack (Bp_Idx : U8; GX : U8; GY : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_inv_move_backpack";
 
    function C_Pickup_Ground_Idx (Idx : U8) return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_pickup_ground_idx";

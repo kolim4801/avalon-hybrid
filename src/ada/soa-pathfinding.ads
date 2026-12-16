@@ -1,9 +1,9 @@
 with System;
-with Interfaces; use type Interfaces.Integer_32;
 with SoA.Types; use SoA.Types;
 
 package SoA.Pathfinding is
    pragma Preelaborate;
+   use type I32;
 
    Max_Waypoints : constant := 64;
    Max_Nodes     : constant := 1024;
@@ -31,6 +31,8 @@ package SoA.Pathfinding is
       X     : Waypoint_Coords := (others => 0);
       Y     : Waypoint_Coords := (others => 0);
       Found : Boolean := False;
+      --  Found means the waypoints are usable; a partial path ends short.
+      Path_Partial : Boolean := False;
    end record;
 
    procedure Find_Path
@@ -75,6 +77,8 @@ package SoA.Pathfinding is
       Cur_X        : I32 := -1;
       Cur_Y        : I32 := -1) return Boolean;
 
+   --  Waypoints are 32-by-16 cell centers. On a complete path the last
+   --  slot represents the exact input goal, encoded as its containing cell.
    procedure Find_Path_Px
      (Start_Px     : I32;
       Start_Py     : I32;

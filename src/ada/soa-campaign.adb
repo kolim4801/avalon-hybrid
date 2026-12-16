@@ -9,7 +9,7 @@ package body SoA.Campaign is
       Difficulty : Difficulty_Tier)
    is
    begin
-      C.Chapter_Id          := (if Chapter = 0 then 1 else Chapter);
+      C.Chapter_Id          := U16'Max (1, U16'Min (Chapter, Max_Chapters));
       C.Ruleset             := Ruleset;
       C.Difficulty          := Difficulty;
       C.Language            := Lang;
@@ -24,7 +24,7 @@ package body SoA.Campaign is
       C.Overrun_Rotation    := 0;
       C.Ward_Sigils         := 0;
       C.Active_Uber         := Uber_None;
-      C.Active_Titles       := (others => Invalid_Idx_U16);
+      C.Active_Titles       := [others => Invalid_Idx_U16];
       C.Title_Count         := 0;
    end Init_Campaign;
 
@@ -39,23 +39,32 @@ package body SoA.Campaign is
    end Switch_Class;
 
    function Dynamic_TP_Scaling (C : Campaign_State; Base_Enemy_Hp : I32) return I32 is
-      Diff_Mul : constant I32 := (case C.Difficulty is
-                                    when Siege => 100,
-                                    when Blood_Siege => 175,
-                                    when Doom_Of_Avalon => 280);
-      TP_Mul   : constant I32 := 100 + I32 (U32'Min (200, C.Training_Pts / 2));
+      Diff_Mul : constant Integer_64 := (case C.Difficulty is
+                                          when Siege => 100,
+                                          when Blood_Siege => 175,
+                                          when Doom_Of_Avalon => 280);
+      TP_Mul   : constant Integer_64 := 100 + Integer_64 (U32'Min (200, C.Training_Pts / 2));
+      Scaled   : constant Integer_64 := (Integer_64 (Base_Enemy_Hp) * Diff_Mul / 100) * TP_Mul / 100;
    begin
-      return I32'Max (1, (Base_Enemy_Hp * Diff_Mul / 100) * TP_Mul / 100);
+      return I32 (Integer_64'Max (1, Integer_64'Min (Scaled, Integer_64 (I32'Last))));
    end Dynamic_TP_Scaling;
 
    procedure Bridge_Imprisonment_Transition
      (C    : in out Campaign_State;
       Gear : in out Hero_Gear_State)
    is
+      Needed : Natural := 0;
    begin
-      C.Recovery_Count := 0;
       for Slot in Equip_Slot loop
-         if Gear.Equip_Present (Slot) and then C.Recovery_Count < Max_Recovery_Items then
+         if Gear.Equip_Present (Slot) then
+            Needed := Needed + 1;
+         end if;
+      end loop;
+      if Natural (C.Recovery_Count) + Needed > Max_Recovery_Items then
+         return;
+      end if;
+      for Slot in Equip_Slot loop
+         if Gear.Equip_Present (Slot) then
             C.Recovery_Vault (Natural (C.Recovery_Count)) := Gear.Equip (Slot);
             C.Recovery_Count := C.Recovery_Count + 1;
             Gear.Equip_Present (Slot) := False;
@@ -99,37 +108,40 @@ package body SoA.Campaign is
       Child_Rig  : Rig_Kind)
    is
    begin
+      if C.In_Chronicle then
+         return;
+      end if;
       C.Parent_Hero.Valid := True;
       C.Parent_Hero.Training_Pts := C.Training_Pts;
       C.Parent_Hero.Base_Stats := Hero_Stats;
       C.Parent_Hero.Class_Id := C.Hero_Class;
+      C.Parent_Hero.Saved_Rig_Override := C.Rig_Override;
       C.Rig_Override := Child_Rig;
       C.In_Chronicle := True;
    end Enter_Library_Chronicle;
 
    procedure Exit_Library_Chronicle
      (C          : in out Campaign_State;
-      Hero_Stats : out Stat_Mod_Array)
+      Hero_Stats : in out Stat_Mod_Array)
    is
    begin
-      if C.Parent_Hero.Valid then
+      if C.In_Chronicle and then C.Parent_Hero.Valid then
          Hero_Stats := C.Parent_Hero.Base_Stats;
          C.Training_Pts := C.Parent_Hero.Training_Pts;
          C.Hero_Class := C.Parent_Hero.Class_Id;
+         C.Rig_Override := C.Parent_Hero.Saved_Rig_Override;
          C.Parent_Hero.Valid := False;
-      else
-         Hero_Stats := (others => 0);
+         C.In_Chronicle := False;
       end if;
-      C.Rig_Override := Rig_Human;
-      C.In_Chronicle := False;
    end Exit_Library_Chronicle;
 
    procedure Rotate_Overrun_Sector (C : in out Campaign_State; Seed : U16) is
-      Outer_Maps : constant array (0 .. 5) of U16 := (3, 7, 11, 15, 19, 23);
-      Idx        : constant Natural := Natural ((Seed + C.Overrun_Rotation) mod 6);
+      Outer_Maps : constant array (0 .. 5) of U16 := [3, 7, 11, 15, 19, 23];
+      Rotation   : constant U32 := U32 (C.Overrun_Rotation);
+      Idx        : constant Natural := Natural ((U32 (Seed) + Rotation) mod Outer_Maps'Length);
    begin
       C.Overrun_Sector_Map := Outer_Maps (Idx);
-      C.Overrun_Rotation   := C.Overrun_Rotation + 1;
+      C.Overrun_Rotation   := U16 ((Rotation + 1) mod Outer_Maps'Length);
    end Rotate_Overrun_Sector;
 
    function Is_Overrun_Map (C : Campaign_State; Map_Id : U16) return Boolean is

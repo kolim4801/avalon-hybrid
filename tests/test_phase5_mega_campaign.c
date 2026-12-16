@@ -40,13 +40,13 @@ static bool has_non_ascii(const char *buf, uint32_t len) {
 int main(int argc, char **argv) {
     const char *pak_path = argc > 1 ? argv[1] : "/srv/storage/tmp/avalon_mega_1.pak";
 
-    SoaPakMapping pak;
+    SoaPakMapping pak = {0};
     CHECK(soa_pak_open(&pak, pak_path));
 
-    if ((pak.hdr.flags & SOA_PAK_FLAG_MEGA) != 0u) {
-        CHECK(pak.hdr.mod_count > 0u);
-        CHECK(pak.hdr.chapter_count >= 1u);
-    }
+    CHECK((pak.hdr.flags & SOA_PAK_FLAG_MEGA) != 0u);
+    CHECK(pak.hdr.maps_count > 0u);
+    CHECK(pak.hdr.mod_count > 0u);
+    CHECK(pak.hdr.chapter_count >= 1u);
 
     const size_t slab_size = 16u * 1024u * 1024u;
     uint8_t *slab = (uint8_t *)mmap(NULL, slab_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -95,6 +95,8 @@ int main(int argc, char **argv) {
     uint32_t en_len = soa_core_get_hud_banner(SOA_LANG_EN, en_banner, sizeof(en_banner));
     uint32_t de_len = soa_core_get_hud_banner(SOA_LANG_DE, de_banner, sizeof(de_banner));
     CHECK(en_len > 0 && de_len > 0);
+    CHECK(memchr(en_banner, '\0', sizeof(en_banner)) != NULL);
+    CHECK(memchr(de_banner, '\0', sizeof(de_banner)) != NULL);
     CHECK(strcmp(en_banner, de_banner) != 0);
     CHECK(has_non_ascii(de_banner, de_len));
 
@@ -108,8 +110,12 @@ int main(int argc, char **argv) {
     soa_core_tick(&ctx, &inp);
     CHECK(soa_core_get_lang() == SOA_LANG_EN);
 
+    SoaCoreState before_swap, after_swap;
+    soa_core_get_state(&before_swap);
     inp.pressed_edge_mask = SOA_IN_WEAPON_SWAP;
     soa_core_tick(&ctx, &inp);
+    soa_core_get_state(&after_swap);
+    CHECK(after_swap.weapon_swapped != before_swap.weapon_swapped);
     inp.pressed_edge_mask = SOA_IN_PAUSE;
     soa_core_tick(&ctx, &inp);
     CHECK(soa_core_is_paused());
@@ -117,10 +123,18 @@ int main(int argc, char **argv) {
     CHECK(!soa_core_is_paused());
 
     uint32_t max_maps = pak.hdr.maps_count < 4u ? pak.hdr.maps_count : 4u;
+    CHECK(pak.hdr.maps_off <= pak.size);
+    CHECK((uint64_t)pak.hdr.maps_count * sizeof(SoaPakMapCluster) <= pak.size - pak.hdr.maps_off);
+    uint32_t map_ids[4];
     for (uint32_t m = 0; m < max_maps; m++) {
+        SoaPakMapCluster record;
+        uint32_t next_map = (m + 1u) % pak.hdr.maps_count;
+        memcpy(&record, pak.base + pak.hdr.maps_off + (size_t)next_map * sizeof(record), sizeof(record));
         ctx.prefetch_map_asset_id = SOA_INVALID_ASSET_ID;
         soa_core_load_map(m);
-        CHECK(ctx.prefetch_map_asset_id != SOA_INVALID_ASSET_ID);
+        CHECK(ctx.prefetch_map_asset_id == record.asset_id && record.asset_id != SOA_INVALID_ASSET_ID);
+        for (uint32_t i = 0; i < m; ++i) CHECK(map_ids[i] != record.asset_id);
+        map_ids[m] = record.asset_id;
     }
 
     CHECK(soa_core_run_phase2_selftest());
@@ -128,7 +142,11 @@ int main(int argc, char **argv) {
     CHECK(soa_core_run_phase5_selftest());
 
     g_track_allocs = 0;
+#ifdef SOA_TEST_WRAP_MALLOC
     CHECK(g_tracked_allocs == 0);
+#else
+    puts("ALLOC_CHECK_SKIPPED");
+#endif
 
     soa_final();
     munmap(slab, slab_size);

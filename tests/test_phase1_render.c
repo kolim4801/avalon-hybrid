@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "../src/c/pak_mmap.h"
 #include "../src/c/pox_blit.h"
 #include "../src/c/pox_gpu_rle.h"
@@ -5,11 +6,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
         fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__, #cond); \
-        return 1; \
+        rc = 1; goto cleanup; \
     } \
 } while (0)
 
@@ -44,13 +46,18 @@ static bool compare_fbs(const uint16_t *a, const uint16_t *b, int w, int h, cons
 
 int main(int argc, char **argv) {
     const char *pak_path = argc > 1 ? argv[1] : "/srv/storage/tmp/avalon_base_1.pak";
-    SoaPakMapping pak;
+    int rc = 0;
+    SoaPakMapping pak = {0};
+    SoaSoc2d soc2d = {.fd = -1};
+    SoaGpuRle gpu = {0};
+    uint16_t *fb_a = NULL, *fb_b = NULL;
+    char ppm_dir[] = "/srv/storage/tmp/p1_ppm_XXXXXX";
+    char path_a[sizeof(ppm_dir) + 16] = {0}, path_b[sizeof(ppm_dir) + 16] = {0};
+    bool ppm_dir_created = false;
     CHECK(soa_pak_open(&pak, pak_path));
 
-    SoaSoc2d soc2d;
     CHECK(soa_soc2d_init(&soc2d));
 
-    SoaGpuRle gpu;
     CHECK(soa_gpu_rle_init(&gpu, &pak, 640, 480, "build/shaders/pox_rle.vert.spv", "build/shaders/pox_rle.frag.spv"));
     CHECK(gpu.backend_kind == SOA_GPU_BACKEND_HOST_PTR);
     CHECK(gpu.staging_memcpy_bytes == 0);
@@ -66,16 +73,16 @@ int main(int argc, char **argv) {
 
     CHECK(player_id != SOA_INVALID_ASSET_ID && male_id != SOA_INVALID_ASSET_ID && lava_id != SOA_INVALID_ASSET_ID);
 
+    CHECK(sword_id != SOA_INVALID_ASSET_ID);
+
     size_t fb_size = 640 * 480 * sizeof(uint16_t);
-    uint16_t *fb_a = (uint16_t *)malloc(fb_size);
-    uint16_t *fb_b = (uint16_t *)malloc(fb_size);
+    fb_a = (uint16_t *)malloc(fb_size);
+    fb_b = (uint16_t *)malloc(fb_size);
     CHECK(fb_a && fb_b);
 
     uint32_t equip_overrides[17];
     for (int s = 0; s < 17; s++) equip_overrides[s] = SOA_INVALID_ASSET_ID;
-    if (sword_id != SOA_INVALID_ASSET_ID) {
-        equip_overrides[12] = sword_id;
-    }
+    equip_overrides[12] = sword_id;
 
     static const uint16_t k_tints[8] = { 0xFFFF, 0xFD20, 0x6B5F, 0xFFE8, 0x7FFF, 0xFD20, 0xFFFF, 0x6B5F };
     SoaDrawCmd cmds[8] = {0};
@@ -107,7 +114,11 @@ int main(int argc, char **argv) {
         CHECK(compare_fbs(fb_a, fb_b, 640, 480, "Test2_Layered_8Dir"));
     }
     g_track_allocs = 0;
+    #ifdef SOA_TEST_WRAP_MALLOC
     CHECK(g_tracked_allocs == 0);
+#else
+    puts("ALLOC_CHECK_SKIPPED (unwrapped debug build)");
+#endif
 
     for (int i = 0; i < 640 * 480; i++) fb_a[i] = 0x1082;
     pixels_drawn = 0;
@@ -133,15 +144,31 @@ int main(int argc, char **argv) {
     CHECK(soa_gpu_rle_render_cmds(&gpu, &pak, 0x1082, lava_cmds, 3, 100, 50, 580, 440, fb_b));
     CHECK(compare_fbs(fb_a, fb_b, 640, 480, "Test3_Lava_Clip_Torch"));
 
-    CHECK(soa_write_rgb565_ppm("/srv/storage/tmp/path_a.ppm", fb_a, 640, 480));
-    CHECK(soa_write_rgb565_ppm("/srv/storage/tmp/path_b.ppm", fb_b, 640, 480));
+    CHECK(mkdtemp(ppm_dir) != NULL);
+    ppm_dir_created = true;
+    int n_a = snprintf(path_a, sizeof(path_a), "%s/a.ppm", ppm_dir);
+    CHECK(n_a >= 0 && (size_t)n_a < sizeof(path_a));
+    int n_b = snprintf(path_b, sizeof(path_b), "%s/b.ppm", ppm_dir);
+    CHECK(n_b >= 0 && (size_t)n_b < sizeof(path_b));
+    bool ppm_a_ok = soa_write_rgb565_ppm(path_a, fb_a, 640, 480);
+    bool ppm_b_ok = soa_write_rgb565_ppm(path_b, fb_b, 640, 480);
+    int unlink_a = unlink(path_a), unlink_b = unlink(path_b);
+    int remove_dir = rmdir(ppm_dir);
+    CHECK(ppm_a_ok && ppm_b_ok && unlink_a == 0 && unlink_b == 0 && remove_dir == 0);
 
+cleanup:
+    g_track_allocs = 0;
+    if (ppm_dir_created) {
+        if (path_a[0]) (void)unlink(path_a);
+        if (path_b[0]) (void)unlink(path_b);
+        (void)rmdir(ppm_dir);
+    }
     free(fb_a);
     free(fb_b);
     soa_gpu_rle_shutdown(&gpu);
     soa_soc2d_shutdown(&soc2d);
     soa_pak_close(&pak);
 
-    printf("PHASE1_GATE_OK\n");
-    return 0;
+    if (rc == 0) printf("PHASE1_GATE_OK\n");
+    return rc;
 }

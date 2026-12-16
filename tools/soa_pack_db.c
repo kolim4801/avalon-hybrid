@@ -6,6 +6,58 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <errno.h>
+#include <limits.h>
+
+static char *normalize_db_key(const char *s) {
+    size_t len = strlen(s);
+    char *key = soa_utf8_valid((const uint8_t *)s, len)
+        ? strdup(s) : soa_cp1252_to_utf8((const uint8_t *)s, len, NULL);
+    if (!key) return NULL;
+    for (size_t i = 0; key[i]; i++) {
+        unsigned char c = (unsigned char)key[i];
+        if (c >= 'A' && c <= 'Z') key[i] = (char)(c + ('a' - 'A'));
+        else if (c == 0xc3 && key[i + 1]) {
+            unsigned char next = (unsigned char)key[i + 1];
+            if (next >= 0x80 && next <= 0x9e && next != 0x97)
+                key[i + 1] = (char)(next + 0x20);
+            i++;
+        }
+    }
+    return key;
+}
+
+static char *skip_bom(char *s, size_t n) {
+    return n >= 3 && (unsigned char)s[0] == 0xef &&
+        (unsigned char)s[1] == 0xbb && (unsigned char)s[2] == 0xbf ? s + 3 : s;
+}
+
+static bool parse_number(const char *s, long min, long max, long *out) {
+    if (!s || !*s) { *out = 0; return true; }
+    errno = 0;
+    char *end;
+    long n = strtol(s, &end, 10);
+    while (isspace((unsigned char)*end)) end++;
+    if (errno == ERANGE || end == s || *end || n < min || n > max) return false;
+    *out = n;
+    return true;
+}
+
+static bool parse_item_number(const char *s, long min, long max, long *out) {
+    while (isspace((unsigned char)*s)) s++;
+    if (!*s) { *out = 0; return true; }
+    errno = 0;
+    char *end;
+    long n = strtol(s, &end, 10);
+    while (isspace((unsigned char)*end)) end++;
+    if (*end) {
+        *out = 0;
+        return true;
+    }
+    if (errno == ERANGE || n < min || n > max) return false;
+    *out = n;
+    return true;
+}
 
 static size_t split_pipes(char *line, char **cols, size_t max_cols) {
     if (!line || max_cols == 0) return 0;
@@ -119,7 +171,7 @@ static bool load_xref(SoaPackCtx *ctx) {
     if (!bytes) return false;
 
     char *data = (char *)bytes;
-    char *line = data;
+    char *line = skip_bom(data, fsize);
     while (*line) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
@@ -130,7 +182,10 @@ static bool load_xref(SoaPackCtx *ctx) {
             if (ncols > 0 && cols[0][0]) {
                 SoaXrefEntry e = {0};
                 e.part_name_str_id = soa_strpool_intern_cp1252(&ctx->strs, cols[0], cols[0]);
-                e.part_hash = soa_fnv1a64_ci(cols[0]);
+                char *part_key = normalize_db_key(cols[0]);
+                if (!part_key) { free(bytes); return false; }
+                e.part_hash = soa_fnv1a64_ci(part_key);
+                free(part_key);
                 for (int i = 0; i < 8; i++) {
                     e.rig_pox_asset_ids[i] = SOA_INVALID_ASSET_ID;
                 }
@@ -155,7 +210,7 @@ static bool load_xref(SoaPackCtx *ctx) {
                         }
                     }
                 }
-                soa_ctx_push_xref(ctx, &e, NULL);
+                if (e.part_name_str_id == UINT32_MAX || ctx->xrefs_count >= UINT16_MAX || !soa_ctx_push_xref(ctx, &e, NULL)) { free(bytes); return false; }
             }
         }
         if (!nl) break;
@@ -167,6 +222,7 @@ static bool load_xref(SoaPackCtx *ctx) {
 
 typedef struct {
     char *line_buf;
+    char *key;
     char *cols[96];
     size_t ncols;
 } DbRow;
@@ -191,7 +247,7 @@ static DbRow *parse_db_file(const char *abs_path, size_t *out_count) {
     }
 
     char *data = (char *)bytes;
-    char *line = data;
+    char *line = skip_bom(data, fsize);
     size_t count = 0;
     while (*line) {
         char *nl = strchr(line, '\n');
@@ -199,10 +255,18 @@ static DbRow *parse_db_file(const char *abs_path, size_t *out_count) {
         trim_cr_lf(line);
         if (line[0] && line[0] != '#') {
             rows[count].line_buf = strdup(line);
-            if (rows[count].line_buf) {
-                rows[count].ncols = split_pipes(rows[count].line_buf, rows[count].cols, 96);
-                count++;
+            if (!rows[count].line_buf) {
+                for (size_t i = 0; i < count; i++) { free(rows[i].key); free(rows[i].line_buf); }
+                free(rows); free(bytes); return NULL;
             }
+            rows[count].ncols = split_pipes(rows[count].line_buf, rows[count].cols, 96);
+            rows[count].key = normalize_db_key(rows[count].cols[0]);
+            if (!rows[count].key) {
+                free(rows[count].line_buf);
+                for (size_t i = 0; i < count; i++) { free(rows[i].key); free(rows[i].line_buf); }
+                free(rows); free(bytes); return NULL;
+            }
+            count++;
         }
         if (!nl) break;
         line = nl + 1;
@@ -225,13 +289,16 @@ static bool load_items(SoaPackCtx *ctx) {
 
     // We can pair them up
     bool *de_matched = calloc(de_count > 0 ? de_count : 1, sizeof(bool));
+    bool ok = en_rows && (!de_fe || de_rows) && de_matched;
+    if (!ok) goto cleanup;
 
+    size_t de_limit = de_rows ? de_count : 0;
     for (size_t i = 0; i < en_count; i++) {
         DbRow *en = &en_rows[i];
         if (en->ncols == 0 || !en->cols[0][0]) continue;
         DbRow *de = NULL;
-        for (size_t j = 0; j < de_count; j++) {
-            if (!de_matched[j] && strcasecmp(en->cols[0], de_rows[j].cols[0]) == 0) {
+        for (size_t j = 0; j < de_limit; j++) {
+            if (!de_matched[j] && strcmp(en->key, de_rows[j].key) == 0) {
                 de = &de_rows[j];
                 de_matched[j] = true;
                 break;
@@ -245,35 +312,35 @@ static bool load_items(SoaPackCtx *ctx) {
         for (int c = 0; c < 11; c++) {
             int idx = 1 + c;
             if ((size_t)idx < en->ncols && en->cols[idx][0]) {
-                item.dmg_min[c] = (int16_t)atoi(en->cols[idx]);
+                long n; if (!parse_item_number(en->cols[idx], INT16_MIN, INT16_MAX, &n)) { ok = false; goto cleanup; } item.dmg_min[c] = (int16_t)n;
             }
         }
         // dmg_max[0..10] cols 12..22
         for (int c = 0; c < 11; c++) {
             int idx = 12 + c;
             if ((size_t)idx < en->ncols && en->cols[idx][0]) {
-                item.dmg_max[c] = (int16_t)atoi(en->cols[idx]);
+                long n; if (!parse_item_number(en->cols[idx], INT16_MIN, INT16_MAX, &n)) { ok = false; goto cleanup; } item.dmg_max[c] = (int16_t)n;
             }
         }
         // res_inv[0..9] cols 23..32
         for (int c = 0; c < 10; c++) {
             int idx = 23 + c;
             if ((size_t)idx < en->ncols && en->cols[idx][0]) {
-                item.res_inv[c] = (int16_t)atoi(en->cols[idx]);
+                long n; if (!parse_item_number(en->cols[idx], INT16_MIN, INT16_MAX, &n)) { ok = false; goto cleanup; } item.res_inv[c] = (int16_t)n;
             }
         }
         // res_pct[0..9] cols 33..42
         for (int c = 0; c < 10; c++) {
             int idx = 33 + c;
             if ((size_t)idx < en->ncols && en->cols[idx][0]) {
-                item.res_pct[c] = (int16_t)atoi(en->cols[idx]);
+                long n; if (!parse_item_number(en->cols[idx], INT16_MIN, INT16_MAX, &n)) { ok = false; goto cleanup; } item.res_pct[c] = (int16_t)n;
             }
         }
         // stat_mods[0..16] cols 43..59
         for (int c = 0; c < 17; c++) {
             int idx = 43 + c;
             if ((size_t)idx < en->ncols && en->cols[idx][0]) {
-                item.stat_mods[c] = (int16_t)atoi(en->cols[idx]);
+                long n; if (!parse_item_number(en->cols[idx], INT16_MIN, INT16_MAX, &n)) { ok = false; goto cleanup; } item.stat_mods[c] = (int16_t)n;
             }
         }
 
@@ -288,8 +355,8 @@ static bool load_items(SoaPackCtx *ctx) {
         item.desc_str_id = soa_strpool_intern_cp1252(&ctx->strs, en_desc, de_desc);
 
         // value col 62, weight col 63, flags col 64
-        if (62 < en->ncols) item.value = (uint16_t)atoi(en->cols[62]);
-        if (63 < en->ncols) item.weight = (uint16_t)atoi(en->cols[63]);
+        if (62 < en->ncols && en->cols[62][0]) { long n; if (!parse_item_number(en->cols[62], 0, UINT16_MAX, &n)) { ok = false; goto cleanup; } item.value = (uint16_t)n; }
+        if (63 < en->ncols && en->cols[63][0]) { long n; if (!parse_item_number(en->cols[63], 0, UINT16_MAX, &n)) { ok = false; goto cleanup; } item.weight = (uint16_t)n; }
         if (64 < en->ncols && strcasecmp(en->cols[64], "true") == 0) item.flags |= 1u;
 
         // item_type col 65
@@ -314,10 +381,13 @@ static bool load_items(SoaPackCtx *ctx) {
         // part_xref_id col 70
         item.part_xref_id = 0xFFFFu;
         if (70 < en->ncols && en->cols[70][0]) {
-            uint64_t phash = soa_fnv1a64_ci(en->cols[70]);
+            char *part_key = normalize_db_key(en->cols[70]);
+            if (!part_key) { ok = false; goto cleanup; }
+            uint64_t phash = soa_fnv1a64_ci(part_key);
+            free(part_key);
             for (uint32_t x = 0; x < ctx->xrefs_count; x++) {
                 if (ctx->xrefs[x].part_hash == phash) {
-                    item.part_xref_id = (uint16_t)x;
+                    if (x >= UINT16_MAX) { ok = false; goto cleanup; } item.part_xref_id = (uint16_t)x;
                     break;
                 }
             }
@@ -329,59 +399,74 @@ static bool load_items(SoaPackCtx *ctx) {
         item.name_str_id = soa_strpool_intern_cp1252(&ctx->strs, en_name, de_name);
 
         // inv_h col 72, inv_w col 73
-        int ih = (72 < en->ncols) ? atoi(en->cols[72]) : 26;
-        int iw = (73 < en->ncols) ? atoi(en->cols[73]) : 18;
-        item.inv_h = (ih >= 26) ? (uint16_t)((ih + 25) / 26) : 1;
-        item.inv_w = (iw >= 18) ? (uint16_t)((iw + 17) / 18) : 1;
+        long ih = 26, iw = 18;
+        if ((72 < en->ncols && en->cols[72][0] && !parse_item_number(en->cols[72], LONG_MIN, LONG_MAX, &ih)) ||
+            (73 < en->ncols && en->cols[73][0] && !parse_item_number(en->cols[73], LONG_MIN, LONG_MAX, &iw))) { ok = false; goto cleanup; }
+        long h = ih >= 26 ? ih / 26 + (ih % 26 != 0) : 1;
+        long w = iw >= 18 ? iw / 18 + (iw % 18 != 0) : 1;
+        if (h > UINT16_MAX || w > UINT16_MAX) { ok = false; goto cleanup; }
+        item.inv_h = (uint16_t)h;
+        item.inv_w = (uint16_t)w;
 
         // Weapons cols 74..78
         if (74 < en->ncols && strcasecmp(en->cols[74], "true") == 0) item.two_handed = true;
-        if (75 < en->ncols) item.range = (int16_t)atoi(en->cols[75]);
-        if (76 < en->ncols) item.min_str = (int16_t)atoi(en->cols[76]);
-        if (77 < en->ncols) item.min_coord = (int16_t)atoi(en->cols[77]);
-        if (78 < en->ncols) item.max_restr = (int16_t)atoi(en->cols[78]);
+        if (75 < en->ncols && en->cols[75][0]) { long n; if (!parse_item_number(en->cols[75], 0, UINT16_MAX, &n)) { ok = false; goto cleanup; } item.range = (uint16_t)n; }
+        if (76 < en->ncols && en->cols[76][0]) { long n; if (!parse_item_number(en->cols[76], 0, UINT16_MAX, &n)) { ok = false; goto cleanup; } item.min_str = (uint16_t)n; }
+        if (77 < en->ncols && en->cols[77][0]) { long n; if (!parse_item_number(en->cols[77], 0, UINT16_MAX, &n)) { ok = false; goto cleanup; } item.min_coord = (uint16_t)n; }
+        if (78 < en->ncols && en->cols[78][0]) { long n; if (!parse_item_number(en->cols[78], 0, UINT16_MAX, &n)) { ok = false; goto cleanup; } item.max_restr = (uint16_t)n; }
 
         // Sounds cols 79, 80, 81
         item.snd_attack_id = (79 < en->ncols) ? resolve_audio_asset(ctx, en->cols[79]) : SOA_INVALID_ASSET_ID;
         item.snd_other_id  = (80 < en->ncols) ? resolve_audio_asset(ctx, en->cols[80]) : SOA_INVALID_ASSET_ID;
         item.snd_metal_id  = (81 < en->ncols) ? resolve_audio_asset(ctx, en->cols[81]) : SOA_INVALID_ASSET_ID;
 
+        if (ctx->items_count > UINT16_MAX) { ok = false; goto cleanup; }
         item.item_id = item.orig_item_id = (uint16_t)ctx->items_count;
-        item.key_hash = soa_fnv1a64_ci(key0);
+        item.key_hash = soa_fnv1a64_ci(en->key);
 
-        soa_ctx_push_item(ctx, &item, NULL);
+        if (item.name_str_id == UINT32_MAX || item.desc_str_id == UINT32_MAX || !soa_ctx_push_item(ctx, &item, NULL)) { ok = false; goto cleanup; }
     }
 
+cleanup:
     if (de_rows) {
         for (size_t j = 0; j < de_count; j++) {
+            free(de_rows[j].key);
             free(de_rows[j].line_buf);
         }
         free(de_rows);
     }
-    for (size_t i = 0; i < en_count; i++) {
-        free(en_rows[i].line_buf);
+    if (en_rows) {
+        for (size_t i = 0; i < en_count; i++) {
+            free(en_rows[i].key);
+            free(en_rows[i].line_buf);
+        }
+        free(en_rows);
     }
-    free(en_rows);
     free(de_matched);
-    return true;
+    return ok;
 }
 
 static bool load_titles(SoaPackCtx *ctx) {
     const SoaFileEntry *en_fe = soa_ctx_resolve_file(ctx, "artlib/resources/database/english/title.db");
     const SoaFileEntry *de_fe = soa_ctx_resolve_file(ctx, "artlib/resources/database/german/title.db");
+    if (!en_fe) en_fe = soa_ctx_resolve_file(ctx, "artlib/resources/database/english/titles.db");
+    if (!de_fe) de_fe = soa_ctx_resolve_file(ctx, "artlib/resources/database/german/titles.db");
     if (!en_fe) return true;
 
     size_t en_count = 0, de_count = 0;
     DbRow *en_rows = parse_db_file(en_fe->abs_path, &en_count);
     DbRow *de_rows = de_fe ? parse_db_file(de_fe->abs_path, &de_count) : NULL;
     bool *de_matched = calloc(de_count > 0 ? de_count : 1, sizeof(bool));
+    bool ok = en_rows && (!de_fe || de_rows) && de_matched;
+    if (!ok) goto cleanup;
 
+    size_t de_limit = de_rows ? de_count : 0;
     for (size_t i = 0; i < en_count; i++) {
         DbRow *en = &en_rows[i];
         if (en->ncols == 0 || !en->cols[0][0]) continue;
         DbRow *de = NULL;
-        for (size_t j = 0; j < de_count; j++) {
-            if (!de_matched[j] && strcasecmp(en->cols[0], de_rows[j].cols[0]) == 0) {
+        for (size_t j = 0; j < de_limit; j++) {
+            if (!de_matched[j] && strcmp(en->key, de_rows[j].key) == 0) {
                 de = &de_rows[j];
                 de_matched[j] = true;
                 break;
@@ -396,30 +481,34 @@ static bool load_titles(SoaPackCtx *ctx) {
         for (int c = 0; c < 17; c++) {
             int idx = 2 + c;
             if ((size_t)idx < en->ncols && en->cols[idx][0]) {
-                title.stat_mods[c] = (int16_t)atoi(en->cols[idx]);
+                long n; if (!parse_number(en->cols[idx], INT16_MIN, INT16_MAX, &n)) { ok = false; goto cleanup; } title.stat_mods[c] = (int16_t)n;
             }
         }
         const char *en_name = (19 < en->ncols && en->cols[19][0]) ? en->cols[19] : key0;
         const char *de_name = (de && 19 < de->ncols && de->cols[19][0]) ? de->cols[19] : en_name;
         title.name_str_id = soa_strpool_intern_cp1252(&ctx->strs, en_name, de_name);
+        if (ctx->titles_count > UINT16_MAX) { ok = false; goto cleanup; }
         title.title_id = title.orig_title_id = (uint16_t)ctx->titles_count;
-        title.key_hash = soa_fnv1a64_ci(key0);
+        title.key_hash = soa_fnv1a64_ci(en->key);
 
-        soa_ctx_push_title(ctx, &title, NULL);
+        if (title.name_str_id == UINT32_MAX || !soa_ctx_push_title(ctx, &title, NULL)) { ok = false; goto cleanup; }
     }
 
+cleanup:
     if (de_rows) {
-        for (size_t j = 0; j < de_count; j++) free(de_rows[j].line_buf);
+        for (size_t j = 0; j < de_count; j++) { free(de_rows[j].key); free(de_rows[j].line_buf); }
         free(de_rows);
     }
-    for (size_t i = 0; i < en_count; i++) free(en_rows[i].line_buf);
-    free(en_rows);
+    if (en_rows) {
+        for (size_t i = 0; i < en_count; i++) { free(en_rows[i].key); free(en_rows[i].line_buf); }
+        free(en_rows);
+    }
     free(de_matched);
-    return true;
+    return ok;
 }
 
 typedef struct IniKV {
-    char *sec_key;
+    char *section;
     char *key_only;
     char *val;
     bool matched;
@@ -431,6 +520,8 @@ static char *trim_ascii_inplace(char *s) {
     while (end > s && isspace((unsigned char)*(end - 1))) *--end = '\0';
     return s;
 }
+
+static void free_ini_kv(IniKV *arr, size_t cnt);
 
 static IniKV *parse_ini_kv_file(const SoaFileEntry *fe, size_t *out_count) {
     *out_count = 0;
@@ -444,7 +535,7 @@ static IniKV *parse_ini_kv_file(const SoaFileEntry *fe, size_t *out_count) {
     if (!arr) { free(bytes); return NULL; }
 
     char section[256] = "";
-    char *line = (char *)bytes;
+    char *line = skip_bom((char *)bytes, sz);
     while (line && *line) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
@@ -469,24 +560,21 @@ static IniKV *parse_ini_kv_file(const SoaFileEntry *fe, size_t *out_count) {
                 char *v = trim_ascii_inplace(eq + 1);
                 if (k[0]) {
                     if (cnt >= cap) {
+                        if (cap > SIZE_MAX / 2 / sizeof(IniKV)) goto ini_fail;
                         cap *= 2;
                         IniKV *narr = realloc(arr, cap * sizeof(IniKV));
-                        if (!narr) break;
+                        if (!narr) goto ini_fail;
                         arr = narr;
                     }
-                    size_t sl = strlen(section), kl = strlen(k);
-                    char *sk = malloc(sl + 1 + kl + 1);
-                    if (sl > 0) {
-                        memcpy(sk, section, sl);
-                        sk[sl] = ':';
-                        memcpy(sk + sl + 1, k, kl + 1);
-                    } else {
-                        memcpy(sk, k, kl + 1);
-                    }
-                    arr[cnt].sec_key = sk;
+                    arr[cnt].section = strdup(section);
                     arr[cnt].key_only = strdup(k);
                     arr[cnt].val = strdup(v);
+                    if (!arr[cnt].section || !arr[cnt].key_only || !arr[cnt].val) {
+                        free(arr[cnt].section); free(arr[cnt].key_only); free(arr[cnt].val);
+                        goto ini_fail;
+                    }
                     arr[cnt].matched = false;
+
                     cnt++;
                 }
             }
@@ -497,12 +585,14 @@ static IniKV *parse_ini_kv_file(const SoaFileEntry *fe, size_t *out_count) {
     free(bytes);
     *out_count = cnt;
     return arr;
+ini_fail:
+    free(bytes); free_ini_kv(arr, cnt); return NULL;
 }
 
 static void free_ini_kv(IniKV *arr, size_t cnt) {
     if (!arr) return;
     for (size_t i = 0; i < cnt; i++) {
-        free(arr[i].sec_key);
+        free(arr[i].section);
         free(arr[i].key_only);
         free(arr[i].val);
     }
@@ -516,12 +606,15 @@ static bool load_ini_symbols_and_quests(SoaPackCtx *ctx) {
     };
     for (int qf = 0; qf < 2; qf++) {
         size_t en_cnt = 0, de_cnt = 0;
-        IniKV *en_kv = parse_ini_kv_file(soa_ctx_resolve_file(ctx, q_pairs[qf][0]), &en_cnt);
-        IniKV *de_kv = parse_ini_kv_file(soa_ctx_resolve_file(ctx, q_pairs[qf][1]), &de_cnt);
+        const SoaFileEntry *en_fe = soa_ctx_resolve_file(ctx, q_pairs[qf][0]);
+        const SoaFileEntry *de_fe = soa_ctx_resolve_file(ctx, q_pairs[qf][1]);
+        IniKV *en_kv = parse_ini_kv_file(en_fe, &en_cnt);
+        IniKV *de_kv = parse_ini_kv_file(de_fe, &de_cnt);
+        if ((en_fe && !en_kv) || (de_fe && !de_kv)) { free_ini_kv(en_kv, en_cnt); free_ini_kv(de_kv, de_cnt); return false; }
         for (size_t i = 0; i < en_cnt; i++) {
             const char *de_val = en_kv[i].val;
             for (size_t j = 0; j < de_cnt; j++) {
-                if (!de_kv[j].matched && strcasecmp(en_kv[i].key_only, de_kv[j].key_only) == 0) {
+                if (!de_kv[j].matched && strcasecmp(en_kv[i].section, de_kv[j].section) == 0 && strcasecmp(en_kv[i].key_only, de_kv[j].key_only) == 0) {
                     de_kv[j].matched = true;
                     de_val = de_kv[j].val;
                     break;
@@ -532,7 +625,7 @@ static bool load_ini_symbols_and_quests(SoaPackCtx *ctx) {
             q.name_str_id = soa_strpool_intern_cp1252(&ctx->strs, en_kv[i].key_only, en_kv[i].key_only);
             q.desc_str_id = soa_strpool_intern_cp1252(&ctx->strs, en_kv[i].val, de_val);
             q.flags = (qf == 1) ? 1u : 0u;
-            soa_ctx_push_quest(ctx, &q, NULL);
+            if (q.name_str_id == UINT32_MAX || q.desc_str_id == UINT32_MAX || !soa_ctx_push_quest(ctx, &q, NULL)) { free_ini_kv(en_kv, en_cnt); free_ini_kv(de_kv, de_cnt); return false; }
         }
         for (size_t j = 0; j < de_cnt; j++) {
             if (!de_kv[j].matched) {
@@ -541,7 +634,7 @@ static bool load_ini_symbols_and_quests(SoaPackCtx *ctx) {
                 q.name_str_id = soa_strpool_intern_cp1252(&ctx->strs, de_kv[j].key_only, de_kv[j].key_only);
                 q.desc_str_id = soa_strpool_intern_cp1252(&ctx->strs, de_kv[j].val, de_kv[j].val);
                 q.flags = (qf == 1) ? 1u : 0u;
-                soa_ctx_push_quest(ctx, &q, NULL);
+                if (q.name_str_id == UINT32_MAX || q.desc_str_id == UINT32_MAX || !soa_ctx_push_quest(ctx, &q, NULL)) { free_ini_kv(en_kv, en_cnt); free_ini_kv(de_kv, de_cnt); return false; }
             }
         }
         free_ini_kv(en_kv, en_cnt);
@@ -555,39 +648,48 @@ static bool load_ini_symbols_and_quests(SoaPackCtx *ctx) {
     };
     for (size_t p = 0; p < 3; p++) {
         size_t en_cnt = 0, de_cnt = 0;
-        IniKV *en_kv = parse_ini_kv_file(soa_ctx_resolve_file(ctx, ini_pairs[p][0]), &en_cnt);
-        IniKV *de_kv = parse_ini_kv_file(soa_ctx_resolve_file(ctx, ini_pairs[p][1]), &de_cnt);
+        const SoaFileEntry *en_fe = soa_ctx_resolve_file(ctx, ini_pairs[p][0]);
+        const SoaFileEntry *de_fe = soa_ctx_resolve_file(ctx, ini_pairs[p][1]);
+        IniKV *en_kv = parse_ini_kv_file(en_fe, &en_cnt);
+        IniKV *de_kv = parse_ini_kv_file(de_fe, &de_cnt);
+        if ((en_fe && !en_kv) || (de_fe && !de_kv)) { free_ini_kv(en_kv, en_cnt); free_ini_kv(de_kv, de_cnt); return false; }
         for (size_t i = 0; i < en_cnt; i++) {
             const char *de_val = en_kv[i].val;
             for (size_t j = 0; j < de_cnt; j++) {
-                if (!de_kv[j].matched && strcasecmp(en_kv[i].sec_key, de_kv[j].sec_key) == 0) {
+                if (!de_kv[j].matched && strcasecmp(en_kv[i].section, de_kv[j].section) == 0 && strcasecmp(en_kv[i].key_only, de_kv[j].key_only) == 0) {
                     de_kv[j].matched = true;
                     de_val = de_kv[j].val;
                     break;
                 }
             }
-            size_t plen = strlen(ini_pairs[p][2]), klen = strlen(en_kv[i].sec_key);
-            char *hkey = malloc(plen + klen + 1);
+            size_t plen = strlen(ini_pairs[p][2]), slen = strlen(en_kv[i].section), klen = strlen(en_kv[i].key_only);
+            char *hkey = malloc(plen + slen + klen + 2);
+            if (!hkey) { free_ini_kv(en_kv, en_cnt); free_ini_kv(de_kv, de_cnt); return false; }
             memcpy(hkey, ini_pairs[p][2], plen);
-            memcpy(hkey + plen, en_kv[i].sec_key, klen + 1);
+            memcpy(hkey + plen, en_kv[i].section, slen);
+            if (slen) hkey[plen + slen++] = ':';
+            memcpy(hkey + plen + slen, en_kv[i].key_only, klen + 1);
             SoaPakSymbolEntry sym = {0};
             sym.symbol_id = ctx->symbols_count;
             sym.name_str_id = soa_strpool_intern_cp1252(&ctx->strs, en_kv[i].val, de_val);
             sym.hash = soa_fnv1a64_ci(hkey);
-            soa_ctx_push_symbol(ctx, &sym, NULL);
+            if (sym.name_str_id == UINT32_MAX || !soa_ctx_push_symbol(ctx, &sym, NULL)) { free(hkey); free_ini_kv(en_kv, en_cnt); free_ini_kv(de_kv, de_cnt); return false; }
             free(hkey);
         }
         for (size_t j = 0; j < de_cnt; j++) {
             if (!de_kv[j].matched) {
-                size_t plen = strlen(ini_pairs[p][2]), klen = strlen(de_kv[j].sec_key);
-                char *hkey = malloc(plen + klen + 1);
+                size_t plen = strlen(ini_pairs[p][2]), slen = strlen(de_kv[j].section), klen = strlen(de_kv[j].key_only);
+                char *hkey = malloc(plen + slen + klen + 2);
+                if (!hkey) { free_ini_kv(en_kv, en_cnt); free_ini_kv(de_kv, de_cnt); return false; }
                 memcpy(hkey, ini_pairs[p][2], plen);
-                memcpy(hkey + plen, de_kv[j].sec_key, klen + 1);
+                memcpy(hkey + plen, de_kv[j].section, slen);
+                if (slen) hkey[plen + slen++] = ':';
+                memcpy(hkey + plen + slen, de_kv[j].key_only, klen + 1);
                 SoaPakSymbolEntry sym = {0};
                 sym.symbol_id = ctx->symbols_count;
                 sym.name_str_id = soa_strpool_intern_cp1252(&ctx->strs, de_kv[j].val, de_kv[j].val);
                 sym.hash = soa_fnv1a64_ci(hkey);
-                soa_ctx_push_symbol(ctx, &sym, NULL);
+                if (sym.name_str_id == UINT32_MAX || !soa_ctx_push_symbol(ctx, &sym, NULL)) { free(hkey); free_ini_kv(en_kv, en_cnt); free_ini_kv(de_kv, de_cnt); return false; }
                 free(hkey);
             }
         }
@@ -661,9 +763,14 @@ static bool pack_interface_assets(SoaPackCtx *ctx) {
         size_t fsize = 0;
         uint8_t *bytes = soa_read_file_bytes(fe->abs_path, &fsize);
         if (bytes) {
+            if (fsize > UINT32_MAX) { free(bytes); free(paths); return false; }
             uint32_t asset_id = 0;
-            soa_ctx_add_asset(ctx, fe->rel_norm, SOA_ASSET_FONT_BMP, 0, 16, bytes, (uint32_t)fsize, &asset_id);
+            bool added = soa_ctx_add_asset(ctx, fe->rel_norm, SOA_ASSET_FONT_BMP, 0, 16, bytes, (uint32_t)fsize, &asset_id);
             free(bytes);
+            if (!added) { free(paths); return false; }
+        } else {
+            free(paths);
+            return false;
         }
     }
 

@@ -24,7 +24,7 @@ SOURCE_DATE_EPOCH defaults to the HEAD commit timestamp, or 0 without git.
 Source changes must be committed before creating a source release.
 HELP
 }
-ver= arch= engine= packer= setup_gui= out=build-release no_run=0 with_source=0 source_only=0
+ver='' arch='' engine='' packer='' setup_gui='' out=build-release no_run=0 with_source=0 source_only=0
 while [ "$#" -gt 0 ]; do
     case $1 in
         --version|--arch|--engine|--packer|--setup-gui|--out)
@@ -54,10 +54,19 @@ if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
 fi
 case $SOURCE_DATE_EPOCH in ''|*[!0-9]*) die 'SOURCE_DATE_EPOCH must be an unsigned integer' ;; esac
 export SOURCE_DATE_EPOCH
-mkdir -p "$out" "$TMPDIR"
-out=$(CDPATH='' cd -- "$out" && pwd -P)
+mkdir -p "$TMPDIR"
+out_parent=$(dirname -- "$out")
+out_name=$(basename -- "$out")
+mkdir -p "$out_parent"
+out_parent=$(CDPATH='' cd -- "$out_parent" && pwd -P)
+out="$out_parent/$out_name"
+[ ! -L "$out" ] || die 'output must not be a symlink'
+if [ -e "$out" ]; then
+    [ -d "$out" ] && [ -z "$(find "$out" -mindepth 1 -maxdepth 1 -print -quit)" ] || die 'output directory must be empty'
+fi
+publish_stage=$(mktemp -d "$out_parent/.avalon-release.XXXXXX")
 work=$(mktemp -d "$TMPDIR/avalon-release.XXXXXX")
-cleanup() { rm -rf "$work"; }
+cleanup() { rm -rf "$work"; [ -z "$publish_stage" ] || rm -rf "$publish_stage"; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -110,11 +119,11 @@ if [ "$source_only" -eq 0 ]; then
     done
     if [ "$arch" = "$host" ]; then
         gui_version=$("$setup_gui" --version) || die 'setup GUI --version failed'
-        printf '%s\n' "$gui_version" | grep -Fq "avalon-setup-gui v$ver" || die 'setup GUI version mismatch'
+        [ "$gui_version" = "avalon-setup-gui v$ver" ] || die 'setup GUI version mismatch'
     else
-        grep -aFq "avalon-setup-gui v$ver" "$setup_gui" || die 'setup GUI version string missing or mismatched'
+        strings -a "$setup_gui" | grep -Fxq "avalon-setup-gui v$ver" || die 'setup GUI version string missing or mismatched'
     fi
-    strip_tool=strip
+    strip_tool='strip'
     if [ "$arch" = aarch64 ] && [ "$host" != aarch64 ]; then
         strip_tool=aarch64-linux-gnu-strip
     elif [ "$arch" = x86_64 ] && [ "$host" != x86_64 ]; then
@@ -173,14 +182,16 @@ if [ "$with_source" -eq 1 ]; then
     printf '%s\n' "$srcpkg.tar.gz" >> "$work/artifacts"
 fi
 
-# Publish only audited outputs, and checksum only artifacts from this invocation.
+# Prepare the complete release on the destination filesystem before publication.
 while IFS= read -r artifact; do
-    install -m 644 "$work/$artifact" "$out/$artifact"
-    case $artifact in *.run|avalon-setup-wizard-*) chmod 755 "$out/$artifact" ;; esac
+    install -m 644 "$work/$artifact" "$publish_stage/$artifact"
+    case $artifact in *.run|avalon-setup-wizard-*) chmod 755 "$publish_stage/$artifact" ;; esac
 done < "$work/artifacts"
 sums_name="avalon-native-port-$ver-SHA256SUMS-$arch.txt"
 while IFS= read -r artifact; do
-    (cd "$out" && sha256sum "$artifact")
-done < "$work/artifacts" > "$work/$sums_name"
-install -m 644 "$work/$sums_name" "$out/$sums_name"
+    (cd "$publish_stage" && sha256sum "$artifact")
+done < "$work/artifacts" > "$publish_stage/$sums_name"
+chmod 755 "$publish_stage"
+mv -T -- "$publish_stage" "$out" || die 'could not publish release directory'
+publish_stage=
 cat "$out/$sums_name"

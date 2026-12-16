@@ -7,6 +7,8 @@
 #include <stdbool.h>
 #include <strings.h>
 #include <limits.h>
+#include <math.h>
+#include <errno.h>
 
 static uint16_t rd_u16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -172,7 +174,21 @@ static uint32_t resolve_layer_id(const SoaPackCtx *ctx, const char *res_root, co
     return SOA_INVALID_ASSET_ID;
 }
 
-static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs[SOA_POX_ACTION_COUNT][SOA_POX_DIR_COUNT], const char *ini, size_t ini_len, const char *pox_rel_norm, char *naked_dir_out, size_t naked_dir_out_sz) {
+static bool parse_long_range(const char *s, long min, long max, long *out) {
+    char *end;
+    errno = 0;
+    long n = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || *end || n < min || n > max) return false;
+    *out = n;
+    return true;
+}
+
+static int cmp_u32(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static bool parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs[SOA_POX_ACTION_COUNT][SOA_POX_DIR_COUNT], const char *ini, size_t ini_len, const char *pox_rel_norm, char *naked_dir_out, size_t naked_dir_out_sz) {
     char res_root[512] = "";
     if (strncmp(pox_rel_norm, "artlib/", 7) == 0) {
         const char *end_root = strchr(pox_rel_norm + 7, '/');
@@ -187,20 +203,65 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
     }
     char current_section[128] = "";
     int current_act = -1;
-    int current_act_mpf = 0;
     int current_act_amult = 1;
-    int current_act_trig = 0;
     int current_sec_mult = 1;
     bool saw_depth_anchors = false;
+    char line_stack[512];
+    char *line = line_stack;
+    size_t line_capacity = sizeof(line_stack);
+    uint16_t nums_stack[256];
+    uint16_t *nums = nums_stack;
 
-    const char *p = ini;
     const char *end = ini + ini_len;
+    if (ini_len >= 3 && memcmp(ini, "\xef\xbb\xbf", 3) == 0) ini += 3;
+    const char *p = ini;
+
+    /* Resolve the shared layer directory before processing any layer keys. */
+    bool in_layers = false;
+    for (const char *q = ini; q < end;) {
+        const char *e = memchr(q, '\n', (size_t)(end - q));
+        size_t n = e ? (size_t)(e - q) : (size_t)(end - q);
+        if (n >= line_capacity) {
+            if (n == SIZE_MAX) goto fail;
+            char *allocated = malloc(n + 1);
+            if (!allocated) goto fail;
+            if (line != line_stack) free(line);
+            line = allocated;
+            line_capacity = n + 1;
+        }
+        memcpy(line, q, n); line[n] = '\0'; str_trim(line);
+        q = e ? e + 1 : end;
+        if (line[0] == '[') {
+            size_t len = strlen(line);
+            in_layers = false;
+            if (len >= 2 && line[len - 1] == ']') {
+                line[len - 1] = '\0';
+                str_trim(line + 1);
+                in_layers = strcasecmp(line + 1, "layers") == 0;
+            }
+            continue;
+        }
+        char *eq = strchr(line, '=');
+        if (!in_layers || !eq) continue;
+        *eq++ = '\0'; str_trim(line); str_trim(eq);
+        if (strcasecmp(line, "naked") != 0) continue;
+        safe_cstr(naked_dir_out, naked_dir_out_sz, eq);
+        for (size_t i = 0; naked_dir_out[i]; ++i) if (naked_dir_out[i] == '\\') naked_dir_out[i] = '/';
+        char *slash = strrchr(naked_dir_out, '/');
+        if (slash) *slash = '\0'; else naked_dir_out[0] = '\0';
+    }
 
     while (p < end) {
         const char *line_end = memchr(p, '\n', (size_t)(end - p));
         size_t line_len = line_end ? (size_t)(line_end - p) : (size_t)(end - p);
-        char line[1024];
-        if (line_len >= sizeof(line)) line_len = sizeof(line) - 1;
+        if (line_len >= line_capacity) {
+            if (line_len == SIZE_MAX) goto fail;
+            char *allocated = malloc(line_len + 1);
+            if (!allocated) goto fail;
+            if (line != line_stack) free(line);
+            line = allocated;
+            line_capacity = line_len + 1;
+        }
         memcpy(line, p, line_len);
         line[line_len] = '\0';
         if (line_len > 0 && line[line_len - 1] == '\r') line[line_len - 1] = '\0';
@@ -233,9 +294,7 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
             str_tolower(sec_low);
             if (strncmp(sec_low, "action ", 7) == 0) {
                 current_act = parse_action_name(sec + 7);
-                current_act_mpf = 0;
                 current_act_amult = 1;
-                current_act_trig = 0;
             }
             continue;
         }
@@ -244,9 +303,8 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
         if (!eq) continue;
         *eq = '\0';
         char key[256];
-        char val[512];
+        char *val = eq + 1;
         safe_cstr(key, sizeof(key), line);
-        safe_cstr(val, sizeof(val), eq + 1);
         str_trim(key);
         str_trim(val);
 
@@ -269,15 +327,25 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                 else if (strcmp(val_low, "simple") == 0) hdr->shadow_mode = 1;
                 else hdr->shadow_mode = 0;
             } else if (strcasecmp(key, "imagewidth") == 0) {
-                hdr->image_width = (uint16_t)atoi(val);
+                long n;
+                if (!parse_long_range(val, 0, UINT16_MAX, &n)) goto fail;
+                hdr->image_width = (uint16_t)n;
             } else if (strcasecmp(key, "imageheight") == 0) {
-                hdr->image_height = (uint16_t)atoi(val);
+                long n;
+                if (!parse_long_range(val, 0, UINT16_MAX, &n)) goto fail;
+                hdr->image_height = (uint16_t)n;
             } else if (strcasecmp(key, "collisionradius") == 0) {
-                hdr->collision_radius = (uint16_t)atoi(val);
+                long n;
+                if (!parse_long_range(val, 0, UINT16_MAX, &n)) goto fail;
+                hdr->collision_radius = (uint16_t)n;
             } else if (strcasecmp(key, "collisionoffset") == 0) {
-                hdr->collision_offset = (int16_t)atoi(val);
+                long n;
+                if (!parse_long_range(val, INT16_MIN, INT16_MAX, &n)) goto fail;
+                hdr->collision_offset = (int16_t)n;
             } else if (strcasecmp(key, "collisionheight") == 0) {
-                hdr->collision_height = (uint16_t)atoi(val);
+                long n;
+                if (!parse_long_range(val, INT16_MIN, UINT16_MAX, &n)) goto fail;
+                hdr->collision_height = (uint16_t)(n < 0 ? 0 : n);
             } else if (hdr->kind == SOA_POX_ST && strcasecmp(key, "depthanchors") == 0 && hdr->collision_height == 0) {
                 uint16_t m = mean_pos_csv(val);
                 if (m > 0) {
@@ -285,7 +353,12 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                     saw_depth_anchors = true;
                 }
             } else if (strcasecmp(key, "framemultiplier") == 0) {
-                // global frame multiplier
+                if (val[0] == '-') goto fail;
+                char *tail;
+                errno = 0;
+                unsigned long n = strtoul(val, &tail, 10);
+                if (errno == ERANGE || tail == val || *tail || n > UINT16_MAX) goto fail;
+                hdr->frame_multiplier = (uint16_t)n;
             } else if (strcasecmp(key, "gameimageframe") == 0) {
                 // ignored
             } else if (strcasecmp(key, "layeredframestoback") == 0) {
@@ -321,15 +394,19 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
             str_tolower(key_low);
 
             if (strcmp(key_low, "movementperframe") == 0) {
-                current_act_mpf = atoi(val);
-                if (current_act == SOA_ACT_WALK) hdr->speed_q8 = (uint32_t)(current_act_mpf * 256);
-                if (current_act == SOA_ACT_RUN) hdr->run_speed_q8 = (uint32_t)(current_act_mpf * 256);
+                char *tail; double mpf = strtod(val, &tail);
+                if ((*val && tail == val) || *tail || !isfinite(mpf) || mpf * 256.0 > UINT32_MAX) goto fail;
+                if (mpf <= 0) mpf = 0;
+                if (current_act == SOA_ACT_WALK) hdr->speed_q8 = (uint32_t)(mpf * 256.0);
+                if (current_act == SOA_ACT_RUN) hdr->run_speed_q8 = (uint32_t)(mpf * 256.0);
             } else if (strcmp(key_low, "framemultiplier") == 0) {
-                current_act_amult = atoi(val);
-                if (current_act_amult < 1) current_act_amult = 1;
+                char *tail; long mult = strtol(val, &tail, 10);
+                if (tail == val || *tail || mult < 1) goto fail;
+                current_act_amult = mult >= 256 ? 255 : (int)mult;
                 current_sec_mult = current_act_amult;
             } else if (strcmp(key_low, "triggerframe") == 0) {
-                current_act_trig = atoi(val);
+                long current_act_trig;
+                if (!parse_long_range(val, 0, UINT8_MAX, &current_act_trig)) goto fail;
                 if (current_act == SOA_ACT_ATTACK1) hdr->trigger_attack = (uint8_t)current_act_trig;
                 else if (current_act == SOA_ACT_BOWATTACK) hdr->trigger_bow = (uint8_t)current_act_trig;
                 else if (current_act == SOA_ACT_CAST) hdr->trigger_cast = (uint8_t)current_act_trig;
@@ -337,21 +414,22 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                 int dir = parse_dir_name(key);
                 bool apply_all = (strcasecmp(key, "frames") == 0);
                 if (dir >= 0 || apply_all) {
-                    uint16_t nums[256];
-                    int count = 0;
-                    char vbuf[1024];
-                    snprintf(vbuf, sizeof(vbuf), "%s", val);
-                    char *tok = strtok(vbuf, ",");
+                    if (line_len >= sizeof(nums_stack) / sizeof(nums_stack[0])) {
+                        if (line_len >= SIZE_MAX / sizeof(*nums)) goto fail;
+                        nums = malloc((line_len + 1) * sizeof(*nums));
+                        if (!nums) goto fail;
+                    }
+                    size_t count = 0;
+                    char *tok = strtok(val, ",");
                     char last_tok[64] = "";
                     while (tok) {
                         str_trim(tok);
                         if (tok[0] != '\0') {
                             snprintf(last_tok, sizeof(last_tok), "%s", tok);
                             if (isdigit((unsigned char)tok[0]) || (tok[0] == '-' && isdigit((unsigned char)tok[1]))) {
-                                int n = atoi(tok);
-                                if (count < 256) {
-                                    nums[count++] = (uint16_t)(n > 0 ? n - 1 : 0);
-                                }
+                                long n;
+                                if (!parse_long_range(tok, 1, 65536, &n)) goto fail;
+                                nums[count++] = (uint16_t)(n - 1);
                             }
                         }
                         tok = strtok(NULL, ",");
@@ -365,13 +443,13 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                     else if (strcmp(lt_low, "random") == 0) tag = 2;
 
                     uint16_t first0 = count > 0 ? nums[0] : 0;
-                    uint16_t cnt = (uint16_t)count;
+                    uint16_t cnt = count <= UINT16_MAX ? (uint16_t)count : 0;
 
                     // Check ping pong
                     bool is_pingpong = false;
                     if (count >= 4) {
                         bool mirror = true;
-                        for (int i = 0; i < count / 2; ++i) {
+                        for (size_t i = 0; i < count / 2; ++i) {
                             if (nums[i] != nums[count - 1 - i]) {
                                 mirror = false;
                                 break;
@@ -381,7 +459,26 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                     }
                     if (is_pingpong) {
                         tag |= 0x04;
-                        cnt = (uint16_t)(count / 2);
+                        cnt = (uint16_t)((count + 1) / 2);
+                    }
+                    /* The packed representation stores a contiguous range. */
+                    if (count > 0) {
+                        size_t up = is_pingpong ? (count + 1) / 2 : count;
+                        int step = up > 1 && nums[1] < nums[0] ? -1 : 1;
+                        bool contiguous = true;
+                        uint16_t min_f = nums[0], max_f = nums[0];
+                        for (size_t i = 0; i < count; ++i) {
+                            if (nums[i] < min_f) min_f = nums[i];
+                            if (nums[i] > max_f) max_f = nums[i];
+                            if (i > 0 && i < up && (int)nums[i] != (int64_t)nums[0] + step * (int64_t)i)
+                                contiguous = false;
+                        }
+                        if (!contiguous || up > UINT16_MAX) {
+                            if ((uint32_t)(max_f - min_f) + 1u > UINT16_MAX) goto fail;
+                            first0 = min_f;
+                            cnt = (uint16_t)((unsigned)max_f - min_f + 1);
+                            tag &= (uint8_t)~0x04u;
+                        } else if (step < 0) first0 = nums[up - 1];
                     }
 
                     SoaPoxAnimSeq seq = {
@@ -399,9 +496,12 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                     } else if (dir >= 0) {
                         seqs[current_act][dir] = seq;
                     }
+                    if (nums != nums_stack) free(nums);
+                    nums = nums_stack;
                 }
             }
         } else if (strcmp(sec_low, "layers") == 0) {
+            for (char *v = val; *v; ++v) if (*v == '\\') *v = '/';
             char key_low[256];
             snprintf(key_low, sizeof(key_low), "%s", key);
             str_tolower(key_low);
@@ -421,6 +521,7 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                 }
             } else if (strcmp(key_low, "head") == 0) {
                 hdr->head_asset_id = resolve_layer_id(ctx, res_root, naked_dir_out, val);
+                hdr->layer_equip_asset_ids[10] = hdr->head_asset_id;
             } else {
                 int slot = -1;
                 if (strcmp(key_low, "leg1") == 0) slot = 0;
@@ -433,7 +534,6 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
                 else if (strcmp(key_low, "chest3") == 0) slot = 7;
                 else if (strcmp(key_low, "gauntlet") == 0) slot = 8;
                 else if (strcmp(key_low, "outer") == 0) slot = 9;
-                else if (strcmp(key_low, "head") == 0) slot = 10;
                 else if (strcmp(key_low, "helmet") == 0) slot = 11;
                 else if (strcmp(key_low, "weapon") == 0) slot = 12;
                 else if (strcmp(key_low, "shield") == 0) slot = 13;
@@ -455,6 +555,12 @@ static void parse_pox_ini(SoaPackCtx *ctx, SoaPoxHeader *hdr, SoaPoxAnimSeq seqs
             }
         }
     }
+    if (line != line_stack) free(line);
+    return true;
+fail:
+    if (nums != nums_stack) free(nums);
+    if (line != line_stack) free(line);
+    return false;
 }
 
 static uint8_t parse_pox_kind_code(const uint8_t magic8[8]) {
@@ -485,12 +591,12 @@ static int cmp_str_ptr(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
-static void pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
+static bool pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
     size_t fsize = 0;
     uint8_t *bytes = soa_read_file_bytes(fe->abs_path, &fsize);
     if (!bytes || fsize < 8 || memcmp(bytes, "POXA", 4) != 0) {
         free(bytes);
-        return;
+        return false;
     }
 
     SoaPoxHeader hdr;
@@ -515,48 +621,84 @@ static void pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
 
     if (is_alc) {
         ini_len = fsize - 8;
-        parse_pox_ini(ctx, &hdr, seqs, (const char *)(bytes + 8), ini_len, fe->rel_norm, naked_dir, sizeof(naked_dir));
+        if (!parse_pox_ini(ctx, &hdr, seqs, (const char *)(bytes + 8), ini_len, fe->rel_norm, naked_dir, sizeof(naked_dir))) { free(bytes); return false; }
         pic_cnt = 0;
     } else {
         if (fsize < 16) {
             free(bytes);
-            return;
+            return false;
         }
         ini_len = (size_t)rd_u32(bytes + 8);
         if (ini_len > fsize - 12) {
             free(bytes);
-            return;
+            return false;
         }
-        parse_pox_ini(ctx, &hdr, seqs, (const char *)(bytes + 12), ini_len, fe->rel_norm, naked_dir, sizeof(naked_dir));
-        if (fsize - 12 - ini_len >= 10 && bytes[12 + ini_len] == 'B' && bytes[12 + ini_len + 1] == 'B') {
+        if (!parse_pox_ini(ctx, &hdr, seqs, (const char *)(bytes + 12), ini_len, fe->rel_norm, naked_dir, sizeof(naked_dir))) { free(bytes); return false; }
+        if (fsize - 12 - ini_len >= 2 && bytes[12 + ini_len] == 'B' && bytes[12 + ini_len + 1] == 'B') {
+            if (fsize - 12 - ini_len < 10) { free(bytes); return false; }
             uint32_t raw_pics = rd_u32(bytes + 12 + ini_len + 2);
             size_t cand_hdr = 12 + ini_len + 10;
             if ((size_t)raw_pics <= 65535u && (size_t)raw_pics <= (fsize - cand_hdr) / 32u) {
                 pic_cnt = (size_t)raw_pics;
                 hdr_base = cand_hdr;
                 rle_base = hdr_base + pic_cnt * 32;
-            }
+            } else { free(bytes); return false; }
         }
     }
 
     SoaPackBuf out;
     soa_buf_init(&out);
+    uint32_t *offsets = NULL;
+    size_t offset_count = 0;
+
+    if (!is_alc && hdr.kind != SOA_POX_CC) {
+        for (size_t a = 0; a < SOA_POX_ACTION_COUNT; ++a) {
+            for (size_t d = 0; d < SOA_POX_DIR_COUNT; ++d) {
+                SoaPoxAnimSeq *seq = &seqs[a][d];
+                if (seq->frame_count && (size_t)seq->start_idx + seq->frame_count > pic_cnt) {
+                    if (hdr.kind == SOA_POX_LL) {
+                        if ((size_t)seq->start_idx >= pic_cnt) {
+                            seq->start_idx = 0;
+                            seq->frame_count = 0;
+                        } else {
+                            seq->frame_count = (uint16_t)(pic_cnt - seq->start_idx);
+                        }
+                    } else {
+                        goto fail;
+                    }
+                }
+            }
+        }
+    }
 
     if (pic_cnt > 0) hdr.flags |= 1u;
     hdr.action_lut_off = (uint32_t)sizeof(SoaPoxHeader);
     hdr.frames_off = hdr.action_lut_off + (uint32_t)(SOA_POX_ACTION_COUNT * SOA_POX_DIR_COUNT * sizeof(SoaPoxAnimSeq));
     hdr.frame_count = (uint16_t)pic_cnt;
 
-    soa_buf_append(&out, &hdr, sizeof(SoaPoxHeader));
-    soa_buf_append(&out, seqs, sizeof(seqs));
+    if (!soa_buf_append(&out, &hdr, sizeof(SoaPoxHeader)) ||
+        !soa_buf_append(&out, seqs, sizeof(seqs))) goto fail;
 
     size_t frames_placeholder_off = out.size;
     if (pic_cnt > 0) {
-        soa_buf_append_zero(&out, pic_cnt * sizeof(SoaPoxFrameHeader));
+        if (!soa_buf_append_zero(&out, pic_cnt * sizeof(SoaPoxFrameHeader))) goto fail;
     }
 
     if (pic_cnt > 0 && hdr_base + pic_cnt * 32 <= fsize && rle_base <= fsize) {
         uint32_t base_ptr = rd_u32(bytes + hdr_base + 28);
+        offsets = malloc(pic_cnt * sizeof(*offsets));
+        if (!offsets) goto fail;
+        for (size_t i = 0; i < pic_cnt; ++i) {
+            uint32_t w = rd_u32(bytes + hdr_base + i * 32 + 8);
+            uint32_t h = rd_u32(bytes + hdr_base + i * 32 + 12);
+            uint32_t ptr = rd_u32(bytes + hdr_base + i * 32 + 28);
+            if ((w && h) || ptr) offsets[offset_count++] = ptr;
+        }
+        qsort(offsets, offset_count, sizeof(*offsets), cmp_u32);
+        size_t unique = 0;
+        for (size_t i = 0; i < offset_count; ++i)
+            if (unique == 0 || offsets[i] != offsets[unique - 1]) offsets[unique++] = offsets[i];
+        offset_count = unique;
         for (size_t fi = 0; fi < pic_cnt; ++fi) {
             size_t entry_off = hdr_base + fi * 32;
             uint32_t w = rd_u32(bytes + entry_off + 8);
@@ -566,10 +708,12 @@ static void pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
             uint32_t fmt = rd_u32(bytes + entry_off + 24);
             uint32_t dataptr = rd_u32(bytes + entry_off + 28);
 
+            if (((w && h) || dataptr) && (dataptr < base_ptr || (size_t)(dataptr - base_ptr) >= fsize - rle_base)) goto fail;
+
             SoaPoxFrameHeader fh;
             memset(&fh, 0, sizeof(fh));
 
-            if (w == 0 || h == 0 || w > 2048 || h > 2048 || dataptr < base_ptr) {
+            if (w == 0 || h == 0 || w > 2048 || h > 2048 || dataptr < base_ptr || adjx < INT16_MIN || adjx > INT16_MAX || adjy < INT16_MIN || adjy > INT16_MAX) {
                 memcpy(out.data + frames_placeholder_off + fi * sizeof(SoaPoxFrameHeader), &fh, sizeof(SoaPoxFrameHeader));
                 continue;
             }
@@ -580,6 +724,7 @@ static void pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
             fh.adj_y = (int16_t)adjy;
 
             SoaScanlineEntry *slut = malloc(h * sizeof(SoaScanlineEntry));
+            if (!slut) goto fail;
             for (size_t yy = 0; yy < h; ++yy) {
                 slut[yy].rle_byte_off = SOA_EMPTY_SCANLINE;
                 slut[yy].start_x = 0;
@@ -590,29 +735,40 @@ static void pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
             soa_buf_init(&frle);
 
             size_t pos = (size_t)(dataptr - base_ptr);
-            int32_t x = 0;
-            int32_t y = 0;
+            size_t limit = fsize - rle_base;
+            size_t lo = 0, hi = offset_count;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (offsets[mid] <= dataptr) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < offset_count && offsets[lo] >= base_ptr &&
+                (size_t)(offsets[lo] - base_ptr) < limit)
+                limit = (size_t)(offsets[lo] - base_ptr);
+            int64_t x = 0;
+            int64_t y = 0;
             bool terminated = false;
 
-            while (rle_base + pos < fsize) {
+            while (pos < limit) {
                 uint8_t op = bytes[rle_base + pos];
                 pos += 1;
                 if (op == 1) {
-                    if (pos > fsize - rle_base || fsize - rle_base - pos < 4u) break;
+                    if (limit - pos < 4u) break;
                     uint32_t cnt = rd_u32(bytes + rle_base + pos);
                     pos += 4;
-                    if ((size_t)cnt > (fsize - rle_base - pos) / 2u) break;
+                    if ((size_t)cnt > (limit - pos) / 2u) break;
 
                     if (y >= 0 && (uint32_t)y < h && slut[y].rle_byte_off == SOA_EMPTY_SCANLINE) {
+                        if (x < INT16_MIN || x > INT16_MAX || frle.size > UINT32_MAX) break;
                         slut[y].rle_byte_off = (uint32_t)frle.size;
                         slut[y].start_x = (int16_t)x;
                     }
 
                     uint8_t op1 = 1;
-                    soa_buf_append(&frle, &op1, 1);
+                    if (!soa_buf_append(&frle, &op1, 1)) goto frame_fail;
                     uint8_t cnt_buf[4];
                     wr_u32(cnt_buf, cnt);
-                    soa_buf_append(&frle, cnt_buf, 4);
+                    if (!soa_buf_append(&frle, cnt_buf, 4)) goto frame_fail;
 
                     for (uint32_t c = 0; c < cnt; ++c) {
                         uint16_t pval = rd_u16(bytes + rle_base + pos);
@@ -627,73 +783,84 @@ static void pack_one_pox(SoaPackCtx *ctx, const SoaFileEntry *fe, bool is_alc) {
                         }
                         uint8_t pix_buf[2];
                         wr_u16(pix_buf, outp);
-                        soa_buf_append(&frle, pix_buf, 2);
+                        if (!soa_buf_append(&frle, pix_buf, 2)) goto frame_fail;
                     }
-                    x += (int32_t)cnt;
+                    x += cnt;
                 } else if (op == 2) {
-                    if (rle_base + pos + 4 > fsize) break;
+                    if (limit - pos < 4) break;
                     int32_t skip = rd_i32(bytes + rle_base + pos);
                     pos += 4;
                     x += skip / 2;
                     if (y >= 0 && (uint32_t)y < h && slut[y].rle_byte_off != SOA_EMPTY_SCANLINE) {
                         uint8_t op2 = 2;
-                        soa_buf_append(&frle, &op2, 1);
+                        if (!soa_buf_append(&frle, &op2, 1)) goto frame_fail;
                         uint8_t skip_buf[4];
                         wr_u32(skip_buf, (uint32_t)skip);
-                        soa_buf_append(&frle, skip_buf, 4);
+                        if (!soa_buf_append(&frle, skip_buf, 4)) goto frame_fail;
                     }
                 } else if (op == 3) {
                     if (y >= 0 && (uint32_t)y < h && slut[y].rle_byte_off != SOA_EMPTY_SCANLINE) {
                         uint8_t op3 = 3;
-                        soa_buf_append(&frle, &op3, 1);
+                        if (!soa_buf_append(&frle, &op3, 1)) goto frame_fail;
                     }
                     y += 1;
                 } else {
                     uint8_t op0 = 0;
-                    soa_buf_append(&frle, &op0, 1);
+                    if (!soa_buf_append(&frle, &op0, 1)) goto frame_fail;
                     terminated = true;
                     break;
                 }
             }
 
-            if (!terminated) {
-                uint8_t op0 = 0;
-                soa_buf_append(&frle, &op0, 1);
-            }
+            if (!terminated) goto frame_fail;
 
-            soa_buf_align(&out, 4);
+            if (!soa_buf_align(&out, 4) || out.size > UINT32_MAX) goto frame_fail;
             if (frle.size > 1) {
                 fh.scanline_lut_off = (uint32_t)out.size;
-                soa_buf_append(&out, slut, h * sizeof(SoaScanlineEntry));
-                soa_buf_align(&out, 4);
+                if (!soa_buf_append(&out, slut, h * sizeof(SoaScanlineEntry)) ||
+                    !soa_buf_align(&out, 4) || out.size > UINT32_MAX || frle.size > UINT32_MAX) goto frame_fail;
                 fh.rle_off = (uint32_t)out.size;
                 fh.rle_size = (uint32_t)frle.size;
-                soa_buf_append(&out, frle.data, frle.size);
+                if (!soa_buf_append(&out, frle.data, frle.size)) goto frame_fail;
             }
 
             soa_buf_free(&frle);
             free(slut);
 
             memcpy(out.data + frames_placeholder_off + fi * sizeof(SoaPoxFrameHeader), &fh, sizeof(SoaPoxFrameHeader));
+            continue;
+frame_fail:
+            soa_buf_free(&frle);
+            free(slut);
+            goto fail;
         }
     }
 
     memcpy(out.data, &hdr, sizeof(SoaPoxHeader));
 
     uint32_t out_id = 0;
-    soa_ctx_add_asset(ctx, fe->rel_norm, SOA_ASSET_POX, 0, SOA_PAGE_SIZE, out.data, (uint32_t)out.size, &out_id);
+    if (out.size > UINT32_MAX || !soa_ctx_add_asset(ctx, fe->rel_norm, SOA_ASSET_POX, 0, SOA_PAGE_SIZE, out.data, (uint32_t)out.size, &out_id)) goto fail;
 
     soa_buf_free(&out);
+    free(offsets);
     free(bytes);
+    return true;
+fail:
+    soa_buf_free(&out);
+    free(offsets);
+    free(bytes);
+    return false;
 }
 
 bool soa_pack_pox_all(SoaPackCtx *ctx) {
     if (!ctx) return false;
     size_t total_cap = ctx->base_files.count;
     for (size_t m = 0; m < ctx->mod_files_count; ++m) {
+        if (ctx->mod_files[m].count > SIZE_MAX - total_cap) return false;
         total_cap += ctx->mod_files[m].count;
     }
     if (total_cap == 0) return true;
+    if (total_cap > SIZE_MAX / sizeof(const char *)) return false;
 
     const char **paths = malloc(total_cap * sizeof(const char *));
     if (!paths) return false;
@@ -727,6 +894,7 @@ bool soa_pack_pox_all(SoaPackCtx *ctx) {
     typedef struct {
         const SoaFileEntry *fe;
         bool is_alc;
+        bool is_layered;
     } ResolvedPox;
 
     ResolvedPox *resolved = malloc(unique_count * sizeof(ResolvedPox));
@@ -740,21 +908,25 @@ bool soa_pack_pox_all(SoaPackCtx *ctx) {
         const SoaFileEntry *fe = soa_ctx_resolve_file(ctx, paths[i]);
         if (!fe) continue;
         FILE *f = fopen(fe->abs_path, "rb");
-        if (!f) continue;
+        if (!f) { free(resolved); free(paths); return false; }
         uint8_t magic_buf[8];
         size_t n = fread(magic_buf, 1, 8, f);
-        fclose(f);
+        bool read_error = ferror(f) != 0;
+        if (fclose(f) != 0 || read_error) { free(resolved); free(paths); return false; }
+        if (n < 8 || memcmp(magic_buf, "POXA", 4) != 0) { free(resolved); free(paths); return false; }
         bool is_alc = (n >= 6 && memcmp(magic_buf, "POXA", 4) == 0 &&
                        toupper((unsigned char)magic_buf[4]) == 'L' &&
                        toupper((unsigned char)magic_buf[5]) == 'C');
-        resolved[rcnt++] = (ResolvedPox){ .fe = fe, .is_alc = is_alc };
+        bool is_cc = (toupper((unsigned char)magic_buf[4]) == 'C' &&
+                      toupper((unsigned char)magic_buf[5]) == 'C');
+        resolved[rcnt++] = (ResolvedPox){ .fe = fe, .is_alc = is_alc, .is_layered = is_alc || is_cc };
     }
 
     for (size_t i = 0; i < rcnt; ++i) {
-        if (!resolved[i].is_alc) pack_one_pox(ctx, resolved[i].fe, false);
+        if (!resolved[i].is_layered && !pack_one_pox(ctx, resolved[i].fe, false)) { free(resolved); free(paths); return false; }
     }
     for (size_t i = 0; i < rcnt; ++i) {
-        if (resolved[i].is_alc) pack_one_pox(ctx, resolved[i].fe, true);
+        if (resolved[i].is_layered && !pack_one_pox(ctx, resolved[i].fe, resolved[i].is_alc)) { free(resolved); free(paths); return false; }
     }
 
     free(resolved);

@@ -26,10 +26,10 @@
 #include <unistd.h>
 
 #ifndef AVALON_SETUP_VERSION
-#define AVALON_SETUP_VERSION "1.0.3"
+#define AVALON_SETUP_VERSION "1.0.4"
 #endif
 #define TITLE "Siege of Avalon — Native 64-Bit Port"
-enum { WIN_W = 860, WIN_H = 520, PATH_CAP = 4096, ENTRY_CAP = 512,
+enum { WIN_W = 860, WIN_H = 520, PATH_CAP = 4096,
        LOG_CAP = 11, LINE_CAP = 160 };
 
 /* Eight rows per ASCII glyph, low bit at the left. No external font files. */
@@ -86,9 +86,10 @@ static const uint8_t font[95][8] = {
 
 typedef struct { char name[256]; int directory; } Entry;
 typedef struct {
-    int open, target, scroll, count; /* target: 0 exe, 1 source folder, 2 mods */
+    int open, target, scroll, count, incomplete; /* target: 0 exe, 1 source folder, 2 mods */
     char path[PATH_CAP];
-    Entry entries[ENTRY_CAP];
+    Entry *entries;
+    size_t capacity;
 } Browser;
 typedef struct {
     int step, exe, lang, classic, filter, aspect, fullscreen, shortcuts, launch, overwrite_pak;
@@ -96,7 +97,7 @@ typedef struct {
     Browser browser;
     pthread_mutex_t mutex;
     pthread_t worker;
-    int thread_created, running, ok, progress, log_count;
+    int thread_created, running, ok, install_failed, progress, log_count;
     char logs[LOG_CAP][LINE_CAP];
 } Wizard;
 static const char *const filters[] = {"Linear", "Sharp", "Integer", "CRT Scanlines"};
@@ -220,23 +221,32 @@ static int entry_compare(const void *a, const void *b)
 }
 static void browse_refresh(Browser *b)
 {
-    b->count = b->scroll = 0;
+    b->count = b->scroll = b->incomplete = 0;
     DIR *d = opendir(b->path);
     if (!d) return;
     struct dirent *e;
     char path[PATH_CAP];
-    while ((e = readdir(d)) && b->count < ENTRY_CAP) {
+    while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (!join(path, sizeof path, b->path, e->d_name)) continue;
         int dir = is_dir(path);
         if (!dir && (b->target != 0 || !suffix(e->d_name, ".exe") || !is_file(path))) continue;
+        if ((size_t)b->count == b->capacity) {
+            if (b->capacity > (size_t)INT32_MAX - 64 ||
+                b->capacity + 64 > SIZE_MAX / sizeof *b->entries) { b->incomplete = 1; break; }
+            size_t capacity = b->capacity + 64;
+            Entry *entries = realloc(b->entries, capacity * sizeof *entries);
+            if (!entries) { b->incomplete = 1; break; }
+            b->entries = entries;
+            b->capacity = capacity;
+        }
         Entry *dst = &b->entries[b->count];
         if (!copy(dst->name, sizeof dst->name, e->d_name)) continue;
         dst->directory = dir;
         ++b->count;
     }
     closedir(d);
-    qsort(b->entries, (size_t)b->count, sizeof b->entries[0], entry_compare);
+    if (b->count > 1) qsort(b->entries, (size_t)b->count, sizeof b->entries[0], entry_compare);
 }
 static void browse_open(Wizard *w, int target)
 {
@@ -307,6 +317,40 @@ static int run(char *const args[], Wizard *logs, char *capture, size_t cap)
     do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
     return read_ok && waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+static int archive_safe(const char *archive)
+{
+    int fds[2];
+    if (pipe(fds) < 0) return 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(126);
+        close(fds[0]); close(fds[1]);
+        execlp("tar", "tar", "-P", "--quoting-style=literal", "-tf", archive, (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    if (pid < 0) { close(fds[0]); return 0; }
+    FILE *fp = fdopen(fds[0], "r");
+    int safe = fp != NULL;
+    if (fp) {
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t len;
+        while ((len = getline(&line, &cap, fp)) >= 0) {
+            if (len && line[len - 1] == '\n') line[--len] = '\0';
+            if (line[0] == '/' || (line[0] == '.' && line[1] == '.') ||
+                strstr(line, "/../") || (len >= 3 && !strcmp(line + len - 3, "/..")))
+                safe = 0;
+        }
+        if (ferror(fp) || !feof(fp)) safe = 0;
+        free(line);
+        fclose(fp);
+    } else close(fds[0]);
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    return safe && waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
 static int download(const char *url, const char *path)
 {
     if (strncmp(url, "https://", 8) != 0) return 0;
@@ -347,7 +391,8 @@ static int checksum(const char *sums, const char *archive, const char *name)
         actual[0] = '\0';
         if (!run(shasum, NULL, actual, sizeof actual)) return 0;
     }
-    return strlen(actual) >= 65 && actual[64] == ' ' && !strncasecmp(actual, wanted, 64);
+    const char *digest = actual + (actual[0] == '\\');
+    return strlen(digest) >= 65 && digest[64] == ' ' && !strncasecmp(digest, wanted, 64);
 }
 static const char *host_arch(void)
 {
@@ -398,7 +443,8 @@ static void *install_worker(void *arg)
         }
         log_line(w, "Unpacking verified native package...");
         char *tar[] = {"tar", "--no-same-owner", "--no-same-permissions", "-xzf", archive, "-C", work, NULL};
-        if (!run(tar, NULL, NULL, 0) || !join(package, sizeof package, work, dirname)) {
+        if (!archive_safe(archive) || !run(tar, NULL, NULL, 0) ||
+            !join(package, sizeof package, work, dirname)) {
             log_line(w, "ERROR: Could not extract native package."); goto done;
         }
         if (!join(script, sizeof script, package, "install") || !is_file(script)) {
@@ -460,13 +506,36 @@ static void draw_box(SDL_Renderer *ren, int x, int y, int width, int height, SDL
 }
 static void draw_text(SDL_Renderer *ren, int x, int y, const char *text, SDL_Color color, int scale)
 {
+    static const uint8_t german[7][8] = {
+        {20,0,28,32,60,34,60}, {20,0,28,34,34,34,28},
+        {20,0,34,34,34,50,44}, {20,28,34,34,62,34,34,34},
+        {20,28,34,34,34,34,34,28}, {20,34,34,34,34,34,34,28},
+        {12,18,18,14,18,34,30,2}
+    };
     int start = x;
-    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
-        if (*p == '\n') { x = start; y += 10 * scale; continue; }
-        unsigned c = *p >= 32 && *p <= 126 ? *p : '?';
+    for (const unsigned char *p = (const unsigned char *)text; *p;) {
+        unsigned c = *p++;
+        if (c == '\n') { x = start; y += 10 * scale; continue; }
+        int index = -1;
+        if (c == 0xc3 && *p) {
+            switch (*p) {
+            case 0xa4: index = 0; break; case 0xb6: index = 1; break;
+            case 0xbc: index = 2; break; case 0x84: index = 3; break;
+            case 0x96: index = 4; break; case 0x9c: index = 5; break;
+            case 0x9f: index = 6; break; default: break;
+            }
+            if ((*p & 0xc0) == 0x80) ++p;
+        } else if (c < 128 && p[0] == 0xcc && p[1] != '\0' && p[1] == 0x88) {
+            static const char bases[] = "aouAOU";
+            const char *base = strchr(bases, (int)c);
+            if (base) { index = (int)(base - bases); p += 2; }
+        } else if (c >= 0x80) {
+            while ((*p & 0xc0) == 0x80) ++p;
+        }
+        const uint8_t *glyph = index >= 0 ? german[index] : font[(c >= 32 && c <= 126 ? c : '?') - 32];
         for (int row = 0; row < 8; ++row)
             for (int col = 0; col < 8; ++col)
-                if (font[c - 32][row] & (1u << col))
+                if (glyph[row] & (1u << col))
                     fill_rect(ren, x + col * scale, y + row * scale, scale, scale, color);
         x += 8 * scale;
     }
@@ -569,7 +638,13 @@ static void draw_wizard(SDL_Renderer *ren, const Wizard *w, int mx, int my)
         draw_text(ren, 32, 212, "Start the game:", parchment, 1);
         draw_text(ren, 32, 239, "~/.local/bin/avalon-native", gold, 1);
         draw_text(ren, 32, 284, "Your saves:", parchment, 1);
-        draw_text(ren, 32, 311, "~/.local/share/avalon-native-port/saves", gold, 1);
+        const char *xdg = getenv("XDG_DATA_HOME");
+        char saves[PATH_CAP];
+        if (xdg && *xdg) {
+            if (!join(saves, sizeof saves, xdg, "avalon-native-port/saves"))
+                copy(saves, sizeof saves, "Save path is too long to display.");
+        } else copy(saves, sizeof saves, "~/.local/share/avalon-native-port/saves");
+        draw_text(ren, 32, 311, saves, gold, 1);
         draw_checkbox(ren, 32, 368, w->launch, "Launch now");
         break;
     }
@@ -592,6 +667,7 @@ static void draw_wizard(SDL_Renderer *ren, const Wizard *w, int mx, int my)
         fill_rect(ren, 50, 100, 760, 344, bg);
         draw_box(ren, 50, 100, 760, 344, gold);
         path_box(ren, 64, 110, 732, b->path);
+        if (b->incomplete) draw_text(ren, 220, 162, "Not enough memory to list all entries.", gold, 1);
         draw_button(ren, 64, 150, 144, ".. (Up)", mx, my, 1);
         draw_button(ren, 688, 150, 108, "Scroll Up", mx, my, b->scroll > 0);
         SDL_Rect clip = {64, 190, 720, 192};
@@ -653,23 +729,51 @@ static int launch_game(Wizard *w)
     if (!home || !join(path, sizeof path, home, ".local/bin/avalon-native") || access(path, X_OK)) {
         copy(w->notice, sizeof w->notice, "Cannot find executable ~/.local/bin/avalon-native"); return 0;
     }
+    int fds[2];
+    if (pipe(fds) < 0) {
+        copy(w->notice, sizeof w->notice, "Could not create launcher pipe."); return 0;
+    }
+    if (fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(fds[0]); close(fds[1]);
+        copy(w->notice, sizeof w->notice, "Could not prepare launcher pipe."); return 0;
+    }
     pid_t pid = fork();
     if (pid == 0) {
-        if (setsid() < 0) _exit(1);
+        close(fds[0]);
+        if (setsid() < 0) goto launch_error;
         pid_t child = fork();
-        if (child < 0) _exit(1);
+        if (child < 0) goto launch_error;
         if (child > 0) _exit(0);
         int fd = open("/dev/null", O_RDWR);
-        if (fd < 0) _exit(1);
-        for (int i = 0; i < 3; ++i) if (dup2(fd, i) < 0) _exit(1);
+        if (fd < 0) goto launch_error;
+        for (int i = 0; i < 3; ++i) if (dup2(fd, i) < 0) goto launch_error;
         if (fd > 2) close(fd);
         execl(path, path, (char *)NULL);
+launch_error:;
+        int error = errno;
+        ssize_t written;
+        do { written = write(fds[1], &error, sizeof error); } while (written < 0 && errno == EINTR);
         _exit(127);
     }
+    close(fds[1]);
+    int launch_errno = 0;
+    ssize_t received = 0;
+    while ((size_t)received < sizeof launch_errno) {
+        ssize_t n = read(fds[0], (char *)&launch_errno + received, sizeof launch_errno - (size_t)received);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { received = -1; break; }
+        if (n == 0) break;
+        received += n;
+    }
+    close(fds[0]);
     int status = 0;
     pid_t waited = -1;
     if (pid > 0) do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
-    if (waited == pid && pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) return 1;
+    if (received == 0 && waited == pid && pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) return 1;
+    if (received == (ssize_t)sizeof launch_errno) {
+        format(w->notice, sizeof w->notice, "Could not launch Avalon: %s", strerror(launch_errno));
+        return 0;
+    }
     copy(w->notice, sizeof w->notice, "Could not launch Avalon. Try the launcher manually.");
     return 0;
 }
@@ -711,6 +815,7 @@ static void wizard_click(Wizard *w, int x, int y, int *quit)
     int error = pthread_create(&w->worker, NULL, install_worker, w);
     if (error) {
         w->running = 0;
+        w->install_failed = 1;
         format(w->notice, sizeof w->notice, "Cannot start installer: %s", strerror(error));
     } else w->thread_created = 1;
 }
@@ -759,13 +864,33 @@ int main(int argc, char **argv)
     if (dump) return dump_ppm(dump, step);
     if (have_step) goto usage;
     if (SDL_Init(SDL_INIT_VIDEO) < 0) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 1; }
-    SDL_Window *window = SDL_CreateWindow(TITLE, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WIN_W, WIN_H, SDL_WINDOW_SHOWN);
+    SDL_Rect bounds;
+    int width = WIN_W, height = WIN_H;
+    if (SDL_GetDisplayUsableBounds(0, &bounds) == 0 && bounds.w > 0 && bounds.h > 0) {
+        if (width > bounds.w) width = bounds.w;
+        if (height > bounds.h) height = bounds.h;
+    }
+    SDL_Window *window = SDL_CreateWindow(TITLE, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, width, height, SDL_WINDOW_SHOWN);
     SDL_Renderer *ren = window ? SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC) : NULL;
+    if (!ren && window) {
+        SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
+        ren = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+    }
     if (!ren && window) ren = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    if (ren) {
+        SDL_RendererInfo info;
+        if (SDL_GetRendererInfo(ren, &info) == 0) {
+            fprintf(stderr, "[avalon-setup] renderer sdl (%s)\n", info.name ? info.name : "?");
+        }
+    }
     if (!ren) {
         fprintf(stderr, "SDL: %s\n", SDL_GetError());
         if (window) SDL_DestroyWindow(window);
         SDL_Quit(); return 1;
+    }
+    if (SDL_RenderSetLogicalSize(ren, WIN_W, WIN_H) < 0) {
+        fprintf(stderr, "SDL: %s\n", SDL_GetError());
+        SDL_DestroyRenderer(ren); SDL_DestroyWindow(window); SDL_Quit(); return 1;
     }
     Wizard w;
     wizard_init(&w);
@@ -781,6 +906,7 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&w.mutex);
         if (w.thread_created && !running) {
             pthread_join(w.worker, NULL); w.thread_created = 0;
+            w.install_failed = !w.ok;
             if (w.ok) w.step = 4;
         }
         SDL_Event event;
@@ -799,14 +925,18 @@ int main(int argc, char **argv)
         }
         int mx, my;
         SDL_GetMouseState(&mx, &my);
+        float logical_x, logical_y;
+        SDL_RenderWindowToLogical(ren, mx, my, &logical_x, &logical_y);
+        mx = (int)logical_x; my = (int)logical_y;
         pthread_mutex_lock(&w.mutex);
         draw_wizard(ren, &w, mx, my);
         pthread_mutex_unlock(&w.mutex);
         SDL_RenderPresent(ren); SDL_Delay(16);
     }
+    free(w.browser.entries);
     pthread_mutex_destroy(&w.mutex);
     SDL_DestroyRenderer(ren); SDL_DestroyWindow(window); SDL_Quit();
-    return 0;
+    return w.install_failed ? 1 : 0;
 usage:
     fprintf(stderr, "Usage: %s [--version | --dump-ppm PATH [--step 0..4]]\n", argv[0]);
     return 2;

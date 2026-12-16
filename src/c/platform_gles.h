@@ -1,0 +1,41 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SoaGlesRect {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+} SoaGlesRect;
+
+typedef struct SoaGlesContext SoaGlesContext;
+
+SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
+                              bool linear, bool integer_scale, bool stretch, bool crt);
+void soa_gles_shutdown(SoaGlesContext *ctx);
+void soa_gles_set_visual(SoaGlesContext *ctx, int log_w, int log_h,
+                         bool linear, bool integer_scale, bool stretch, bool crt);
+void soa_gles_compute_dst(int dw, int dh, int lw, int lh,
+                          bool integer_scale, bool stretch,
+                          int *ox, int *oy, int *ow, int *oh);
+/* Viewport uses GL's bottom-left origin; top y is dh - vy - vh. */
+bool soa_gles_get_drawable_viewport(const SoaGlesContext *ctx, void *sdl_window,
+                                    int *out_vx, int *out_vy, int *out_vw, int *out_vh,
+                                    int *out_dw, int *out_dh);
+void soa_gles_window_to_logical(SoaGlesContext *ctx, void *sdl_window,
+                                int lw, int lh, bool integer_scale, bool stretch,
+                                int wx, int wy, float *out_lx, float *out_ly);
+bool soa_gles_present(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w, int fb_h,
+                      const SoaGlesRect *ring_rects, int ring_count,
+                      const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
+                      int toast_x, int toast_y, int toast_draw_w, bool toast_dirty);
+
+#ifdef __cplusplus
+}
+#endif

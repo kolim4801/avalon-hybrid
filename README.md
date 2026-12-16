@@ -1,4 +1,4 @@
-# avalon-hybrid — Mega-Avalon v1.0.3
+# avalon-hybrid — Mega-Avalon v1.0.4
 
 A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bilingual SoAmigos Anthology campaign set.
 
@@ -6,19 +6,19 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 
 `avalon-hybrid` is `GPL-3.0-or-later` clean-room software. It ships **zero** original game data, artwork, maps, audio, dialogue, videos, or original executables. To play, you need your own legal copy of [Siege of Avalon: Anthology on GOG](https://www.gog.com/game/siege_of_avalon_anthology). This is an independent non-commercial preservation project by **Hedgehog Studios**, unaffiliated with Digital Tome, SNEG, or GOG.com. See [LEGAL.md](LEGAL.md).
 
-## Official Links (v1.0.3)
+## Official Links (v1.0.4)
 
-- Website, Guides & Downloads (`v1.0.3`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
+- Website, Guides & Downloads (`v1.0.0 .. v1.0.4`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
 - Good Old Games Dev Portal: https://goodoldgames.dev
 - Documentation Subpages: [Guides & Screenshots](https://goodoldgames.dev/en/page/siege-of-avalon-guides-and-screenshots) · [7 Bilingual Mods](https://goodoldgames.dev/en/page/siege-of-avalon-mods-and-campaigns) · [D2 ARPG & Combat](https://goodoldgames.dev/en/page/siege-of-avalon-arpg-and-mechanics) · [Engine & Controls](https://goodoldgames.dev/en/page/siege-of-avalon-architecture-and-controls) · [Changelog & Credits](https://goodoldgames.dev/en/page/siege-of-avalon-changelog-and-credits)
 - YouTube Deep-Dive (9:00): https://www.youtube.com/watch?v=hUoAsi7Aops
 - YouTube Companion Short (0:47): https://www.youtube.com/shorts/gE94ERYidN0
-- `v1.0.0 / v1.0.1 / v1.0.2 / v1.0.3` Devlog: https://goodoldgames.dev/en/post/devlog-siege-of-avalon-v100-ada2022-c23-arpg-bilingual-mods
+- `v1.0.0 .. v1.0.4` Devlog: https://goodoldgames.dev/en/post/devlog-siege-of-avalon-v100-ada2022-c23-arpg-bilingual-mods
 - Bug Forum & Community Hub: [Bug Forum (`#bugreport`)](https://goodoldgames.dev/en/social/hashtag/bugreport?content_type=thread) · [Port Forum Hub](https://goodoldgames.dev/en/social)
 - Support / Donate: [Donate & Support](https://goodoldgames.dev/en/page/donate)
 - Public Source Repository: [kolim4801/avalon-hybrid](https://github.com/kolim4801/avalon-hybrid)
 
-## Key Features (v1.0.3)
+## Key Features (v1.0.4)
 
 - **Clean-Room Ada 2022 + C23 Fixed `16 MB` Zero-Heap Engine:** Deterministic `25 Hz` Ada 2022 simulation (`SoA.Combat`, `SoA.Items`, `SoA.World`, `SoA.Campaign`) and `60/120 Hz` interpolated C23/SDL2/Vulkan/DRM-KMS renderer (< 600 KB stripped binary on both x86_64 and aarch64).
 - **28 Chapters & All 7 Finished Bilingual DE/EN SoAmigos Anthology Mods (`mods_soamigos.toml`):** `680` maps, `1,300` `.cnv` scripts and `39,000` assets, with `story:` prefix namespacing, 7 map bridges, non-destructive 3-way `.lvl` merge, live `L` DE/EN switch and `M` mod menu.
@@ -33,20 +33,21 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
   | `06_caves` | Caves |
   | `07_rise_of_dwarf` | Rise of Dwarf |
 
-- **Original 4×4 Sub-Tile Collision, 3-State Fog of War & Interactive Citadel Parity (v1.0.3):** Per-tile 16-bit col16/los16 collision & LoS, door & container blocking, interactive doors/containers (obinvcharactertoobjectinventory.bmp), dynamic 10×12 backpack & Part_Xref_Id paperdoll gear, real .pox ground items/projectiles, X-Ray south-wall cutaway, hero-centered minimap, and Citadel warm parchment overlay panels with frame-clipped icons.
+- **Original 4×4 Sub-Tile Collision, 3-State Fog of War & Interactive Citadel Parity (v1.0.4):** Per-tile 16-bit col16/los16 collision & LoS, door & container blocking, interactive doors/containers (obinvcharactertoobjectinventory.bmp), dynamic 10×12 backpack & Part_Xref_Id paperdoll gear, real .pox ground items/projectiles, X-Ray south-wall cutaway, hero-centered minimap, and Citadel warm parchment overlay panels with frame-clipped icons.
+- **Direct GLES2 Hardware GPU & 7-Round Full-Port Audit (v1.0.4):** Direct EGL/GLES2 presentation (`gles2-direct`), Win32 VM `10×12` inventory and room/terrain visibility parity, and a Round 7 audit with `0` genuine bugs. Verification included GCC and Clang static analyzers and the Ada `-gnata` ASan/UBSan suite.
 - **Combat Modernization & Toggleable Diablo II ARPG Loops (`--ruleset arpg|classic`):** Tactical Pause (`Space`), stun-frame input buffer, quick-cast `5–8`/`Q`, `W` weapon-set swap, exposed `25 Hz` `AtkRec`/`HitRec`/`CastRec`/`Restr` breakpoints (`K`), 4 Companion Doctrines (`D`) with Stealth Sync (`S`), and Shadow/Hold anti-cheese decay. All 6 D2 loops use a 20-byte `Item_Instance`: Procedural Affixes & Battle-Worn `+35%`; Thance Runes & Oathwords; Elerath's Alchemical Crucible (`U`); capped `6x4` Reliquary Pouch (`R`); Quartermaster Gambling (`G`) & Champion Packs; and Overrun Sectors / 3-Sigil Raids / Shared Citadel Vault (`V`) / Siege → Blood Siege → Doom of Avalon (`O`).
 - **JA2-Style Display Modes, Seamless Parchment Widescreen, Gamepad & Touch:** `F10` panel; `Shift+F11` for Linear, Sharp Pixel, Integer Sharp or CRT Scanlines; `Alt+F11` for `4:3` `800x600`, `16:10` `960x600` or `16:9` `1064x600`; `F11`/`Alt+Enter` fullscreen; `Ctrl+F11` stretch; `N` minimap. SDL2 controller bindings: Left Stick/D-Pad, Right Stick, A/B/X/Y, LT+A/B/X/Y, LB swap, RB/RT cast, Start pause, LB+Start display, Back inventory, LB+Back mods, L3 stats and R3 minimap. Touch supports tap, long-press, pan and pinch.
 - **Original-Style 4:3 Citadel Parchment Borders & Pillarbox Touchscreen Controls:** Centered 800x600 4:3 presentation framed inside 1064x600 with 132px bottombar.bmp parchment side panels, checkered trims, and engraved sepia plaques (Decorative Folio mode for mouse/gamepad, and the v1.0.2 innovative zero-duplicate 4:3 Touch Bezel removing duplicate HUD buttons (`Inv`, `Char`, `Map`, `Cast`, `Save`, double `Disp`) while adding context-aware `BORDER_TOUCH_GAME`, `BORDER_TOUCH_DIALOGUE` (Choices `1-6`), and `BORDER_TOUCH_PANEL` (`Close` / `Confirm` / `Swap`), Instant Right-Click Tap Latch, Dual-Mode Compass Rose (Walk vs. Scout camera panning even while paused + auto recenter), Stealth Sync, Companion Doctrine, Loot Labels, `2x2` Quick-Cast `5-8`, Live `EN/DE` toggle, and Smart Action). Toggled via F10 Display (4:3 Borders), `--borders` / `--no-borders`, `--touch-overlay on|off|auto`, or `SOA_BORDERS`. Widescreen `16:10` (`960x600`) and `16:9` (`1064x600`) stay 100% border-free.
 - **Pure-C11 SDL2 Setup Wizard (`avalon-setup-gui`) & Offline `.run` / `.tar.gz` Installers:** `--cli` supports `--gog-installer`, `--original`, `--data-dir`, `--mods-dir`, `--lang`, `--ruleset`, `--visual`, `--aspect`, `--fullscreen`, `--no-launcher`, `--game-dir`, `--cover-overwrite` and `--force`.
-- **3-Round Win32 VM Parity & Platform Status:** Single-player RPG; Linux `x86_64` built, tested (`make test-all`) and isolated `.run --cli` E2E verified; `v1.0.3` is also deployed and smoke-tested directly on MSI Claw handheld (with `300x450` AVIF launcher menu card) and Khadas VIM1S Linux ARM64, plus 20-language `goodoldgames.dev` localization sync. Windows `x64` and macOS `arm64` are not shipped in `v1.0.3`.
+- **3-Round Win32 VM Parity & Platform Status:** Single-player RPG; Linux `x86_64` built, tested (`make test-all`) and isolated `.run --cli` E2E verified; `v1.0.4` is also deployed and smoke-tested with live hardware GPU verification on MSI Claw handheld (Intel LNL, with `300x450` AVIF launcher menu card) and Khadas VIM1S Linux ARM64 (Mali-G31 Panfrost), plus 20-language `goodoldgames.dev` localization sync. Windows `x64` and macOS `arm64` are not shipped in `v1.0.4`.
 
 ## Quick Start (.run Setup Wizard)
 ```sh
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.3-linux-x86_64.run &&
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.3-SHA256SUMS-x86_64.txt &&
-grep '  avalon-native-port-1.0.3-linux-x86_64\.run$' avalon-native-port-1.0.3-SHA256SUMS-x86_64.txt | sha256sum -c - &&
-chmod +x avalon-native-port-1.0.3-linux-x86_64.run &&
-./avalon-native-port-1.0.3-linux-x86_64.run
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.4-linux-x86_64.run &&
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.4-SHA256SUMS-x86_64.txt &&
+grep '  avalon-native-port-1.0.4-linux-x86_64\.run$' avalon-native-port-1.0.4-SHA256SUMS-x86_64.txt | sha256sum -c - &&
+chmod +x avalon-native-port-1.0.4-linux-x86_64.run &&
+./avalon-native-port-1.0.4-linux-x86_64.run
 ```
 
 ## Build from source

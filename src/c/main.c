@@ -1,3 +1,7 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include "soa_abi.h"
 #include "soa_core_api.h"
 #include "soa_pak_format.h"
@@ -19,10 +23,14 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <time.h>
+
+extern char **environ;
 
 static SoaAudioStream g_audio;
 
@@ -31,6 +39,16 @@ static SoaAudioStream g_audio;
 #define SOA_SAVE_CAP (512u * 1024u)
 #define SOA_LEVEL_CAP (12u * 1024u * 1024u)
 #define TICK_NS 40000000ULL
+
+static bool parse_long_arg(const char *value, long min, long max, long *out)
+{
+    char *end;
+    errno = 0;
+    long n = strtol(value, &end, 10);
+    if (errno == ERANGE || end == value || *end != '\0' || n < min || n > max) return false;
+    *out = n;
+    return true;
+}
 
 static bool parse_visual(const char *value, uint8_t *mode)
 {
@@ -90,6 +108,10 @@ static bool init_display_textures(SoaSdlPlatform *sdl, DisplayTextures *textures
 {
     memset(textures, 0, sizeof(*textures));
     if (sdl->headless) return true;
+    if (!sdl->renderer) {
+        soa_sdl_apply_display(sdl, sdl->width, sdl->height);
+        return true;
+    }
     for (uint8_t i = 0; i < 3u; ++i) {
         if (sdl->width == soa_aspect_width(i)) {
             textures->linear[i] = sdl->linear_tex;
@@ -110,6 +132,7 @@ static bool init_display_textures(SoaSdlPlatform *sdl, DisplayTextures *textures
 
 static void free_display_textures(const SoaSdlPlatform *sdl, DisplayTextures *textures)
 {
+    if (!sdl->renderer) return;
     for (uint8_t i = 0; i < 3u; ++i) {
         if (textures->linear[i] != sdl->linear_tex)
             SDL_DestroyTexture((SDL_Texture *)textures->linear[i]);
@@ -118,7 +141,7 @@ static void free_display_textures(const SoaSdlPlatform *sdl, DisplayTextures *te
     }
 }
 
-static void apply_display(SoaSdlPlatform *sdl, SoaDisplayConfig *disp,
+static bool apply_display(SoaSdlPlatform *sdl, SoaDisplayConfig *disp,
                           const DisplayTextures *textures, int32_t w, int32_t h)
 {
     if (!sdl->headless) {
@@ -126,14 +149,16 @@ static void apply_display(SoaSdlPlatform *sdl, SoaDisplayConfig *disp,
             SDL_SetWindowFullscreen((SDL_Window *)sdl->window,
                 disp->fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u) < 0)
             disp->fullscreen = sdl->disp.fullscreen;
-        uint8_t tex_idx = (w == 1064) ? SOA_ASPECT_16_9 : (w == 960 ? SOA_ASPECT_16_10 : SOA_ASPECT_4_3);
-        sdl->linear_tex = textures->linear[tex_idx];
-        sdl->sharp_tex = textures->sharp[tex_idx];
+        if (sdl->renderer) {
+            uint8_t tex_idx = (w == 1064) ? SOA_ASPECT_16_9 : (w == 960 ? SOA_ASPECT_16_10 : SOA_ASPECT_4_3);
+            sdl->linear_tex = textures->linear[tex_idx];
+            sdl->sharp_tex = textures->sharp[tex_idx];
+        }
         sdl->width = w;
         sdl->height = h;
     }
     sdl->disp = *disp;
-    soa_sdl_apply_display(sdl, w, h);
+    return soa_sdl_apply_display(sdl, w, h);
 }
 
 static void sync_display_changes(SoaUiState *ui, SoaSdlPlatform *sdl,
@@ -141,6 +166,7 @@ static void sync_display_changes(SoaUiState *ui, SoaSdlPlatform *sdl,
                                  SoaDisplayConfig *disp, const DisplayTextures *textures,
                                  const char *save_dir, int32_t *fb_w, int32_t fb_h)
 {
+    SoaDisplayConfig previous = *disp;
     bool changed = sdl->display_changed;
     bool old_pickup = disp->auto_pickup;
     if (sdl->display_changed) {
@@ -161,9 +187,21 @@ static void sync_display_changes(SoaUiState *ui, SoaSdlPlatform *sdl,
         changed = true;
     }
     if (!changed) return;
-    *fb_w = soa_display_canvas_width(disp);
-    (void)soa_kms_resize(kms, (uint32_t)*fb_w, (uint32_t)fb_h);
-    apply_display(sdl, disp, textures, *fb_w, fb_h);
+    int32_t new_w = soa_display_canvas_width(disp);
+    if (!soa_kms_resize(kms, (uint32_t)new_w, (uint32_t)fb_h)) {
+        *disp = previous;
+        sdl->disp = previous;
+        sync_ui_display(ui, disp, *fb_w, fb_h, false);
+        return;
+    }
+    if (!apply_display(sdl, disp, textures, new_w, fb_h)) {
+        (void)soa_kms_resize(kms, (uint32_t)*fb_w, (uint32_t)fb_h);
+        *disp = previous;
+        (void)apply_display(sdl, disp, textures, *fb_w, fb_h);
+        sync_ui_display(ui, disp, *fb_w, fb_h, false);
+        return;
+    }
+    *fb_w = new_w;
     sync_ui_display(ui, disp, *fb_w, fb_h, false);
     if (old_pickup != disp->auto_pickup) soa_core_set_auto_pickup(disp->auto_pickup);
     (void)soa_display_cfg_save(save_dir, disp);
@@ -184,11 +222,13 @@ static void init_hardware_cursor(SoaSdlPlatform *sdl, const SoaPakMapping *pak)
     SoaBmpHeader header;
     if (!data || bytes < sizeof(header)) return;
     memcpy(&header, data, sizeof(header));
+    uint64_t stride = (uint64_t)header.width * 2u;
+    uint64_t image_bytes = stride * (uint64_t)header.height;
     if (header.magic != SOA_BMP_MAGIC || header.width < 32u || header.height < 32u ||
-        sizeof(header) + (size_t)header.width * header.height * 2u > bytes) return;
+        image_bytes > (uint64_t)bytes - sizeof(header)) return;
     uint16_t cur[32 * 32];
     for (size_t y = 0; y < 32u; ++y)
-        memcpy(cur + y * 32u, data + sizeof(header) + y * header.width * 2u, 64u);
+        memcpy(cur + y * 32u, data + sizeof(header) + (size_t)(y * stride), 64u);
     soa_sdl_set_cursor_bitmap(sdl, cur, 32, 32, 0, 0, 0xF81Fu);
 }
 
@@ -209,29 +249,34 @@ static bool play_intro_wmv(const char *path, SoaSdlPlatform *sdl, SoaKmsPlaneSta
     (void)snprintf(scale, sizeof(scale), "scale=%d:%d", w, h);
     int fds[2];
     if (pipe(fds) != 0) return false;
-    pid_t child = fork();
-    if (child < 0) {
-        close(fds[0]);
-        close(fds[1]);
-        return false;
-    }
-    if (child == 0) {
-        close(fds[0]);
-        if (fds[1] != STDOUT_FILENO) {
-            if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-            close(fds[1]);
-        }
+    posix_spawn_file_actions_t actions;
+    pid_t child;
+    int spawn_error = posix_spawn_file_actions_init(&actions);
+    if (spawn_error == 0) {
+        spawn_error = posix_spawn_file_actions_addclose(&actions, fds[0]);
+        if (spawn_error == 0 && fds[1] != STDOUT_FILENO)
+            spawn_error = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+        if (spawn_error == 0 && fds[1] != STDOUT_FILENO)
+            spawn_error = posix_spawn_file_actions_addclose(&actions, fds[1]);
         char *const args[] = { "ffmpeg", "-v", "error", "-i", (char *)path,
             "-vf", scale, "-r", "25", "-f", "rawvideo",
             "-pix_fmt", "rgb565le", "-", NULL };
-        execvp(args[0], args);
-        _exit(127);
+        if (spawn_error == 0)
+            spawn_error = posix_spawnp(&child, args[0], &actions, NULL, args, environ);
+        (void)posix_spawn_file_actions_destroy(&actions);
+    }
+    if (spawn_error != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
     }
     close(fds[1]);
     size_t frame_bytes = (size_t)w * (size_t)h * sizeof(*fb);
     size_t used = 0;
     bool quit = false, stop = false, eof = false;
     struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
+    struct timespec deadline;
+    (void)clock_gettime(CLOCK_MONOTONIC, &deadline);
     while (!stop) {
         if (kms && kms->scanout_active) {
             if (stdin_skip_requested()) break;
@@ -248,7 +293,7 @@ static bool play_intro_wmv(const char *path, SoaSdlPlatform *sdl, SoaKmsPlaneSta
             if (errno == EINTR) continue;
             stop = true;
         } else if (ready > 0) {
-            if ((pfd.revents & POLLNVAL) != 0) { stop = true; break; }
+            if ((pfd.revents & POLLNVAL) != 0) break;
             size_t remaining = frame_bytes - used;
             if (remaining > 16384u) remaining = 16384u;
             ssize_t n = read(fds[0], (uint8_t *)fb + used, remaining);
@@ -258,8 +303,9 @@ static bool play_intro_wmv(const char *path, SoaSdlPlatform *sdl, SoaKmsPlaneSta
                     if (kms && kms->scanout_active) soa_kms_present(kms, fb, w, h);
                     else soa_sdl_present(sdl, fb);
                     used = 0;
-                    struct timespec delay = { .tv_sec = 0, .tv_nsec = 40000000L };
-                    while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
+                    deadline.tv_nsec += 40000000L;
+                    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_nsec -= 1000000000L; ++deadline.tv_sec; }
+                    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL) == EINTR) {}
                 }
             } else if (n == 0) {
                 eof = true;
@@ -368,6 +414,15 @@ int main(int argc, char **argv)
     bool minimap_override = false, pickup_override = false;
 
     for (int i = 1; i < argc; ++i) {
+        if ((strcmp(argv[i], "--map") == 0 || strcmp(argv[i], "--frames") == 0 ||
+             strcmp(argv[i], "--dump-ppm") == 0 || strcmp(argv[i], "--pak") == 0 ||
+             strcmp(argv[i], "--lang") == 0 || strcmp(argv[i], "--ruleset") == 0 ||
+             strcmp(argv[i], "--difficulty") == 0 || strcmp(argv[i], "--play-intro") == 0 ||
+             strcmp(argv[i], "--map-name") == 0 || strcmp(argv[i], "--screen") == 0 ||
+             strcmp(argv[i], "--save-dir") == 0 || strcmp(argv[i], "--visual") == 0 ||
+             strcmp(argv[i], "--aspect") == 0 || strcmp(argv[i], "--touch-overlay") == 0) && i + 1 >= argc) {
+            fprintf(stderr, "Missing value for %s\n", argv[i]); return 1;
+        }
         if (strcmp(argv[i], "--pak") == 0 && i + 1 < argc) pak_path = argv[++i];
         else if (strcmp(argv[i], "--lang") == 0 && i + 1 < argc) {
             if (strcmp(argv[++i], "de") == 0) lang_arg = SOA_LANG_DE;
@@ -382,11 +437,23 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--play-intro") == 0 && i + 1 < argc) intro_path = argv[++i];
         else if (strcmp(argv[i], "--gpu") == 0) use_gpu = true;
         else if (strcmp(argv[i], "--map") == 0 && i + 1 < argc) {
-            map_idx = (uint32_t)atoi(argv[++i]);
+            const char *value = argv[++i];
+            char *end;
+            errno = 0;
+            unsigned long parsed = strtoul(value, &end, 10);
+            if (value[0] < '0' || value[0] > '9' || errno == ERANGE ||
+                *end != 0 || parsed > UINT32_MAX) {
+                fprintf(stderr, "Invalid --map value: %s\n", value); return 1;
+            }
+            map_idx = (uint32_t)parsed;
             has_map_arg = true;
         } else if (strcmp(argv[i], "--map-name") == 0 && i + 1 < argc) map_name = argv[++i];
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            max_frames = atoi(argv[++i]);
+            long value;
+            if (!parse_long_arg(argv[++i], -1, INT_MAX, &value)) {
+                fprintf(stderr, "Invalid --frames value: %s\n", argv[i]); return 1;
+            }
+            max_frames = (int)value;
             frames_set = true;
         } else if (strcmp(argv[i], "--screen") == 0 && i + 1 < argc) {
             i++;
@@ -423,6 +490,10 @@ int main(int argc, char **argv)
         }
     }
 
+    if (dump_ppm && frames_set && max_frames <= 0) {
+        fprintf(stderr, "--dump-ppm requires a positive frame count\n"); return 1;
+    }
+
     const SoaDisplayConfig cli_disp = disp;
     (void)soa_display_cfg_load(save_dir, &disp);
     const char *env;
@@ -450,6 +521,9 @@ int main(int argc, char **argv)
 
     uint8_t *slab = (uint8_t *)mmap(NULL, SOA_SLAB_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (slab == MAP_FAILED) return 1;
+#ifdef MADV_NOHUGEPAGE
+    (void)madvise(slab, SOA_SLAB_BYTES, MADV_NOHUGEPAGE);
+#endif
 
     uint8_t *static_arena = slab;
     uint8_t *save_slab = slab + SOA_STATIC_CAP;
@@ -467,7 +541,7 @@ int main(int argc, char **argv)
     SoaBootConfig boot = { .magic = SOA_BOOT_CONFIG_MAGIC, .initial_lang = lang_arg, .initial_chapter = 1u, .flags = boot_flags, .start_map_hash = 0u, .reserved = 0u };
     memcpy(static_arena, &boot, sizeof(boot));
 
-    SoaPakMapping pak;
+    SoaPakMapping pak = {0};
     if (!soa_pak_open(&pak, pak_path)) { munmap(slab, SOA_SLAB_BYTES); return 1; }
 
     SoaSharedContext ctx;
@@ -514,8 +588,18 @@ int main(int argc, char **argv)
     }
 
     if (has_map_arg) {
+        if (map_idx >= pak.hdr.maps_count) {
+            fprintf(stderr, "Map index out of range: %u\n", map_idx);
+            soa_final(); soa_pak_close(&pak); munmap(slab, SOA_SLAB_BYTES); return 1;
+        }
         soa_pak_prefetch_map(&pak, map_idx);
         soa_core_load_map(map_idx);
+        SoaCoreState loaded;
+        soa_core_get_state(&loaded);
+        if (loaded.map_width == 0u || loaded.map_height == 0u) {
+            fprintf(stderr, "Failed to load map: %u\n", map_idx);
+            soa_final(); soa_pak_close(&pak); munmap(slab, SOA_SLAB_BYTES); return 1;
+        }
     }
 
     SoaUiState ui;
@@ -577,8 +661,8 @@ int main(int argc, char **argv)
         }
     } else if (headless || dump_ppm != NULL) {
         bool quit = false;
-        int frames_done = 0;
-        while (!quit && (max_frames < 0 || frames_done < max_frames)) {
+        uint64_t frames_done = 0;
+        while (!quit && (max_frames < 0 || frames_done < (uint64_t)max_frames)) {
             SoaInputState input;
             memset(&input, 0, sizeof(input));
             soa_core_tick(&ctx, &input);
@@ -595,15 +679,15 @@ int main(int argc, char **argv)
         }
     } else {
         bool quit = false;
-        int frames_done = 0;
+        uint64_t frames_done = 0;
         SoaCoreState st, prev_st;
         uint32_t ent_ids[128] = {0}, prev_ent_ids[128] = {0};
         soa_core_get_state(&st);
         prev_st = st;
-        uint32_t ecnt = soa_core_get_entities_with_ids(ent_buf, ent_ids, 128u);
+        uint32_t ecnt;
         uint32_t prev_ecnt = soa_core_get_entities_with_ids(prev_ent_buf, prev_ent_ids, 128u);
         int32_t init_game_w = ui.border_active ? SOA_43_GAME_W : fb_w;
-        int32_t vp_w = init_game_w >= 800 ? init_game_w - 117 : init_game_w;
+        int32_t vp_w;
         const int32_t vp_h = fb_h >= 600 ? 486 : fb_h;
         int32_t cam_w = init_game_w >= 800 ? init_game_w - 97 : init_game_w;
         const int32_t cam_h = fb_h >= 600 ? 511 : fb_h;
@@ -621,12 +705,14 @@ int main(int argc, char **argv)
         uint32_t fx_next = 0, flash_next = 0;
         uint64_t accum_ns = 0;
         uint32_t pending_edges = 0u;
-        int32_t pending_mx = 0, pending_my = 0;
+        struct { uint32_t edges; int32_t x, y; } clicks[16];
+        unsigned click_head = 0, click_count = 0;
         uint32_t fade_start_ms = 0;
         uint32_t shake_until_ms = 0;
         int32_t pan_off_x = 0, pan_off_y = 0;
         int64_t scout_rem_x = 0, scout_rem_y = 0;
         uint32_t hold_move_next_ms = 0;
+        bool hold_move_armed = false;
         bool fx_active = false, fading = false, camera_settling = false;
         bool interpolating = false;
         SoaRenderView view = {0};
@@ -634,13 +720,13 @@ int main(int argc, char **argv)
         ui.has_cam_override = true;
         ui.cam_x = (int32_t)cam_fx;
         ui.cam_y = (int32_t)cam_fy;
-        while (!quit && (max_frames < 0 || frames_done < max_frames)) {
+        while (!quit && (max_frames < 0 || frames_done < (uint64_t)max_frames)) {
             if (kms.scanout_active && stdin_skip_requested()) break;
             int ring_x, ring_y;
             float ring_progress;
             bool touch_ring = soa_touch_ring(&sdl.touch, &ring_x, &ring_y, &ring_progress);
             bool click_ring = ui.last_click_ms != 0u && ui.now_ms - ui.last_click_ms < 420u;
-            bool idle = pending_edges == 0u && ctx.world_idle_can_sleep && !fx_active && !fading &&
+            bool idle = pending_edges == 0u && click_count == 0u && ctx.world_idle_can_sleep && !fx_active && !fading &&
                 !camera_settling && !interpolating && !click_ring && !touch_ring &&
                 sdl.toast_text[0] == '\0' && sdl.move_dx == 0 && sdl.move_dy == 0 &&
                 !ui.touch_stick_active && sdl.rstick_dx == 0.0f && sdl.rstick_dy == 0.0f &&
@@ -674,8 +760,6 @@ int main(int argc, char **argv)
             sync_display_changes(&ui, &sdl, &kms, &disp, &display_textures, save_dir, &fb_w, fb_h);
             int32_t border_w = ui.border_active ? SOA_43_BORDER_W : 0;
             int32_t game_w = ui.border_active ? SOA_43_GAME_W : fb_w;
-            vp_w = game_w >= 800 ? game_w - 117 : game_w;
-            cam_w = game_w >= 800 ? game_w - 97 : game_w;
             ui.input_source = (uint8_t)sdl.input_source;
             ui.hide_sw_cursor = sdl.input_source == SOA_INPUT_SRC_MOUSE && sdl.hw_cursor != NULL;
             ui.touch_bar_visible = disp.touch_overlay == 1u ||
@@ -708,6 +792,10 @@ int main(int argc, char **argv)
                 (input.mouse_x < border_w || input.mouse_x >= border_w + game_w);
             /* UI actions may have moved, loaded, paused or changed screens. */
             soa_core_get_state(&st);
+            if (st.cur_map_idx != last_map_idx) {
+                pending_edges = 0u;
+                click_head = click_count = 0u;
+            }
             bool can_steer = st.screen_mode == SOA_SCREEN_IN_GAME &&
                 ui.active_panel == SOA_PANEL_NONE && !st.cnv_active && !st.paused;
             bool in_world = !in_border && game_mx >= 0 && game_mx < vp_w &&
@@ -717,8 +805,11 @@ int main(int argc, char **argv)
                 ui.touch_scout_mode = false;
             }
             const bool rmb_latch_active = ui.border_active && ui.touch_bar_visible && ui.touch_rmb_mode;
+            if (click_l) hold_move_armed = !ui_consumed && !border_consumed && !rmb_latch_active &&
+                !ui.touch_stick_active && can_steer && in_world;
+            if ((input.buttons_mask & SOA_IN_MOUSE_L) == 0u) hold_move_armed = false;
             bool hold_moved = false;
-            if (!ui_consumed && !rmb_latch_active && !ui.touch_stick_active && can_steer && in_world &&
+            if (hold_move_armed && !ui_consumed && !rmb_latch_active && !ui.touch_stick_active && can_steer && in_world &&
                 (input.buttons_mask & SOA_IN_MOUSE_L) != 0u &&
                 (input.pressed_edge_mask & SOA_IN_MOUSE_L) == 0u &&
                 (hold_move_next_ms == 0u || (int32_t)(now_ms - hold_move_next_ms) >= 0)) {
@@ -763,18 +854,22 @@ int main(int argc, char **argv)
                     core_in.mouse_y = clamped_my;
                 }
             }
-            if (core_in.pressed_edge_mask != 0u) {
-                pending_edges |= core_in.pressed_edge_mask;
-                pending_mx = core_in.mouse_x;
-                pending_my = core_in.mouse_y;
+            uint32_t click_edges = core_in.pressed_edge_mask & (SOA_IN_MOUSE_L | SOA_IN_MOUSE_R);
+            pending_edges |= core_in.pressed_edge_mask & ~(SOA_IN_MOUSE_L | SOA_IN_MOUSE_R);
+            if (click_edges != 0u && click_count < 16u) {
+                unsigned slot = (click_head + click_count) % 16u;
+                clicks[slot].edges = click_edges;
+                clicks[slot].x = core_in.mouse_x;
+                clicks[slot].y = core_in.mouse_y;
+                ++click_count;
             }
             bool moving = can_steer && (move_dx != 0 || move_dy != 0);
             bool move_requested = hold_moved || moving ||
                 (can_steer && in_world && !rmb_latch_active && (input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u);
             if (move_requested) ctx.world_idle_can_sleep = false;
-            bool active = !ctx.world_idle_can_sleep || moving || move_requested || interpolating || pending_edges != 0u ||
+            bool active = !ctx.world_idle_can_sleep || moving || move_requested || interpolating || pending_edges != 0u || click_count != 0u ||
                 ui_consumed || border_interacted || (input.buttons_mask & SOA_IN_MOUSE_L) != 0u;
-            if (active) accum_ns += dt_ns;
+            if (active) accum_ns += idle ? TICK_NS : dt_ns;
             unsigned ticks = 0;
             while (accum_ns >= TICK_NS && ticks < 4u) {
                 soa_core_get_state(&prev_st);
@@ -785,12 +880,21 @@ int main(int argc, char **argv)
                     last_prefetch_id = ctx.prefetch_map_asset_id;
                 }
                 core_in.pressed_edge_mask = pending_edges;
-                if (pending_edges != 0u) {
-                    core_in.mouse_x = pending_mx;
-                    core_in.mouse_y = pending_my;
+                pending_edges = 0u;
+                if (click_count != 0u) {
+                    core_in.pressed_edge_mask |= clicks[click_head].edges;
+                    core_in.mouse_x = clicks[click_head].x;
+                    core_in.mouse_y = clicks[click_head].y;
+                    click_head = (click_head + 1u) % 16u;
+                    --click_count;
                 }
                 soa_core_tick(&ctx, &core_in);
-                pending_edges = 0u;
+                soa_core_get_state(&st);
+                if (st.cur_map_idx != last_map_idx) {
+                    pending_edges = 0u;
+                    click_head = click_count = 0u;
+                    break;
+                }
                 core_in.pressed_edge_mask = 0u;
                 accum_ns -= TICK_NS;
                 ++ticks;
@@ -857,6 +961,17 @@ int main(int argc, char **argv)
                 pan_off_x = (int32_t)(px < -max_x ? -max_x : px > max_x ? max_x : px);
                 pan_off_y = (int32_t)(py < -max_y ? -max_y : py > max_y ? max_y : py);
             }
+            int32_t base_x = st.player_x - cam_w / 2, base_y = st.player_y - cam_h / 2;
+            int32_t limit_x = (int32_t)st.map_width * 64 - cam_w;
+            int32_t limit_y = (int32_t)st.map_height * 32 - cam_h;
+            if (limit_x < 0) limit_x = 0;
+            if (limit_y < 0) limit_y = 0;
+            int32_t min_x = -base_x, min_y = -base_y;
+            int32_t max_x = limit_x - base_x, max_y = limit_y - base_y;
+            if (pan_off_x < min_x) { pan_off_x = min_x; scout_rem_x = 0; }
+            if (pan_off_x > max_x) { pan_off_x = max_x; scout_rem_x = 0; }
+            if (pan_off_y < min_y) { pan_off_y = min_y; scout_rem_y = 0; }
+            if (pan_off_y > max_y) { pan_off_y = max_y; scout_rem_y = 0; }
             sdl.touch.pending_pan_dx = sdl.touch.pending_pan_dy = 0;
             float target_x = clamp_camera((float)st.player_x - (float)cam_w / 2.0f + (float)pan_off_x,
                                           (int32_t)st.map_width * 64 - cam_w);
@@ -877,6 +992,7 @@ int main(int argc, char **argv)
                 memcpy(prev_ent_ids, ent_ids, (size_t)ecnt * sizeof(*ent_ids));
                 accum_ns = 0;
                 pending_edges = 0u;
+                click_head = click_count = 0u;
             }
             float alpha_cam = dt_s * 12.0f;
             if (alpha_cam > 1.0f) alpha_cam = 1.0f;
@@ -890,6 +1006,7 @@ int main(int argc, char **argv)
             interpolating = st.player_x != prev_st.player_x || st.player_y != prev_st.player_y ||
                 ecnt != prev_ecnt || memcmp(ent_buf, prev_ent_buf, (size_t)ecnt * sizeof(*ent_buf)) != 0 ||
                 memcmp(ent_ids, prev_ent_ids, (size_t)ecnt * sizeof(*ent_ids)) != 0;
+            bool effects_were_active = fx_active || fading;
             fx_active = false;
             for (uint32_t i = 0; i < 32u; ++i) {
                 if (fx_ring[i].active && now_ms - fx_ring[i].start_ms >= 750u) fx_ring[i].active = 0;
@@ -907,10 +1024,13 @@ int main(int argc, char **argv)
             int32_t shake_y = shaking ? ((now_ms / 24u) % 2u == 0u ? 1 : -1) : 0;
             ui.cam_x = (int32_t)clamp_camera(cam_fx + (float)shake_x, (int32_t)st.map_width * 64 - cam_w);
             ui.cam_y = (int32_t)clamp_camera(cam_fy + (float)shake_y, (int32_t)st.map_height * 32 - cam_h);
+            float interp_alpha = (float)accum_ns / 40000000.0f;
+            if (interp_alpha > 1.0f) interp_alpha = 1.0f;
+            if (interp_alpha < 0.0f) interp_alpha = 0.0f;
             view = (SoaRenderView){
                 .cam_x = ui.cam_x, .cam_y = ui.cam_y, .has_cam_override = true,
                 .interp_alpha = (interpolating && !st.paused && !map_changed) ?
-                    ((float)accum_ns / 40000000.0f) : 1.0f,
+                    interp_alpha : 1.0f,
                 .prev_entities = prev_ent_buf, .prev_entity_count = prev_ecnt,
                 .entity_ids = ent_ids, .entity_id_count = ecnt,
                 .prev_entity_ids = prev_ent_ids, .prev_entity_id_count = prev_ecnt,
@@ -925,7 +1045,8 @@ int main(int argc, char **argv)
                 .fade_alpha = fading ? (uint8_t)(255u - fade_age * 255u / 160u) : 0u };
             ui.render_view = &view;
             touch_ring = soa_touch_ring(&sdl.touch, &ring_x, &ring_y, &ring_progress);
-            if (ui_consumed || active || ticks != 0u || fx_active || fading || shaking ||
+            if (max_frames >= 0 || ui.ui_notice_ticks > 0 || effects_were_active ||
+                ui_consumed || active || ticks != 0u || fx_active || fading || shaking ||
                 camera_settling || interpolating || touch_ring || click_ring ||
                 sdl.toast_text[0] != '\0' || ctx.hud_dirty_gen != last_hud_gen ||
                 frames_done == 0 || input.pressed_edge_mask != 0u || sdl.needs_redraw) {
@@ -938,8 +1059,8 @@ int main(int argc, char **argv)
                 soa_sdl_present(&sdl, fb_rgb565);
                 sdl.needs_redraw = false;
                 last_hud_gen = ctx.hud_dirty_gen;
+                frames_done++;
             }
-            frames_done++;
         }
         ui.render_view = NULL;
         if (dump_ppm != NULL) {

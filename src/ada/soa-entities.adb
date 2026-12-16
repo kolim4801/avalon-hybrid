@@ -6,11 +6,12 @@ package body SoA.Entities is
    use type System.Address;
    type Entity_Pool_Array is array (0 .. Max_Entities - 1) of Entity_Record;
    type Entity_Meta is record
-      Gen_Seed : U16 := 1;
       Count    : U16 := 0;
    end record;
 
    Meta : Entity_Meta;
+   Slot_Gen : array (0 .. Max_Entities - 1) of U16 := (others => 0);
+   Next_Slot : U16 := 0;
 
    function Pool_Base return System.Address is
    begin
@@ -23,18 +24,12 @@ package body SoA.Entities is
       Default_Rec : Entity_Record;
    begin
       Meta.Count := 0;
-      if Meta.Gen_Seed >= 65_000 then
-         Meta.Gen_Seed := 1;
-      else
-         Meta.Gen_Seed := Meta.Gen_Seed + 1;
-      end if;
       if Base /= System.Null_Address then
          declare
             Pool : Entity_Pool_Array with Address => Base, Import => True;
          begin
             for I in Pool'Range loop
                Pool (I) := Default_Rec;
-               Pool (I).Gen := Meta.Gen_Seed;
             end loop;
          end;
       end if;
@@ -52,20 +47,23 @@ package body SoA.Entities is
          Pool : Entity_Pool_Array with Address => Base, Import => True;
          Fresh : Entity_Record;
       begin
-         for I in Pool'Range loop
-            if not Pool (I).Active then
-               Fresh.Active := True;
-               Fresh.Kind := Kind;
-               Fresh.Gen := Pool (I).Gen;
-               if Fresh.Gen = 0 then
-                  Fresh.Gen := 1;
+         for Offset in Pool'Range loop
+            declare
+               I : constant Integer := (Integer (Next_Slot) + Offset) mod Max_Entities;
+            begin
+               if not Pool (I).Active then
+                  Fresh.Active := True;
+                  Fresh.Kind := Kind;
+                  Slot_Gen (I) := (if Slot_Gen (I) = U16'Last then 1 else Slot_Gen (I) + 1);
+                  Fresh.Gen := Slot_Gen (I);
+                  Pool (I) := Fresh;
+                  Meta.Count := Meta.Count + 1;
+                  Next_Slot := U16 ((I + 1) mod Max_Entities);
+                  Out_Handle := (Idx => U16 (I), Gen => Fresh.Gen);
+                  Ok := True;
+                  return;
                end if;
-               Pool (I) := Fresh;
-               Meta.Count := Meta.Count + 1;
-               Out_Handle := (Idx => U16 (I), Gen => Fresh.Gen);
-               Ok := True;
-               return;
-            end if;
+            end;
          end loop;
       end;
    end Alloc_Entity;
@@ -82,11 +80,6 @@ package body SoA.Entities is
          if Pool (Integer (H.Idx)).Active and then Pool (Integer (H.Idx)).Gen = H.Gen then
             Pool (Integer (H.Idx)).Active := False;
             Pool (Integer (H.Idx)).Kind := Kind_None;
-            if Pool (Integer (H.Idx)).Gen = U16'Last then
-               Pool (Integer (H.Idx)).Gen := 1;
-            else
-               Pool (Integer (H.Idx)).Gen := Pool (Integer (H.Idx)).Gen + 1;
-            end if;
             if Meta.Count > 0 then
                Meta.Count := Meta.Count - 1;
             end if;

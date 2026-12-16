@@ -6,6 +6,8 @@ package body SoA.Pathfinding is
    use System;
    use System.Storage_Elements;
 
+   subtype I64 is Integer_64;
+
    type Node_I16_Arr is array (0 .. Max_Nodes - 1) of I16;
    type Node_I32_Arr is array (0 .. Max_Nodes - 1) of I32;
    type Node_U8_Arr  is array (0 .. Max_Nodes - 1) of U8;
@@ -29,18 +31,20 @@ package body SoA.Pathfinding is
    is
       Idx : U64;
    begin
-      if X < 0 or else Y < 0 or else X >= I16 (Map_W) or else Y >= I16 (Map_H) then
+      if X < 0 or else Y < 0 or else I32 (X) >= I32 (Map_W)
+        or else I32 (Y) >= I32 (Map_H)
+      then
          return False;
       end if;
       if Col_Addr = System.Null_Address or else Col_Bytes = 0 then
          return True;
       end if;
       Idx := U64 (Y) * U64 (Map_W) + U64 (X);
-      if Idx >= Col_Bytes then
-         return True;
+      if Idx >= Col_Bytes or else Idx > U64 (Storage_Offset'Last) then
+         return False;
       end if;
       declare
-         Col_Map : Storage_Array (0 .. Storage_Offset (Col_Bytes - 1))
+         Col_Map : Storage_Array (0 .. Storage_Offset (Idx))
            with Address => Col_Addr, Import => True;
       begin
          if Col_Map (Storage_Offset (Idx)) = 0 then
@@ -63,6 +67,44 @@ package body SoA.Pathfinding is
    begin
       return 10 * (DX + DY) - 6 * I32'Min (DX, DY);
    end Heuristic;
+
+   function Tile_Seg_Clear
+     (X0, Y0, X1, Y1 : I16;
+      Map_W, Map_H   : U16;
+      Col_Addr       : System.Address;
+      Col_Bytes      : U64;
+      Door_Clears    : Door_Clear_Arr) return Boolean
+   is
+      X : I16 := X0;
+      Y : I16 := Y0;
+      DX : constant I64 := abs (I64 (X1) - I64 (X0));
+      DY : constant I64 := abs (I64 (Y1) - I64 (Y0));
+      SX : constant I16 := (if X1 > X0 then 1 else -1);
+      SY : constant I16 := (if Y1 > Y0 then 1 else -1);
+      IX, IY : I64 := 0;
+      Decision : I64;
+
+      function Walkable (TX, TY : I16) return Boolean is
+        (Is_Walkable (TX, TY, Map_W, Map_H, Col_Addr, Col_Bytes, Door_Clears));
+   begin
+      if not Walkable (X, Y) then return False; end if;
+      while IX < DX or else IY < DY loop
+         Decision := (1 + 2 * IX) * DY - (1 + 2 * IY) * DX;
+         if Decision = 0 then
+            if not Walkable (X + SX, Y) or else not Walkable (X, Y + SY) then
+               return False;
+            end if;
+            X := X + SX; Y := Y + SY;
+            IX := IX + 1; IY := IY + 1;
+         elsif Decision < 0 then
+            X := X + SX; IX := IX + 1;
+         else
+            Y := Y + SY; IY := IY + 1;
+         end if;
+         if not Walkable (X, Y) then return False; end if;
+      end loop;
+      return True;
+   end Tile_Seg_Clear;
 
    procedure Find_Path
      (Start_X   : I16;
@@ -93,7 +135,6 @@ package body SoA.Pathfinding is
    is
       Work_Addr : constant System.Address :=
         SoA.Arenas.Arena_Subptr (SoA.Arenas.Level_Addr, SoA.Arenas.Level_Path_Off);
-      Local_Work : Path_Workspace;
       DX_Arr : constant array (0 .. 7) of I16 := (1, -1, 0, 0, 1, 1, -1, -1);
       DY_Arr : constant array (0 .. 7) of I16 := (0, 0, 1, -1, 1, -1, 1, -1);
 
@@ -105,10 +146,11 @@ package body SoA.Pathfinding is
          Found_Slot : Integer;
          Goal_Node  : Integer := -1;
          Cur        : Integer;
-         Rev_X      : Waypoint_Coords := (others => 0);
-         Rev_Y      : Waypoint_Coords := (others => 0);
+         Rev_X      : Node_I16_Arr;
+         Rev_Y      : Node_I16_Arr;
          Rev_N      : Natural := 0;
          Step_Cost  : I32;
+         Reached_Goal : Boolean := False;
       begin
          W.State := (others => 0);
          W.Open_X (0) := Start_X;
@@ -132,12 +174,18 @@ package body SoA.Pathfinding is
 
             if W.Open_X (Best_Idx) = Goal_X and then W.Open_Y (Best_Idx) = Goal_Y then
                Goal_Node := Best_Idx;
+               Reached_Goal := True;
                exit;
             end if;
             W.State (Best_Idx) := 2;
 
             for Dir in 0 .. 7 loop
                Step_Cost := (if Dir < 4 then 10 else 14);
+               if I32 (W.Open_X (Best_Idx)) + I32 (DX_Arr (Dir)) not in I32 (I16'First) .. I32 (I16'Last)
+                 or else I32 (W.Open_Y (Best_Idx)) + I32 (DY_Arr (Dir)) not in I32 (I16'First) .. I32 (I16'Last)
+               then
+                  goto Next_Tile;
+               end if;
                NX := W.Open_X (Best_Idx) + DX_Arr (Dir);
                NY := W.Open_Y (Best_Idx) + DY_Arr (Dir);
                if Is_Walkable (NX, NY, Map_W, Map_H, Col_Addr, Col_Bytes, Door_Clears)
@@ -174,30 +222,56 @@ package body SoA.Pathfinding is
                      Node_Count := Node_Count + 1;
                   end if;
                end if;
+               <<Next_Tile>>
+               null;
             end loop;
          end loop;
 
+         if Goal_Node < 0 then
+            Best_F := I32'Last;
+            for I in 0 .. Node_Count - 1 loop
+               if Heuristic (W.Open_X (I), W.Open_Y (I), Goal_X, Goal_Y) < Best_F then
+                  Best_F := Heuristic (W.Open_X (I), W.Open_Y (I), Goal_X, Goal_Y);
+                  Goal_Node := I;
+               end if;
+            end loop;
+         end if;
          if Goal_Node >= 0 then
             Cur := Goal_Node;
-            while Cur >= 0 and then Rev_N < Max_Waypoints loop
+            while Cur >= 0 and then Rev_N < Max_Nodes loop
                Rev_X (Rev_N) := W.Open_X (Cur);
                Rev_Y (Rev_N) := W.Open_Y (Cur);
                Rev_N := Rev_N + 1;
                Cur := Integer (W.Parent_Idx (Cur));
             end loop;
-            --  Never expose a suffix whose first waypoint skips the start.
             if Cur >= 0 then return; end if;
-            Out_Path.Count := U16 (Rev_N);
-            Out_Path.Found := True;
-            for K in 0 .. Rev_N - 1 loop
-               Out_Path.X (K) := Rev_X (Rev_N - 1 - K);
-               Out_Path.Y (K) := Rev_Y (Rev_N - 1 - K);
+            Cur := Rev_N - 1;
+            for K in 0 .. Max_Waypoints - 1 loop
+               Out_Path.X (K) := Rev_X (Cur);
+               Out_Path.Y (K) := Rev_Y (Cur);
+               Out_Path.Count := U16 (K + 1);
+               exit when Cur = 0 or else K = Max_Waypoints - 1;
+               if Rev_N > Max_Waypoints then
+                  for J in 0 .. Cur - 2 loop
+                     if Tile_Seg_Clear (Rev_X (Cur), Rev_Y (Cur), Rev_X (J), Rev_Y (J),
+                                        Map_W, Map_H, Col_Addr, Col_Bytes, Door_Clears)
+                     then
+                        Cur := J + 1;
+                        exit;
+                     end if;
+                  end loop;
+               end if;
+               Cur := Cur - 1;
             end loop;
+            Out_Path.Found := True;
+            Out_Path.Path_Partial := not Reached_Goal or else Cur /= 0;
          end if;
       end Run_On_Work;
    begin
-      Out_Path := (Count => 0, X => (others => 0), Y => (others => 0), Found => False);
+      Out_Path := (others => <>);
+      Out_Path.Path_Partial := True;
       if Map_W = 0 or else Map_H = 0
+        or else Map_W > U16 (I16'Last) or else Map_H > U16 (I16'Last)
         or else not Is_Walkable (Start_X, Start_Y, Map_W, Map_H, Col_Addr, Col_Bytes, Door_Clears)
         or else not Is_Walkable (Goal_X, Goal_Y, Map_W, Map_H, Col_Addr, Col_Bytes, Door_Clears)
       then
@@ -209,6 +283,7 @@ package body SoA.Pathfinding is
          Out_Path.X (0) := Start_X;
          Out_Path.Y (0) := Start_Y;
          Out_Path.Found := True;
+         Out_Path.Path_Partial := False;
          return;
       end if;
 
@@ -219,7 +294,11 @@ package body SoA.Pathfinding is
             Run_On_Work (Arena_Work);
          end;
       else
-         Run_On_Work (Local_Work);
+         declare
+            Local_Work : Path_Workspace;
+         begin
+            Run_On_Work (Local_Work);
+         end;
       end if;
    end Find_Path;
 
@@ -236,49 +315,18 @@ package body SoA.Pathfinding is
       Next   : Natural;
       Kept   : Natural := 1;
 
-      function Visible (A, B : Natural) return Boolean is
-         X : I16 := Path.X (A);
-         Y : I16 := Path.Y (A);
-         DX : constant Integer_64 := abs (Integer_64 (Path.X (B)) - Integer_64 (X));
-         DY : constant Integer_64 := abs (Integer_64 (Path.Y (B)) - Integer_64 (Y));
-         SX : constant I16 := (if Path.X (B) > X then 1 else -1);
-         SY : constant I16 := (if Path.Y (B) > Y then 1 else -1);
-         IX, IY : Integer_64 := 0;
-         Decision : Integer_64;
-
-         function Walkable (TX, TY : I16) return Boolean is
-         begin
-            return Is_Walkable (TX, TY, Map_W, Map_H, Col_Addr, Col_Bytes, Door_Clears);
-         end Walkable;
-      begin
-         if not Walkable (X, Y) then return False; end if;
-         --  Traverse tile boundaries in order; a corner touches both neighbors.
-         while IX < DX or else IY < DY loop
-            Decision := (1 + 2 * IX) * DY - (1 + 2 * IY) * DX;
-            if Decision = 0 then
-               if not Walkable (X + SX, Y) or else not Walkable (X, Y + SY) then
-                  return False;
-               end if;
-               X := X + SX; Y := Y + SY;
-               IX := IX + 1; IY := IY + 1;
-            elsif Decision < 0 then
-               X := X + SX; IX := IX + 1;
-            else
-               Y := Y + SY; IY := IY + 1;
-            end if;
-            if not Walkable (X, Y) then return False; end if;
-         end loop;
-         return True;
-      end Visible;
    begin
-      if not Path.Found or else Path.Count < 3 or else Path.Count > Max_Waypoints then
+      if Map_W > U16 (I16'Last) or else Map_H > U16 (I16'Last)
+        or else not Path.Found or else Path.Count < 3 or else Path.Count > Max_Waypoints then
          return;
       end if;
       Last := Natural (Path.Count) - 1;
       while Anchor < Last loop
          Next := Anchor + 1;
          for J in reverse Anchor + 2 .. Last loop
-            if Visible (Anchor, J) then
+            if Tile_Seg_Clear (Path.X (Anchor), Path.Y (Anchor), Path.X (J), Path.Y (J),
+                               Map_W, Map_H, Col_Addr, Col_Bytes, Door_Clears)
+            then
                Next := J;
                exit;
             end if;
@@ -291,33 +339,138 @@ package body SoA.Pathfinding is
       Path.Count := U16 (Kept);
    end Smooth_Path;
 
-   --  Helper methods and logic
-   
    function Read_Tile_Mask16
-     (Map_W, Map_H : U16;
-      Addr : System.Address;
-      Bytes : U64;
+     (Map_W    : U16;
+      Addr     : System.Address;
+      Bytes    : U64;
       Is_Mask16 : Boolean;
-      TX, TY : I32) return U16
+      TX, TY   : I64) return U16
    is
       Idx : constant U64 := U64 (TY) * U64 (Map_W) + U64 (TX);
+      Off : constant U64 := (if Is_Mask16 then Idx * 2 else Idx);
+      Last : constant U64 := (if Is_Mask16 then Off + 1 else Off);
    begin
-      if TX < 0 or else TY < 0 or else TX >= I32 (Map_W) or else TY >= I32 (Map_H) or else Addr = System.Null_Address then
+      if Addr = System.Null_Address or else Last >= Bytes
+        or else Last > U64 (Storage_Offset'Last)
+      then
          return 16#FFFF#;
       end if;
-      if Bytes = 0 then return 0; end if;
       declare
-         Mem : Storage_Array (0 .. Storage_Offset (Bytes - 1)) with Address => Addr, Import => True;
+         Mem : Storage_Array (0 .. Storage_Offset (Last)) with Address => Addr, Import => True;
+         Low : constant U16 := U16 (Mem (Storage_Offset (Off)));
       begin
          if Is_Mask16 then
-            if Idx * 2 + 1 >= Bytes then return 0; end if;
-            return U16 (Mem (Storage_Offset (Idx * 2))) or Shift_Left (U16 (Mem (Storage_Offset (Idx * 2 + 1))), 8);
-         else
-            if Idx >= Bytes then return 0; end if;
-            return (if Mem (Storage_Offset (Idx)) /= 0 then 16#FFFF# else 0);
+            return Low or Shift_Left (U16 (Mem (Storage_Offset (Last))), 8);
          end if;
+         return (if Low /= 0 then 16#FFFF# else 0);
       end;
    end Read_Tile_Mask16;
+
+   function In_Walk_Area (X, Y : I32; Map_W, Map_H : U16) return Boolean is
+     (X >= 24 and then X < I32 (Map_W) * 64 - 24
+      and then Y >= 12 and then Y < I32 (Map_H) * 32 - 12);
+
+   function Circle_Contains (DX, DY, R : I64; Touch : Boolean) return Boolean is
+      X : constant I64 := abs DX;
+      Y : constant I64 := abs DY;
+      Rest, Y2 : U64;
+   begin
+      if X > R or else Y > R then return False; end if;
+      --  Bound each square before converting and subtract before adding.
+      Rest := U64 (R) ** 2 - U64 (X) ** 2;
+      Y2 := U64 (Y) ** 2;
+      return Y2 < Rest or else (Touch and then Y2 = Rest);
+   end Circle_Contains;
+
+   --  Geometry uses map coordinates with Y doubled. Segment endpoints have
+   --  already been bounded by the map, so the dot and cross products fit I64.
+   type Segment is record
+      X, Y, DX, DY : I64;
+   end record;
+
+   function Make_Segment (X0, Y0, X1, Y1 : I32) return Segment is
+     (I64 (X0), 2 * I64 (Y0), I64 (X1) - I64 (X0), 2 * (I64 (Y1) - I64 (Y0)));
+
+   function Hits_Circle (S : Segment; X, Y, R : I64; Touch : Boolean) return Boolean is
+      AX : constant I64 := X - S.X;
+      AY : constant I64 := Y - S.Y;
+      Dot : constant I64 := AX * S.DX + AY * S.DY;
+      Len2 : constant I64 := S.DX ** 2 + S.DY ** 2;
+      Cross2, Limit : Long_Long_Float;
+   begin
+      if Dot <= 0 then return Circle_Contains (AX, AY, R, Touch); end if;
+      if Dot >= Len2 then return Circle_Contains (AX - S.DX, AY - S.DY, R, Touch); end if;
+      Cross2 := Long_Long_Float (AX * S.DY - AY * S.DX) ** 2;
+      Limit := Long_Long_Float (Len2) * Long_Long_Float (R) ** 2;
+      return Cross2 < Limit or else (Touch and then Cross2 = Limit);
+   end Hits_Circle;
+
+   function Hits_Box (S : Segment; X, Y, Half_W, Half_H : I64) return Boolean is
+      AX : constant I64 := S.X - X;
+      AY : constant I64 := S.Y - Y;
+      BX : constant I64 := AX + S.DX;
+      BY : constant I64 := AY + S.DY;
+   begin
+      return I64'Min (AX, BX) <= Half_W and then I64'Max (AX, BX) >= -Half_W
+        and then I64'Min (AY, BY) <= Half_H and then I64'Max (AY, BY) >= -Half_H
+        and then abs (AX * S.DY - AY * S.DX)
+          <= Half_W * abs S.DY + Half_H * abs S.DX;
+   end Hits_Box;
+
+   function Mask_Clear
+     (S : Segment; R : I64; Map_W, Map_H : U16;
+      Addr : System.Address; Bytes : U64; Is_Mask16 : Boolean) return Boolean
+   is
+      Last_X : constant I64 := S.X + S.DX;
+      Last_Y : constant I64 := S.Y + S.DY;
+      Low_Y  : constant I64 := I64'Min (S.Y, Last_Y);
+      High_Y : constant I64 := I64'Max (S.Y, Last_Y);
+      X0, X1, CX, CY : I64;
+      Mask : U16;
+   begin
+      if Bytes = 0 then return True; end if;
+      for TY in I64'Max (0, (Low_Y - R - 1) / 64)
+        .. I64'Min (I64 (Map_H) - 1, (High_Y + R) / 64)
+      loop
+         --  Limit each tile row to the swept area's X range.
+         X0 := S.X;
+         X1 := Last_X;
+         if S.DY /= 0 then
+            X0 := S.X + S.DX * (I64'Max (Low_Y, TY * 64 - R) - S.Y) / S.DY;
+            X1 := S.X + S.DX * (I64'Min (High_Y, TY * 64 + 64 + R) - S.Y) / S.DY;
+         end if;
+         for TX in I64'Max (0, (I64'Min (X0, X1) - R - 2) / 64)
+           .. I64'Min (I64 (Map_W) - 1, (I64'Max (X0, X1) + R + 1) / 64)
+         loop
+            Mask := Read_Tile_Mask16 (Map_W, Addr, Bytes, Is_Mask16, TX, TY);
+            if Mask /= 0 then
+               for Bit in 0 .. 15 loop
+                  if (Mask and Shift_Left (U16'(1), Bit)) /= 0 then
+                     CX := TX * 64 + I64 (Bit mod 4) * 16 + 8;
+                     CY := TY * 64 + I64 (3 - Bit / 4) * 16 + 8;
+                     if S.DX = 0 and then S.DY = 0 then
+                        if Circle_Contains (I64'Max (0, abs (S.X - CX) - 8),
+                                            I64'Max (0, abs (S.Y - CY) - 8), R, True)
+                        then
+                           return False;
+                        end if;
+                     elsif Hits_Box (S, CX, CY, 8 + R, 8)
+                       or else (R > 0 and then
+                         (Hits_Box (S, CX, CY, 8, 8 + R)
+                          or else Hits_Circle (S, CX - 8, CY - 8, R, True)
+                          or else Hits_Circle (S, CX - 8, CY + 8, R, True)
+                          or else Hits_Circle (S, CX + 8, CY - 8, R, True)
+                          or else Hits_Circle (S, CX + 8, CY + 8, R, True)))
+                     then
+                        return False;
+                     end if;
+                  end if;
+               end loop;
+            end if;
+         end loop;
+      end loop;
+      return True;
+   end Mask_Clear;
 
    function Can_Stand_At
      (Px, Py       : I32;
@@ -330,53 +483,31 @@ package body SoA.Pathfinding is
       Cur_X        : I32 := -1;
       Cur_Y        : I32 := -1) return Boolean
    is
-      Rsum, Rsum2, DXN, DYN, D2N : Integer_64;
-      DXO, DYO, D2O : Integer_64;
-      R, R2 : Integer_64;
-      TX0, TX1, TY0, TY1 : I32;
-      Mask : U16;
-      SX, SY : I32;
-      CX, CY : I32;
-      DX, DY : Integer_64;
+      R, DX, DY, Old_DX, Old_DY : I64;
    begin
-      if Map_W = 0 or else Map_H = 0 then return False; end if;
-      if Px < 24 or else Px >= I32 (Map_W) * 64 - 24 or else Py < 12 or else Py >= I32 (Map_H) * 32 - 12 then return False; end if;
+      if Actor_Radius < 0 or else not In_Walk_Area (Px, Py, Map_W, Map_H) then
+         return False;
+      end if;
       for B of Blockers loop
-         if B.Active then
-            Rsum := Integer_64 (Actor_Radius + B.Radius); Rsum2 := Rsum * Rsum;
-            DXN := Integer_64 (Px - B.X); DYN := Integer_64 (2 * (Py - B.Y));
-            D2N := DXN * DXN + DYN * DYN;
-            if D2N < Rsum2 then
-               if Cur_X >= 0 then
-                  DXO := Integer_64 (Cur_X - B.X); DYO := Integer_64 (2 * (Cur_Y - B.Y)); D2O := DXO * DXO + DYO * DYO;
-                  if D2O < Rsum2 and then D2N > D2O then null; else return False; end if;
-               else
+         if B.Active and then B.Radius > 0 then
+            R := I64 (Actor_Radius) + I64 (B.Radius);
+            DX := I64 (Px) - I64 (B.X);
+            DY := 2 * (I64 (Py) - I64 (B.Y));
+            if Circle_Contains (DX, DY, R, False) then
+               if Cur_X < 0 then return False; end if;
+               Old_DX := I64 (Cur_X) - I64 (B.X);
+               Old_DY := 2 * (I64 (Cur_Y) - I64 (B.Y));
+               if not Circle_Contains (Old_DX, Old_DY, R, False)
+                 or else Long_Long_Float (DX) ** 2 + Long_Long_Float (DY) ** 2
+                   <= Long_Long_Float (Old_DX) ** 2 + Long_Long_Float (Old_DY) ** 2
+               then
                   return False;
                end if;
             end if;
          end if;
       end loop;
-      if Col_Addr /= System.Null_Address and then Col_Bytes > 0 then
-         R := Integer_64 (Actor_Radius + 10); R2 := R * R;
-         TX0 := I32'Max (0, (Px - I32 (R)) / 64); TX1 := I32'Min (I32 (Map_W) - 1, (Px + I32 (R)) / 64);
-         TY0 := I32'Max (0, (Py - I32 (R) / 2 - 4) / 32); TY1 := I32'Min (I32 (Map_H) - 1, (Py + I32 (R) / 2 + 4) / 32);
-         for TY in TY0 .. TY1 loop
-            for TX in TX0 .. TX1 loop
-               Mask := Read_Tile_Mask16 (Map_W, Map_H, Col_Addr, Col_Bytes, Is_Mask16, TX, TY);
-               if Mask /= 0 then
-                  for Bit in 0 .. 15 loop
-                     if (Mask and Shift_Left (U16'(1), Bit)) /= 0 then
-                        SX := I32 (Bit mod 4); SY := I32 (3 - Bit / 4);
-                        CX := TX * 64 + SX * 16 + 8; CY := TY * 32 + SY * 8 + 4;
-                        DX := Integer_64 (Px - CX); DY := Integer_64 (2 * (Py - CY));
-                        if DX * DX + DY * DY < R2 then return False; end if;
-                     end if;
-                  end loop;
-               end if;
-            end loop;
-         end loop;
-      end if;
-      return True;
+      return Mask_Clear (Make_Segment (Px, Py, Px, Py), I64 (Actor_Radius),
+                         Map_W, Map_H, Col_Addr, Col_Bytes, Is_Mask16);
    end Can_Stand_At;
 
    procedure Find_Path_Px
@@ -394,7 +525,8 @@ package body SoA.Pathfinding is
       Out_Path     : out Path_Result)
    is
       function Cell_Ok (GX, GY : I32) return Boolean is
-        (GX >= 0 and then GY >= 0 and then GX < I32 (Map_W) * 2 and then GY < I32 (Map_H) * 2
+        (Map_W > 0 and then Map_H > 0
+         and then GX >= 0 and then GY >= 0 and then GX < I32 (Map_W) * 2 and then GY < I32 (Map_H) * 2
          and then Can_Stand_At
            (GX * 32 + 16, GY * 16 + 8, Actor_Radius, Map_W, Map_H, Col_Addr, Col_Bytes, Is_Mask16, Blockers));
 
@@ -407,9 +539,9 @@ package body SoA.Pathfinding is
       Cur_GGX : I32 := GGX;
       Cur_GGY : I32 := GGY;
       Found_Cell : Boolean := False;
+      Goal_Adjusted : Boolean := False;
       Work_Addr : constant System.Address :=
         SoA.Arenas.Arena_Subptr (SoA.Arenas.Level_Addr, SoA.Arenas.Level_Path_Off);
-      Local_Work : Path_Workspace;
       DX_Arr : constant array (0 .. 7) of I16 := (1, -1, 0, 0, 1, 1, -1, -1);
       DY_Arr : constant array (0 .. 7) of I16 := (0, 0, 1, -1, 1, -1, 1, -1);
 
@@ -430,34 +562,41 @@ package body SoA.Pathfinding is
          Rev_Y      : Node_I16_Arr := (others => 0);
          Rev_N      : Natural := 0;
 
-         function Cell_Seg_Clear (X0, Y0, X1, Y1 : I16) return Boolean is
-            AX : I16 := X0;
-            AY : I16 := Y0;
-            DX : constant Integer_64 := abs (Integer_64 (X1) - Integer_64 (X0));
-            DY : constant Integer_64 := abs (Integer_64 (Y1) - Integer_64 (Y0));
-            SX : constant I16 := (if X1 > X0 then 1 else -1);
-            SY : constant I16 := (if Y1 > Y0 then 1 else -1);
-            IX, IY : Integer_64 := 0;
-            Dec : Integer_64;
+         function Pixel_Seg_Clear (X0, Y0, X1, Y1 : I32) return Boolean is
+            DX : constant I64 := I64 (X1) - I64 (X0);
+            DY : constant I64 := I64 (Y1) - I64 (Y0);
+            Steps : constant I64 := I64'Max (1, I64'Max (abs DX, 2 * abs DY));
+            S : constant Segment := Make_Segment (X0, Y0, X1, Y1);
          begin
-            while IX < DX or else IY < DY loop
-               Dec := (1 + 2 * IX) * DY - (1 + 2 * IY) * DX;
-               if Dec = 0 then
-                  if not Cell_Ok (I32 (AX + SX), I32 (AY)) or else not Cell_Ok (I32 (AX), I32 (AY + SY)) then
-                     return False;
-                  end if;
-                  AX := AX + SX; AY := AY + SY;
-                  IX := IX + 1; IY := IY + 1;
-               elsif Dec < 0 then
-                  AX := AX + SX; IX := IX + 1;
-               else
-                  AY := AY + SY; IY := IY + 1;
+            if not Mask_Clear (S, I64 (Actor_Radius),
+                               Map_W, Map_H, Col_Addr, Col_Bytes, Is_Mask16) then
+               return False;
+            end if;
+            for B of Blockers loop
+               if B.Active and then I64 (Actor_Radius) + I64 (B.Radius) > 0
+                 and then Hits_Circle (S, I64 (B.X), 2 * I64 (B.Y),
+                                       I64 (Actor_Radius) + I64 (B.Radius), False)
+               then return False; end if;
+            end loop;
+            for K in 0 .. Steps loop
+               if not Can_Stand_At
+                 (I32 (I64 (X0) + DX * K / Steps), I32 (I64 (Y0) + DY * K / Steps),
+                  Actor_Radius, Map_W, Map_H, Col_Addr, Col_Bytes, Is_Mask16, Blockers)
+               then
+                  return False;
                end if;
-               if not Cell_Ok (I32 (AX), I32 (AY)) then return False; end if;
             end loop;
             return True;
-         end Cell_Seg_Clear;
+         end Pixel_Seg_Clear;
+
+         function Cell_Seg_Clear (X0, Y0, X1, Y1 : I16) return Boolean is
+           (Pixel_Seg_Clear (I32 (X0) * 32 + 16, I32 (Y0) * 16 + 8,
+                             I32 (X1) * 32 + 16, I32 (Y1) * 16 + 8));
       begin
+         if not Pixel_Seg_Clear (Start_Px, Start_Py, I32 (SX16) * 32 + 16,
+                                 I32 (SY16) * 16 + 8) then
+            return;
+         end if;
          W.State := (others => 0);
          W.Open_X (0) := SX16;
          W.Open_Y (0) := SY16;
@@ -486,9 +625,15 @@ package body SoA.Pathfinding is
 
             for Dir in 0 .. 7 loop
                Step_Cost := (if Dir < 4 then 10 else 14);
+               if I32 (W.Open_X (Best_Idx)) + I32 (DX_Arr (Dir)) not in I32 (I16'First) .. I32 (I16'Last)
+                 or else I32 (W.Open_Y (Best_Idx)) + I32 (DY_Arr (Dir)) not in I32 (I16'First) .. I32 (I16'Last)
+               then
+                  goto Next_Cell;
+               end if;
                NX := W.Open_X (Best_Idx) + DX_Arr (Dir);
                NY := W.Open_Y (Best_Idx) + DY_Arr (Dir);
                if Cell_Ok (I32 (NX), I32 (NY))
+                 and then Cell_Seg_Clear (W.Open_X (Best_Idx), W.Open_Y (Best_Idx), NX, NY)
                  and then (Dir < 4 or else
                    (Cell_Ok (I32 (NX), I32 (W.Open_Y (Best_Idx)))
                     and then Cell_Ok (I32 (W.Open_X (Best_Idx)), I32 (NY))))
@@ -520,6 +665,8 @@ package body SoA.Pathfinding is
                      Node_Count := Node_Count + 1;
                   end if;
                end if;
+               <<Next_Cell>>
+               null;
             end loop;
          end loop;
 
@@ -580,17 +727,29 @@ package body SoA.Pathfinding is
                end loop;
                Out_Path.Count := U16 (Kept);
                Out_Path.Found := True;
+               Out_Path.Path_Partial := Goal_Adjusted or else Anchor /= Rev_N - 1
+                 or else Fwd_X (Rev_N - 1) /= GX16 or else Fwd_Y (Rev_N - 1) /= GY16
+                 or else not Pixel_Seg_Clear (I32 (GX16) * 32 + 16, I32 (GY16) * 16 + 8,
+                                              Goal_Px, Goal_Py);
             end;
          end if;
       end Run_Px_On_Work;
    begin
-      Out_Path := (Count => 0, X => (others => 0), Y => (others => 0), Found => False);
-      if Map_W = 0 or else Map_H = 0 then return; end if;
+      Out_Path := (Count => 0, X => (others => 0), Y => (others => 0),
+                   Found => False, Path_Partial => True);
+      if Map_W = 0 or else Map_H = 0 or else Actor_Radius < 0
+        or else Start_Px < 0 or else Start_Py < 0 or else Goal_Px < 0 or else Goal_Py < 0
+        or else Start_Px >= I32 (Map_W) * 64 or else Goal_Px >= I32 (Map_W) * 64
+        or else Start_Py >= I32 (Map_H) * 32 or else Goal_Py >= I32 (Map_H) * 32
+        or else SGX > I32 (I16'Last) or else SGY > I32 (I16'Last)
+        or else GGX > I32 (I16'Last) or else GGY > I32 (I16'Last)
+      then return; end if;
 
       if not Cell_Ok (GGX, GGY) then
+         Goal_Adjusted := True;
          for Step in 1 .. 24 loop
-            Cur_GGX := GGX + ((SGX - GGX) * I32 (Step)) / 24;
-            Cur_GGY := GGY + ((SGY - GGY) * I32 (Step)) / 24;
+            Cur_GGX := GGX + I32 ((I64 (SGX) - I64 (GGX)) * I64 (Step) / 24);
+            Cur_GGY := GGY + I32 ((I64 (SGY) - I64 (GGY)) * I64 (Step) / 24);
             if Cell_Ok (Cur_GGX, Cur_GGY) then Found_Cell := True; exit; end if;
          end loop;
          if not Found_Cell then return; end if;
@@ -600,7 +759,8 @@ package body SoA.Pathfinding is
          Found_Cell := False;
          for DY in -1 .. 1 loop
             for DX in -1 .. 1 loop
-               if Cell_Ok (SGX + I32 (DX), SGY + I32 (DY)) then
+               if SGX + I32 (DX) <= I32 (I16'Last) and then SGY + I32 (DY) <= I32 (I16'Last)
+                 and then Cell_Ok (SGX + I32 (DX), SGY + I32 (DY)) then
                   Cur_SGX := SGX + I32 (DX); Cur_SGY := SGY + I32 (DY);
                   Found_Cell := True; exit;
                end if;
@@ -610,14 +770,6 @@ package body SoA.Pathfinding is
          if not Found_Cell then return; end if;
       end if;
 
-      if Cur_SGX = Cur_GGX and then Cur_SGY = Cur_GGY then
-         Out_Path.Count := 1;
-         Out_Path.X (0) := I16 (Cur_GGX);
-         Out_Path.Y (0) := I16 (Cur_GGY);
-         Out_Path.Found := True;
-         return;
-      end if;
-
       if Work_Addr /= System.Null_Address then
          declare
             Arena_Work : Path_Workspace with Address => Work_Addr, Import => True;
@@ -625,7 +777,11 @@ package body SoA.Pathfinding is
             Run_Px_On_Work (Arena_Work);
          end;
       else
-         Run_Px_On_Work (Local_Work);
+         declare
+            Local_Work : Path_Workspace;
+         begin
+            Run_Px_On_Work (Local_Work);
+         end;
       end if;
    end Find_Path_Px;
 
@@ -637,34 +793,21 @@ package body SoA.Pathfinding is
       Is_Mask16      : Boolean;
       Blockers       : Blocker_Arr := Empty_Blockers) return Boolean
    is
-      DX : constant I32 := X2 - X1; DY : constant I32 := Y2 - Y1;
-      Steps : constant I32 := I32'Max (1, I32'Max (abs (DX) / 8, abs (DY) / 4));
-      PX, PY : I32;
-      TX, TY : I32;
-      M : U16;
-      SX, SY, Bit : Natural;
-      R2 : Integer_64;
+      S : constant Segment := Make_Segment (X1, Y1, X2, Y2);
    begin
-      for K in 1 .. Steps - 1 loop
-         PX := X1 + I32 ((Integer_64 (DX) * Integer_64 (K)) / Integer_64 (Steps));
-         PY := Y1 + I32 ((Integer_64 (DY) * Integer_64 (K)) / Integer_64 (Steps));
-         TX := PX / 64; TY := PY / 32;
-         if TX >= 0 and then TY >= 0 and then TX < I32 (Map_W) and then TY < I32 (Map_H) then
-            if Los_Addr /= System.Null_Address and then Los_Bytes > 0 then
-               M := Read_Tile_Mask16 (Map_W, Map_H, Los_Addr, Los_Bytes, Is_Mask16, TX, TY);
-               SX := Natural ((PX mod 64) / 16); SY := Natural ((PY mod 32) / 8);
-               Bit := SX + (3 - SY) * 4;
-               if (M and Shift_Left (U16'(1), Bit)) /= 0 then return False; end if;
-            end if;
-         end if;
-         for B of Blockers loop
-            if B.Active and then B.Blocks_Los then
-               R2 := Integer_64 (B.Radius) * Integer_64 (B.Radius);
-               if not (Integer_64(X1-B.X)**2 + (2*Integer_64(Y1-B.Y))**2 < R2) and 
-                  not (Integer_64(X2-B.X)**2 + (2*Integer_64(Y2-B.Y))**2 < R2) and
-                  Integer_64 (PX - B.X)**2 + (2 * Integer_64 (PY - B.Y))**2 < R2 then return False; end if;
-            end if;
-         end loop;
+      if X1 < 0 or else Y1 < 0 or else X2 < 0 or else Y2 < 0
+        or else I64 (X1) >= I64 (Map_W) * 64 or else I64 (X2) >= I64 (Map_W) * 64
+        or else I64 (Y1) >= I64 (Map_H) * 32 or else I64 (Y2) >= I64 (Map_H) * 32
+      then return False; end if;
+      if not Mask_Clear (S, 0, Map_W, Map_H, Los_Addr, Los_Bytes, Is_Mask16) then
+         return False;
+      end if;
+      for B of Blockers loop
+         if B.Active and then B.Blocks_Los and then B.Radius > 0
+           and then not Circle_Contains (I64 (X1) - I64 (B.X), 2 * (I64 (Y1) - I64 (B.Y)), I64 (B.Radius), False)
+           and then not Circle_Contains (I64 (X2) - I64 (B.X), 2 * (I64 (Y2) - I64 (B.Y)), I64 (B.Radius), False)
+           and then Hits_Circle (S, I64 (B.X), 2 * I64 (B.Y), I64 (B.Radius), False)
+         then return False; end if;
       end loop;
       return True;
    end Has_Line_Of_Sight;
@@ -686,21 +829,25 @@ package body SoA.Pathfinding is
       TX, TY : I32;
       DX, DY : Integer_64;
    begin
-      if Fog_Addr = System.Null_Address or else Tot = 0 or else Tot > Fog_Cap then return; end if;
+      if Fog_Addr = System.Null_Address or else Tot = 0 or else Tot > Fog_Cap
+        or else Tot - 1 > U64 (Storage_Offset'Last)
+        or else Hero_X < 0 or else Hero_Y < 0
+        or else I64 (Hero_X) >= I64 (Map_W) * 64 or else I64 (Hero_Y) >= I64 (Map_H) * 32
+      then return; end if;
       declare
          Fog : Storage_Array (0 .. Storage_Offset (Tot - 1)) with Address => Fog_Addr, Import => True;
       begin
          for I in 0 .. Storage_Offset (Tot - 1) loop
             if Fog (I) = 2 then Fog (I) := 1; end if;
          end loop;
-         SX0 := I32'Max (0, HCX - 15); SX1 := I32'Min (Fog_W - 1, HCX + 15);
-         SY0 := I32'Max (0, HCY - 15); SY1 := I32'Min (Fog_H - 1, HCY + 15);
+         SX0 := I32'Max (0, HCX - 18); SX1 := I32'Min (Fog_W - 1, HCX + 18);
+         SY0 := I32'Max (0, HCY - 18); SY1 := I32'Min (Fog_H - 1, HCY + 18);
          for SY in SY0 .. SY1 loop
             for SX in SX0 .. SX1 loop
                TX := SX * 32 + 16; TY := SY * 16 + 8;
-               DX := Integer_64 (TX - Hero_X); DY := Integer_64 (2 * (TY - Hero_Y));
-               if DX * DX + DY * DY <= 230_400 and then Has_Line_Of_Sight (Hero_X, Hero_Y, TX, TY, Map_W, Map_H, Los_Addr, Los_Bytes, Is_Mask16, Blockers) then
-                  Fog (Storage_Offset (SY * Fog_W + SX)) := 2;
+               DX := I64 (TX) - I64 (Hero_X); DY := 2 * (I64 (TY) - I64 (Hero_Y));
+               if DX * DX + DY * DY <= 313_600 and then Has_Line_Of_Sight (Hero_X, Hero_Y, TX, TY, Map_W, Map_H, Los_Addr, Los_Bytes, Is_Mask16, Blockers) then
+                  Fog (Storage_Offset (U64 (SY) * U64 (Fog_W) + U64 (SX))) := 2;
                end if;
             end loop;
          end loop;
@@ -714,15 +861,20 @@ package body SoA.Pathfinding is
       Fog_Cap      : U64) return U8
    is
       Fog_W : constant I32 := I32 (Map_W) * 2;
-      SX : constant I32 := Px / 32; SY : constant I32 := Py / 16;
       Tot : constant U64 := U64 (Fog_W) * U64 (I32 (Map_H) * 2);
    begin
-      if SX < 0 or else SY < 0 or else SX >= Fog_W or else SY >= I32 (Map_H) * 2 then return 0; end if;
-      if Fog_Addr = System.Null_Address or else Tot > Fog_Cap then return 2; end if;
+      if Px < 0 or else Py < 0 or else Map_W = 0 or else Map_H = 0 then return 0; end if;
       declare
-         Fog : Storage_Array (0 .. Storage_Offset (Tot - 1)) with Address => Fog_Addr, Import => True;
+         SX : constant I32 := Px / 32; SY : constant I32 := Py / 16;
       begin
-         return U8 (Fog (Storage_Offset (SY * Fog_W + SX)));
+         if SX >= Fog_W or else SY >= I32 (Map_H) * 2 then return 0; end if;
+         if Fog_Addr = System.Null_Address or else Tot > Fog_Cap
+           or else Tot - 1 > U64 (Storage_Offset'Last) then return 2; end if;
+         declare
+            Fog : Storage_Array (0 .. Storage_Offset (Tot - 1)) with Address => Fog_Addr, Import => True;
+         begin
+            return U8 (Fog (Storage_Offset (U64 (SY) * U64 (Fog_W) + U64 (SX))));
+         end;
       end;
    end Get_Fog_Cell;
 

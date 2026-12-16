@@ -63,11 +63,15 @@ typedef struct SoaSdlPlatform {
     char toast_text[64];
     uint32_t toast_until_ms;
     bool toast_dirty;
-    uint32_t last_poll_ms;
+    uint32_t last_poll_ms, last_cursor_ms;
     /* Both sampling modes are prepared outside polling/presentation. */
     void *linear_tex, *sharp_tex;
+    void *gles_ctx;
+    void *crt_tex;
+    int crt_tex_h;
     int16_t pad_axes[4];
     uint32_t pad_physical_held, pad_bindings[32];
+    uint32_t key_bindings[SDL_NUM_SCANCODES];
     uint32_t key_buttons_held, mouse_buttons_held, touch_buttons_held;
 } SoaSdlPlatform;
 
@@ -77,7 +81,7 @@ void soa_display_cfg_defaults(SoaDisplayConfig *cfg);
 bool soa_display_cfg_load(const char *save_dir, SoaDisplayConfig *cfg);
 bool soa_display_cfg_save(const char *save_dir, const SoaDisplayConfig *cfg);
 bool soa_sdl_init_ex(SoaSdlPlatform *p, int w, int h, bool headless, const SoaDisplayConfig *cfg);
-void soa_sdl_apply_display(SoaSdlPlatform *p, int log_w, int log_h);
+bool soa_sdl_apply_display(SoaSdlPlatform *p, int log_w, int log_h);
 void soa_sdl_set_toast(SoaSdlPlatform *p, const char *utf8_text, uint32_t duration_ms);
 void soa_sdl_set_cursor_bitmap(SoaSdlPlatform *p, const uint16_t *px_rgb565,
                               int w, int h, int hx, int hy, uint16_t colorkey_rgb565);
