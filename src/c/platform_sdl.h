@@ -5,6 +5,7 @@
 #include "../abi/soa_core_api.h"
 #endif
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "input_touch.h"
 
@@ -20,6 +21,21 @@ typedef enum SoaAspectMode : uint8_t {
 typedef enum SoaInputSource : uint8_t {
     SOA_INPUT_SRC_MOUSE = 0, SOA_INPUT_SRC_PAD = 1, SOA_INPUT_SRC_TOUCH = 2
 } SoaInputSource;
+
+typedef enum SoaUiNavFlags : uint32_t {
+    SOA_NAV_UP = 1u << 0,
+    SOA_NAV_DOWN = 1u << 1,
+    SOA_NAV_LEFT = 1u << 2,
+    SOA_NAV_RIGHT = 1u << 3,
+    SOA_NAV_CONFIRM = 1u << 4,
+    SOA_NAV_BACK = 1u << 5,
+    SOA_NAV_X = 1u << 6,
+    SOA_NAV_Y = 1u << 7,
+    SOA_NAV_LB = 1u << 8,
+    SOA_NAV_RB = 1u << 9,
+    SOA_NAV_START = 1u << 10,
+    SOA_NAV_BACK_BTN = 1u << 11
+} SoaUiNavFlags;
 
 typedef struct SoaDisplayConfig {
     uint8_t visual_mode;
@@ -58,6 +74,15 @@ typedef struct SoaSdlPlatform {
     int8_t move_dx, move_dy;
     uint32_t held_dirs;
     uint32_t pad_buttons_held;
+    uint32_t ui_nav_edges;
+    uint32_t nav_repeat_next_ms;
+    uint8_t nav_dir_held;
+    bool pad_cursor_active;
+    bool lb_pending_nav;
+    bool lb_chord_used;
+    bool text_input_wanted;
+    char typed_chars[32];
+    uint8_t typed_count;
     bool alt_held, lt_held, rt_held, shift_held, ctrl_held;
     bool minimap_toggle_edge, display_panel_edge, display_changed;
     char toast_text[64];
@@ -87,10 +112,15 @@ void soa_sdl_set_cursor_bitmap(SoaSdlPlatform *p, const uint16_t *px_rgb565,
                               int w, int h, int hx, int hy, uint16_t colorkey_rgb565);
 
 bool soa_sdl_init(SoaSdlPlatform *p, int w, int h, bool headless);
+void soa_sdl_set_text_input(SoaSdlPlatform *p, bool enabled);
 bool soa_sdl_poll_wait(SoaSdlPlatform *p, int timeout_ms, SoaInputState *out_in, bool *quit);
+void soa_sdl_controller_button(SoaSdlPlatform *p, const SDL_ControllerButtonEvent *event,
+                               uint32_t *pressed_edge_mask, SDL_Point *press);
 bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565);
 void soa_sdl_shutdown(SoaSdlPlatform *p);
 
+/* Return the byte length of a valid UTF-8 code point other than ASCII controls. */
+size_t soa_utf8_text_char_size(const char *text, size_t remaining);
 void soa_sdl_draw_utf8(uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t y,
                        const char *utf8, uint16_t fg_rgb565, uint16_t bg_rgb565);
 

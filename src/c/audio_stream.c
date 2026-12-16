@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include <pthread.h>
+#include <stdio.h>
 
 /* --- Custom Static Pool Allocator --- */
 alignas(max_align_t) static uint8_t g_ma_pool[65536];
@@ -75,6 +75,11 @@ static void soa_ma_free(void *p) { (void)p; }
 static ma_device g_ma_dev;
 static SoaAudioStream *g_ma_stream = NULL;
 static pthread_mutex_t g_ma_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static_assert(SOA_AUDIO_RING_FRAMES >= SOA_AUDIO_PERIOD_FRAMES);
+
+static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
+                                    int16_t *out_stereo, uint32_t max_frames);
 
 /* --- ADPCM Tables --- */
 static const int8_t soa_ima_index_table[16] = { -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8 };
@@ -173,20 +178,106 @@ static uint32_t audio_random(SoaAudioStream *st) {
 }
 
 static void soa_ma_callback(ma_device *dev, void *out, const void *in, ma_uint32 frames) {
-    (void)in; int16_t *dst = (int16_t *)out; SoaAudioStream *st = (SoaAudioStream *)dev->pUserData;
-    memset(dst, 0, (size_t)frames * 4u);
-    if (st) {
-        uint64_t read = atomic_load_explicit(&st->ring_read_frames, memory_order_relaxed);
-        uint64_t write = atomic_load_explicit(&st->ring_write_frames, memory_order_acquire);
-        for (uint32_t i = 0; i < frames; ++i) {
-            if (read == write) break;
-            uint32_t pos = (uint32_t)(read % SOA_AUDIO_RING_FRAMES);
-            dst[i * 2 + 0] = st->mix_ring[pos * 2 + 0];
-            dst[i * 2 + 1] = st->mix_ring[pos * 2 + 1];
-            ++read;
+    (void)in;
+    int16_t *dst = out;
+    SoaAudioStream *st = dev->pUserData;
+    const SoaPakMapping *pak = st ? atomic_load_explicit(&st->pak, memory_order_acquire) : NULL;
+    if (pak) mix_frames_unlocked(st, pak, dst, frames);
+    else memset(dst, 0, (size_t)frames * 4u);
+}
+
+static uint32_t soa_alsa_mix_and_pump(SoaAudioStream *st, SoaAudioDma *dma, uint32_t frames,
+                                      uint32_t *pending_off, uint32_t *pending_len) {
+    if (*pending_len == 0u) {
+        if (frames > SOA_AUDIO_PERIOD_FRAMES) frames = SOA_AUDIO_PERIOD_FRAMES;
+        const SoaPakMapping *pak = atomic_load_explicit(&st->pak, memory_order_acquire);
+        if (pak) {
+            mix_frames_unlocked(st, pak, st->mix_ring, frames);
+        } else {
+            memset(st->mix_ring, 0, (size_t)frames * 2u * sizeof(st->mix_ring[0]));
         }
-        atomic_store_explicit(&st->ring_read_frames, read, memory_order_release);
+        *pending_off = 0u;
+        *pending_len = frames;
     }
+    uint32_t pumped = soa_alsa_dma_pump(dma, st->mix_ring + (size_t)*pending_off * 2u,
+                                        *pending_len);
+    *pending_off += pumped;
+    *pending_len -= pumped;
+    if (*pending_len == 0u) *pending_off = 0u;
+    return pumped;
+}
+
+static void *soa_alsa_thread_fn(void *arg) {
+    SoaAudioStream *st = arg;
+    SoaAudioDma *dma = st->dma;
+    uint32_t remaining = dma->buffer_frames;
+    uint32_t pending_off = 0u, pending_len = 0u;
+    while (remaining > 0 && !atomic_load_explicit(&st->thread_stop, memory_order_acquire)) {
+        uint32_t pumped = soa_alsa_mix_and_pump(st, dma, remaining, &pending_off, &pending_len);
+        if (pumped == 0u) break;
+        remaining -= pumped;
+    }
+
+    unsigned zero_pumps = 0u;
+    while (!atomic_load_explicit(&st->thread_stop, memory_order_acquire) &&
+           !atomic_load_explicit(&st->alsa_failed, memory_order_acquire)) {
+        int wrc = soa_alsa_dma_wait(dma, 30);
+        if (wrc < 0) {
+            fprintf(stderr, "[avalon] audio alsa-mmap-hw wait failed (%d); stopping worker\n", wrc);
+            atomic_store_explicit(&st->alsa_failed, true, memory_order_release);
+            break;
+        }
+        if (atomic_load_explicit(&st->thread_stop, memory_order_acquire)) break;
+        int32_t avail = soa_alsa_dma_avail(dma);
+        if (avail < 0) {
+            fprintf(stderr, "[avalon] audio alsa-mmap-hw avail failed (%d); stopping worker\n", (int)avail);
+            atomic_store_explicit(&st->alsa_failed, true, memory_order_release);
+            break;
+        }
+        while (avail > 0 && (pending_len > 0u || avail >= (int32_t)dma->period_frames) &&
+               !atomic_load_explicit(&st->thread_stop, memory_order_acquire)) {
+            uint32_t pumped = soa_alsa_mix_and_pump(st, dma, (uint32_t)avail, &pending_off, &pending_len);
+            if (pumped == 0u) {
+                if (++zero_pumps >= 4u) {
+                    fprintf(stderr, "[avalon] audio alsa-mmap-hw stalled (0 frames pumped); stopping worker\n");
+                    atomic_store_explicit(&st->alsa_failed, true, memory_order_release);
+                }
+                break;
+            }
+            zero_pumps = 0u;
+            avail -= (int32_t)pumped;
+        }
+    }
+    atomic_store_explicit(&st->ring_read_frames, 0, memory_order_relaxed);
+    atomic_store_explicit(&st->ring_write_frames, 0, memory_order_relaxed);
+    atomic_store_explicit(&st->thread_running, false, memory_order_release);
+    return NULL;
+}
+
+static void soa_start_miniaudio_locked(SoaAudioStream *st) {
+    if (g_ma_stream != NULL) return;
+
+    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.format = ma_format_s16;
+    cfg.playback.channels = 2;
+    cfg.sampleRate = 48000;
+    cfg.periodSizeInFrames = 1024;
+    cfg.periods = 4;
+    cfg.dataCallback = soa_ma_callback;
+    cfg.pUserData = st;
+    if (ma_device_init(NULL, &cfg, &g_ma_dev) == MA_SUCCESS) {
+        atomic_store_explicit(&st->sample_rate, g_ma_dev.sampleRate, memory_order_release);
+        if (ma_device_start(&g_ma_dev) == MA_SUCCESS) {
+            atomic_store_explicit(&st->miniaudio_active, true, memory_order_release);
+            g_ma_stream = st;
+            fprintf(stderr, "[avalon] audio miniaudio-%s (rate=%u; period=%u)\n",
+                    g_ma_dev.pContext->backend == ma_backend_alsa ? "alsa" : "null",
+                    g_ma_dev.playback.internalSampleRate, g_ma_dev.playback.internalPeriodSizeInFrames);
+            return;
+        }
+        ma_device_uninit(&g_ma_dev);
+    }
+    g_ma_pool_used = 0;
 }
 
 bool soa_audio_stream_init(SoaAudioStream *st, SoaAudioDma *dma, bool headless) {
@@ -196,34 +287,76 @@ bool soa_audio_stream_init(SoaAudioStream *st, SoaAudioDma *dma, bool headless) 
         pthread_mutex_unlock(&g_ma_mutex);
         return false;
     }
-    memset(st, 0, sizeof(*st)); st->dma = dma; st->headless = headless; st->initialized = true;
+    memset(st, 0, sizeof(*st));
+    st->dma = dma;
+    st->headless = headless;
+    st->initialized = true;
     atomic_init(&st->ring_write_frames, 0);
     atomic_init(&st->ring_read_frames, 0);
-    st->sample_rate = dma && dma->hw_available && dma->sample_rate ? dma->sample_rate : 48000u;
+    atomic_init(&st->thread_stop, false);
+    atomic_init(&st->thread_running, false);
+    atomic_init(&st->alsa_failed, false);
+    atomic_init(&st->cmd_write, 0);
+    atomic_init(&st->cmd_read, 0);
+    atomic_init(&st->pak, NULL);
+    atomic_init(&st->sample_rate, dma && dma->hw_available && dma->sample_rate ? dma->sample_rate : 48000u);
+    atomic_init(&st->miniaudio_active, false);
     st->rng_state = 0x9E3779B9u;
     if (!headless && (!dma || !dma->hw_available)) {
-        ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
-        cfg.playback.format = ma_format_s16;
-        cfg.playback.channels = 2;
-        cfg.sampleRate = 48000;
-        cfg.periodSizeInFrames = 4096;
-        cfg.dataCallback = soa_ma_callback;
-        cfg.pUserData = st;
-        if (ma_device_init(NULL, &cfg, &g_ma_dev) == MA_SUCCESS) {
-            if (ma_device_start(&g_ma_dev) == MA_SUCCESS) {
-                st->miniaudio_active = true;
-                st->sample_rate = g_ma_dev.sampleRate;
-                g_ma_stream = st;
-            } else ma_device_uninit(&g_ma_dev);
+        soa_start_miniaudio_locked(st);
+        if (!atomic_load_explicit(&st->miniaudio_active, memory_order_acquire)) {
+            memset(st, 0, sizeof(*st));
+            pthread_mutex_unlock(&g_ma_mutex);
+            return false;
         }
-        if (!st->miniaudio_active) g_ma_pool_used = 0;
     }
     pthread_mutex_unlock(&g_ma_mutex);
     return true;
 }
 
+bool soa_audio_stream_attach_pak(SoaAudioStream *st, const SoaPakMapping *pak) {
+    if (!st || !st->initialized) return false;
+    const SoaPakMapping *cur_pak = atomic_load_explicit(&st->pak, memory_order_acquire);
+    if (cur_pak != NULL && cur_pak != pak) {
+        if (atomic_load_explicit(&st->thread_running, memory_order_acquire) ||
+            atomic_load_explicit(&st->miniaudio_active, memory_order_acquire)) return false;
+        memset(st->voices, 0, sizeof(st->voices));
+        atomic_store_explicit(&st->cmd_read, atomic_load_explicit(&st->cmd_write, memory_order_acquire),
+                              memory_order_release);
+    }
+    atomic_store_explicit(&st->pak, pak, memory_order_release);
+    if (!st->headless && st->dma && st->dma->hw_available && pak && !st->thread_active &&
+        !atomic_load(&st->miniaudio_active)) {
+        atomic_store(&st->thread_stop, false);
+        atomic_store_explicit(&st->alsa_failed, false, memory_order_relaxed);
+        atomic_store_explicit(&st->thread_running, true, memory_order_release);
+        bool ok = pthread_create(&st->thread, NULL, soa_alsa_thread_fn, st) == 0;
+        st->thread_active = ok;
+        if (!ok) {
+            atomic_store_explicit(&st->thread_running, false, memory_order_release);
+            atomic_store_explicit(&st->alsa_failed, true, memory_order_release);
+            st->fallback_attempted = true;
+            soa_alsa_dma_shutdown(st->dma);
+            pthread_mutex_lock(&g_ma_mutex);
+            soa_start_miniaudio_locked(st);
+            bool active = atomic_load(&st->miniaudio_active);
+            pthread_mutex_unlock(&g_ma_mutex);
+            return active;
+        }
+    }
+    if (!st->headless) {
+        return atomic_load_explicit(&st->thread_running, memory_order_acquire) ||
+               atomic_load_explicit(&st->miniaudio_active, memory_order_acquire);
+    }
+    return true;
+}
+
 void soa_audio_stream_shutdown(SoaAudioStream *st) {
     if (!st) return;
+    if (st->thread_active) {
+        atomic_store_explicit(&st->thread_stop, true, memory_order_release);
+        pthread_join(st->thread, NULL);
+    }
     pthread_mutex_lock(&g_ma_mutex);
     if (g_ma_stream == st) {
         ma_device_uninit(&g_ma_dev);
@@ -234,20 +367,62 @@ void soa_audio_stream_shutdown(SoaAudioStream *st) {
     pthread_mutex_unlock(&g_ma_mutex);
 }
 
-bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t asset_id, uint8_t volume, int8_t pan, bool loop) {
-    if (!st || !st->initialized || !pak) return false;
+static bool prepare_play_cmd(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t asset_id,
+                             uint8_t volume, int8_t pan, bool loop, SoaAudioPlayCmd *cmd) {
+    uint32_t asset_sz = 0;
+    const uint8_t *raw = soa_pak_asset_ptr(pak, asset_id, &asset_sz);
+    if (!raw || asset_sz < sizeof(SoaAudioAssetHeader)) return false;
+    SoaAudioAssetHeader hdr;
+    memcpy(&hdr, raw, sizeof(hdr));
+    if ((uint64_t)sizeof(hdr) + hdr.data_bytes > asset_sz) return false;
+    if (hdr.magic != 0x31445541u || (hdr.codec != 1 && hdr.codec != 2) ||
+        hdr.channels != 2 || hdr.total_frames == 0 || hdr.sample_rate == 0 ||
+        hdr.sample_rate > 384000u) return false;
+    uint64_t required = hdr.codec == 1 ? (uint64_t)hdr.total_frames * 4u :
+                        ((uint64_t)hdr.total_frames + 504u) / 505u * 512u;
+    if (required > hdr.data_bytes) return false;
+
+    uint32_t pitch_q16 = 65536u;
+    if (!loop) {
+        pitch_q16 = 61600u + audio_random(st) % 7871u;
+        if (volume > 0u) {
+            int32_t percent = 94 + (int32_t)(audio_random(st) % 13u);
+            int32_t varied_volume = (int32_t)volume * percent / 100;
+            if (varied_volume < 1) varied_volume = 1;
+            else if (varied_volume > 255) varied_volume = 255;
+            volume = (uint8_t)varied_volume;
+        }
+    }
+    *cmd = (SoaAudioPlayCmd){
+        .pak = pak,
+        .asset_id = asset_id,
+        .data_off = sizeof(hdr),
+        .data_bytes = hdr.data_bytes,
+        .total_frames = hdr.total_frames,
+        .sample_rate = hdr.sample_rate,
+        .pitch_q16 = pitch_q16,
+        .codec = hdr.codec,
+        .volume = volume,
+        .pan = pan,
+        .loop = loop,
+    };
+    return true;
+}
+
+static void apply_play_cmd_unlocked(SoaAudioStream *st, const SoaAudioPlayCmd *cmd) {
     SoaAudioVoice *slot = NULL;
     bool had_prev_loop = false;
-    if (loop) {
+    if (cmd->loop) {
         for (uint32_t i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
             SoaAudioVoice *v = &st->voices[i];
-            if (v->active && v->loop) {
-                if (v->asset_id == asset_id) {
-                    v->volume = volume;
-                    v->pan = pan;
+            if (v->active && v->loop && v->pak == cmd->pak) {
+                if (v->asset_id == cmd->asset_id) {
+                    v->volume = cmd->volume;
+                    v->pan = cmd->pan;
                     for (uint32_t j = 0; j < SOA_AUDIO_MAX_VOICES; ++j) {
                         SoaAudioVoice *other = &st->voices[j];
-                        if (other->active && other->loop && other->asset_id != asset_id) {
+                        if (other->active && other->loop && other->pak == cmd->pak &&
+                            other->asset_id != cmd->asset_id) {
                             other->fading_out = true;
                             other->fade_step = -2;
                         }
@@ -256,21 +431,11 @@ bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t
                         v->fading_out = false;
                         v->fade_step = 2;
                     }
-                    return true;
+                    return;
                 }
             }
         }
     }
-    uint32_t asset_sz = 0; 
-    const uint8_t *raw = soa_pak_asset_ptr(pak, asset_id, &asset_sz);
-    if (!raw || asset_sz < sizeof(SoaAudioAssetHeader)) return false;
-    SoaAudioAssetHeader hdr;
-    memcpy(&hdr, raw, sizeof(SoaAudioAssetHeader));
-    if ((uint64_t)sizeof(SoaAudioAssetHeader) + (uint64_t)hdr.data_bytes > (uint64_t)asset_sz) return false;
-    if (hdr.magic != 0x31445541u || (hdr.codec != 1 && hdr.codec != 2) || hdr.channels != 2 || hdr.total_frames == 0 || hdr.sample_rate == 0 || hdr.sample_rate > 384000u) return false;
-    uint64_t required = hdr.codec == 1 ? (uint64_t)hdr.total_frames * 4u :
-                        ((uint64_t)hdr.total_frames + 504u) / 505u * 512u;
-    if (required > hdr.data_bytes) return false;
     for (uint32_t i = 0; !slot && i < SOA_AUDIO_MAX_VOICES; ++i) {
         if (!st->voices[i].active) slot = &st->voices[i];
     }
@@ -285,11 +450,30 @@ bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t
             }
         }
     }
-    if (!slot) return false;
-    if (loop) {
+    if (!slot) {
+        uint32_t best_rem = UINT32_MAX;
         for (uint32_t i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
             SoaAudioVoice *v = &st->voices[i];
-            if (v != slot && v->active && v->loop && v->asset_id != asset_id) {
+            uint32_t rem = v->frame_cursor < v->total_frames ? v->total_frames - v->frame_cursor : 0u;
+            if (!v->loop && (!slot || rem < best_rem || (rem == best_rem && v->volume < slot->volume))) {
+                slot = v;
+                best_rem = rem;
+            }
+        }
+    }
+    if (!slot) {
+        slot = &st->voices[0];
+        uint32_t quietest = (uint32_t)slot->volume * slot->fade_q16;
+        for (uint32_t i = 1; i < SOA_AUDIO_MAX_VOICES; ++i) {
+            SoaAudioVoice *v = &st->voices[i];
+            uint32_t level = (uint32_t)v->volume * v->fade_q16;
+            if (level < quietest) { slot = v; quietest = level; }
+        }
+    }
+    if (cmd->loop) {
+        for (uint32_t i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
+            SoaAudioVoice *v = &st->voices[i];
+            if (v != slot && v->active && v->loop && v->pak == cmd->pak && v->asset_id != cmd->asset_id) {
                 v->fading_out = true;
                 v->fade_step = -2;
                 had_prev_loop = true;
@@ -297,32 +481,45 @@ bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t
         }
     }
     memset(slot, 0, sizeof(*slot));
+    slot->pak = cmd->pak;
     slot->active = true;
-    slot->loop = loop;
-    slot->codec = hdr.codec;
-    slot->asset_id = asset_id;
-    slot->data_off = sizeof(SoaAudioAssetHeader);
-    slot->data_bytes = hdr.data_bytes;
-    slot->total_frames = hdr.total_frames;
-    slot->volume = volume;
-    slot->pan = pan;
-    slot->pitch_q16 = 65536u;
-    slot->sample_rate = hdr.sample_rate;
+    slot->loop = cmd->loop;
+    slot->codec = cmd->codec;
+    slot->asset_id = cmd->asset_id;
+    slot->data_off = cmd->data_off;
+    slot->data_bytes = cmd->data_bytes;
+    slot->total_frames = cmd->total_frames;
+    slot->volume = cmd->volume;
+    slot->pan = cmd->pan;
+    slot->pitch_q16 = cmd->pitch_q16;
+    slot->sample_rate = cmd->sample_rate;
     slot->fade_q16 = had_prev_loop ? 0u : 65536u;
     slot->fade_step = had_prev_loop ? 2 : 0;
-    slot->fading_out = false;
-    if (!loop) {
-        slot->pitch_q16 = 61600u + audio_random(st) % 7871u;
-        if (volume > 0u) {
-            int32_t percent = 94 + (int32_t)(audio_random(st) % 13u);
-            int32_t varied_volume = (int32_t)volume * percent / 100;
-            if (varied_volume < 1) varied_volume = 1;
-            else if (varied_volume > 255) varied_volume = 255;
-            slot->volume = (uint8_t)varied_volume;
-        } else {
-            slot->volume = 0u;
-        }
+}
+
+static void drain_play_cmds_unlocked(SoaAudioStream *st, const SoaPakMapping *pak) {
+    uint64_t read = atomic_load_explicit(&st->cmd_read, memory_order_relaxed);
+    uint64_t write = atomic_load_explicit(&st->cmd_write, memory_order_acquire);
+    while (read != write) {
+        const SoaAudioPlayCmd *cmd = &st->cmd_ring[read % SOA_AUDIO_CMD_RING_CAP];
+        if (cmd->pak == pak) apply_play_cmd_unlocked(st, cmd);
+        ++read;
+        atomic_store_explicit(&st->cmd_read, read, memory_order_release);
     }
+}
+
+bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t asset_id, uint8_t volume, int8_t pan, bool loop) {
+    if (!st || !st->initialized || !pak) return false;
+    const SoaPakMapping *cur_pak = atomic_load_explicit(&st->pak, memory_order_acquire);
+    if (!st->headless && pak != cur_pak) return false;
+    SoaAudioPlayCmd cmd;
+    if (!prepare_play_cmd(st, pak, asset_id, volume, pan, loop, &cmd)) return false;
+    if (st->headless) { apply_play_cmd_unlocked(st, &cmd); return true; }
+
+    uint64_t write = atomic_load_explicit(&st->cmd_write, memory_order_relaxed);
+    if (write - atomic_load_explicit(&st->cmd_read, memory_order_acquire) >= SOA_AUDIO_CMD_RING_CAP) return false;
+    st->cmd_ring[write % SOA_AUDIO_CMD_RING_CAP] = cmd;
+    atomic_store_explicit(&st->cmd_write, write + 1u, memory_order_release);
     return true;
 }
 
@@ -334,8 +531,18 @@ void soa_audio_submit_cmds(SoaAudioStream *st, const SoaPakMapping *pak, const S
     }
 }
 
-uint32_t soa_audio_mix_frames(SoaAudioStream *st, const SoaPakMapping *pak, int16_t *out_stereo, uint32_t max_frames) {
-    if (!st || !st->initialized || !pak || !out_stereo || max_frames == 0) return 0;
+static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
+                                    int16_t *out_stereo, uint32_t max_frames) {
+    drain_play_cmds_unlocked(st, pak);
+    uint32_t voice = 0;
+    while (voice < SOA_AUDIO_MAX_VOICES && !st->voices[voice].active) ++voice;
+    if (voice == SOA_AUDIO_MAX_VOICES) {
+        memset(out_stereo, 0, (size_t)max_frames * 4u);
+        st->frames_mixed += max_frames;
+        return max_frames;
+    }
+
+    uint32_t sample_rate = atomic_load_explicit(&st->sample_rate, memory_order_acquire);
     uint32_t total_mixed = 0;
     while (total_mixed < max_frames) {
         uint32_t chunk_sz = max_frames - total_mixed;
@@ -344,13 +551,14 @@ uint32_t soa_audio_mix_frames(SoaAudioStream *st, const SoaPakMapping *pak, int1
         for (uint32_t i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
             SoaAudioVoice *v = &st->voices[i];
             if (!v->active) continue;
+            if (v->pak != pak) { v->active = false; continue; }
             uint32_t asset_sz = 0;
             const uint8_t *raw = soa_pak_asset_ptr(pak, v->asset_id, &asset_sz);
             if (!raw) { v->active = false; continue; }
             int32_t gain_l = (int32_t)v->volume * (128 - v->pan) / 128;
             int32_t gain_r = (int32_t)v->volume * (128 + v->pan) / 128;
-            if (st->sample_rate == 0) continue;
-            uint64_t step = (uint64_t)v->pitch_q16 * v->sample_rate / st->sample_rate;
+            if (sample_rate == 0) continue;
+            uint64_t step = (uint64_t)v->pitch_q16 * v->sample_rate / sample_rate;
             if (step > UINT64_C(65536) * 256u) step = UINT64_C(65536) * 256u;
             if (step == 0) step = 1;
             bool pitched = step != 65536u;
@@ -425,17 +633,42 @@ uint32_t soa_audio_mix_frames(SoaAudioStream *st, const SoaPakMapping *pak, int1
     return total_mixed;
 }
 
+uint32_t soa_audio_mix_frames(SoaAudioStream *st, const SoaPakMapping *pak, int16_t *out_stereo, uint32_t max_frames) {
+    if (!st || !st->initialized || !pak || !out_stereo || max_frames == 0) return 0;
+    if (atomic_load(&st->thread_running) || atomic_load(&st->miniaudio_active)) return 0;
+    return mix_frames_unlocked(st, pak, out_stereo, max_frames);
+}
+
 bool soa_audio_tick(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t frames) {
-    if (!st || !st->initialized || !pak) return false;
+    if (!st || !st->initialized) return false;
+    if (atomic_load_explicit(&st->thread_running, memory_order_acquire)) return true;
+    if (atomic_load(&st->miniaudio_active)) return atomic_load(&st->pak) != NULL;
+    if (!st->headless && atomic_load_explicit(&st->alsa_failed, memory_order_acquire) &&
+        !st->fallback_attempted) {
+        st->fallback_attempted = true;
+        if (st->thread_active) {
+            pthread_join(st->thread, NULL);
+            st->thread_active = false;
+        }
+        if (st->dma) {
+            soa_alsa_dma_shutdown(st->dma);
+        }
+        pthread_mutex_lock(&g_ma_mutex);
+        soa_start_miniaudio_locked(st);
+        pthread_mutex_unlock(&g_ma_mutex);
+        if (atomic_load(&st->miniaudio_active)) return atomic_load(&st->pak) != NULL;
+    }
+    if (!pak) return false;
     uint32_t remaining = frames;
     for (;;) {
         uint64_t read = atomic_load_explicit(&st->ring_read_frames, memory_order_relaxed);
         uint64_t write = atomic_load_explicit(&st->ring_write_frames, memory_order_relaxed);
-        while (!st->miniaudio_active && read != write) {
+        while (read != write) {
             uint32_t pos = (uint32_t)(read % SOA_AUDIO_RING_FRAMES);
             uint32_t count = (uint32_t)(write - read);
             if (count > SOA_AUDIO_RING_FRAMES - pos) count = SOA_AUDIO_RING_FRAMES - pos;
-            uint32_t consumed = st->dma ? soa_alsa_dma_pump(st->dma, st->mix_ring + (size_t)pos * 2u, count) : count;
+            uint32_t consumed = (st->dma && !atomic_load_explicit(&st->alsa_failed, memory_order_acquire))
+                ? soa_alsa_dma_pump(st->dma, st->mix_ring + (size_t)pos * 2u, count) : count;
             read += consumed;
             atomic_store_explicit(&st->ring_read_frames, read, memory_order_release);
             if (consumed < count) break;
@@ -451,7 +684,7 @@ bool soa_audio_tick(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t frame
         if (chunk > free_frames) chunk = free_frames;
         if (chunk > SOA_AUDIO_PERIOD_FRAMES) chunk = SOA_AUDIO_PERIOD_FRAMES;
         int16_t *dst = st->mix_ring + (size_t)pos * 2u;
-        uint32_t mixed = soa_audio_mix_frames(st, pak, dst, chunk);
+        uint32_t mixed = mix_frames_unlocked(st, pak, dst, chunk);
         atomic_store_explicit(&st->ring_write_frames, write + mixed, memory_order_release);
         remaining -= mixed;
         if (mixed == 0) break;

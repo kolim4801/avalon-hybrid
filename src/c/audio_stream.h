@@ -4,6 +4,7 @@
 #include "pak_mmap.h"
 #include "../abi/soa_abi.h"
 #include "../abi/soa_pak_format.h"
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -12,7 +13,24 @@
 #define SOA_AUDIO_RING_FRAMES 8192u
 #define SOA_AUDIO_PERIOD_FRAMES 4096u
 
+enum { SOA_AUDIO_CMD_RING_CAP = 64 };
+
+typedef struct SoaAudioPlayCmd {
+    const SoaPakMapping *pak;
+    uint32_t asset_id;
+    uint32_t data_off;
+    uint32_t data_bytes;
+    uint32_t total_frames;
+    uint32_t sample_rate;
+    uint32_t pitch_q16;
+    uint16_t codec;
+    uint8_t volume;
+    int8_t pan;
+    bool loop;
+} SoaAudioPlayCmd;
+
 typedef struct SoaAudioVoice {
+    const SoaPakMapping *pak;
     bool active;
     bool loop;
     uint16_t codec;
@@ -40,14 +58,24 @@ typedef struct SoaAudioVoice {
 
 typedef struct SoaAudioStream {
     SoaAudioDma *dma;
+    _Atomic(const SoaPakMapping *) pak;
+    pthread_t thread;
+    bool thread_active;
+    _Atomic bool thread_stop;
+    _Atomic bool thread_running;
+    _Atomic bool alsa_failed;
+    SoaAudioPlayCmd cmd_ring[SOA_AUDIO_CMD_RING_CAP];
+    _Atomic uint64_t cmd_write;
+    _Atomic uint64_t cmd_read;
     SoaAudioVoice voices[SOA_AUDIO_MAX_VOICES];
     int16_t mix_ring[SOA_AUDIO_RING_FRAMES * 2u];
     int32_t scratch_mix[SOA_AUDIO_PERIOD_FRAMES * 2u];
     _Atomic uint64_t ring_write_frames, ring_read_frames;
-    uint32_t sample_rate;
+    _Atomic uint32_t sample_rate;
     uint32_t rng_state;
     bool headless;
-    bool miniaudio_active;
+    _Atomic bool miniaudio_active;
+    bool fallback_attempted;
     bool initialized;
     uint64_t frames_mixed;
     uint64_t pcm_frames_decoded;
@@ -55,8 +83,10 @@ typedef struct SoaAudioStream {
 } SoaAudioStream;
 
 bool soa_audio_stream_init(SoaAudioStream *st, SoaAudioDma *dma, bool headless);
+bool soa_audio_stream_attach_pak(SoaAudioStream *st, const SoaPakMapping *pak);
 void soa_audio_stream_shutdown(SoaAudioStream *st);
 bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t asset_id, uint8_t volume, int8_t pan, bool loop);
 void soa_audio_submit_cmds(SoaAudioStream *st, const SoaPakMapping *pak, const SoaAudioCmd *cmds, uint32_t cmd_count);
+/* Manual consumer for streams without a running audio backend. */
 uint32_t soa_audio_mix_frames(SoaAudioStream *st, const SoaPakMapping *pak, int16_t *out_stereo, uint32_t max_frames);
 bool soa_audio_tick(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t frames);

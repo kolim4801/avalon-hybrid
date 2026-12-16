@@ -5,7 +5,7 @@
 #include <string.h>
 
 static const uint32_t SOA_TOUCH_LONG_MS = 450u;
-static const float SOA_TOUCH_SLOP_PX = 10.0f;
+static const float SOA_TOUCH_SLOP_PX = 16.0f;
 static const float SOA_TOUCH_PAN_SLOP_PX = 24.0f;
 static const float SOA_TOUCH_PINCH_BAND = 0.25f;
 static const uint32_t SOA_TOUCH_TWO_TAP_MS = 500u;
@@ -195,6 +195,7 @@ bool soa_touch_event(SoaTouchState *t, const SDL_Event *ev,
             t->t0_ms = now_ms;
             t->ring_p = 0.0f;
             t->mode = SOA_TM_PENDING;
+            move_pointer(t, x, y, out_mx, out_my, out_redraw);
             *out_redraw = true;
         } else if (t->mode == SOA_TM_PENDING && t->f[0].tid == tid && !first) {
             if (elapsed(t, now_ms) >= SOA_TOUCH_LONG_MS) {

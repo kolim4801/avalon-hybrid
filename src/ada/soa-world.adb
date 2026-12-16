@@ -145,6 +145,14 @@ package body SoA.World is
       Saved_Container_Count : U8 := 0;
       Arpg_Starter_Granted : Boolean := False;
       Saved_Containers      : Saved_Container_Array;
+      Hero_Shirt_Color  : U8 := 0; --  0 .. 5
+      Hero_Pants_Color  : U8 := 0; --  0 .. 5
+      Hero_Hair_Color   : U8 := 0; --  0 .. 3
+      Hero_Hair_Style   : U8 := 0; --  0 .. 3
+      Hero_Beard        : U8 := 0; --  0 .. 1
+      Active_Spell      : U8 := 1; --  1 .. 4
+      Hero_Name         : String (1 .. 24) := "Hero                    ";
+      Hero_Name_Len     : U8 := 0; --  Use the localized default ("Hero"/"Held").
    end record;
    pragma Compile_Time_Error
      (Save_World_Record'Size > 524_288 * 8, "Save_World_Record exceeds 512 KB Save_Slab");
@@ -1675,7 +1683,7 @@ package body SoA.World is
             S.Has_Oathword := False;
             S.Active_Charm_Mask := 0;
             S.Player_Pox_Id := Resolve_Hero_Pox (Ctx);
-            Set_Status (S, "Siege of Avalon v1.0.4 Ready", "Belagerung von Avalon v1.0.4 Bereit");
+            Set_Status (S, "Siege of Avalon v1.0.5 Ready", "Belagerung von Avalon v1.0.5 Bereit");
 
             if Has_Cfg and then Cfg.Start_Map_Hash /= 0 and then Ctx.Pak_Base /= System.Null_Address and then Has_Pak_Cache then
                Find_Map_By_Hash32 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cfg.Start_Map_Hash, Start_M, Found_M);
@@ -1701,6 +1709,21 @@ package body SoA.World is
       end;
    end Core_Init;
 
+   Facing_X : constant array (0 .. 7) of I32 := (-1, 0, 1, 1, 1, 0, -1, -1);
+   Facing_Y : constant array (0 .. 7) of I32 := (-1, -1, -1, 0, 1, 1, 1, 0);
+
+   function Enemy_Target_Has_Los
+     (S : Save_World_Record; Hero, Enemy : Entity_Record;
+      Los_Addr : System.Address; Los_Bytes : U64; Is_Mask16 : Boolean)
+      return Boolean
+   is
+   begin
+      return Los_Addr = Null_Address or else Los_Bytes = 0
+        or else SoA.Pathfinding.Has_Line_Of_Sight
+          (Hero.X_Px, Hero.Y_Px, Enemy.X_Px, Enemy.Y_Px, S.Cur_Map_W, S.Cur_Map_H,
+           Los_Addr, Los_Bytes, Is_Mask16, Live_Blockers);
+   end Enemy_Target_Has_Los;
+
    procedure Cast_Action
      (Ctx : in out SoA_Shared_Context; S : in out Save_World_Record;
       Hero : in out Entity_Record; Bits : U32; Mouse_X, Mouse_Y : I32;
@@ -1711,24 +1734,31 @@ package body SoA.World is
       Aid : U32;
       E : Entity_Record;
       Ok : Boolean;
+      Has_Target : Boolean := False;
       Cooldown : I32 := 12;
-      Facing_X : constant array (0 .. 7) of I32 := (-1, 0, 1, 1, 1, 0, -1, -1);
-      Facing_Y : constant array (0 .. 7) of I32 := (-1, -1, -1, 0, 1, 1, 1, 0);
    begin
       if Hero.Cast_Cooldown_Ticks /= 0
         or else (Bits and (In_Cast or In_Skill_1 or In_Skill_2 or In_Skill_3 or In_Skill_4)) = 0
       then return;
       end if;
-      if (Bits and (In_Cast or In_Skill_1)) /= 0 then
-         Skill := 1; Cost := 3; Aid := Sfx_Freeze_Id;
-         if (Bits and In_Cast) /= 0 then Cooldown := 25; end if;
+      if (Bits and In_Cast) /= 0 then Cooldown := 25; end if;
+      if (Bits and In_Skill_1) /= 0 then
+         Skill := 1;
       elsif (Bits and In_Skill_2) /= 0 then
-         Skill := 2; Cost := 4; Aid := Sfx_Fire_Id;
+         Skill := 2;
       elsif (Bits and In_Skill_3) /= 0 then
-         Skill := 3; Cost := 5; Aid := Sfx_Heal_Id;
+         Skill := 3;
+      elsif (Bits and In_Skill_4) /= 0 then
+         Skill := 4;
       else
-         Skill := 4; Cost := 4; Aid := Sfx_Shadow_Id;
+         Skill := Positive ((if S.Active_Spell in 1 .. 4 then S.Active_Spell else 1));
       end if;
+      case Skill is
+         when 1 => Cost := 3; Aid := Sfx_Freeze_Id;
+         when 2 => Cost := 4; Aid := Sfx_Fire_Id;
+         when 3 => Cost := 5; Aid := Sfx_Heal_Id;
+         when others => Cost := 4; Aid := Sfx_Shadow_Id;
+      end case;
       --  The input buffer remains useful on menu/test screens without world effects.
       if S.Screen_Mode /= 2 then
          Hero.Cast_Cooldown_Ticks := Cooldown;
@@ -1740,10 +1770,45 @@ package body SoA.World is
       if S.Target_Enemy_Slot < Max_Entities and then Slot_Is_Valid (S.Target_Enemy_Slot) then
          Get_Entity (Slot_Handle (S.Target_Enemy_Slot), E, Ok);
          if Ok and then E.Kind = Kind_Enemy and then E.Hp > 0 then
+            Has_Target := True;
             TX := E.X_Px; TY := E.Y_Px;
          end if;
       end if;
-      if (TX = 0 and then TY = 0) or else (TX = Hero.X_Px and then TY = Hero.Y_Px) then
+      if Skill <= 2 and then not Has_Target and then TX = 0 and then TY = 0 then
+         declare
+            Radius : constant := 320;
+            Best_D2 : I32 := Radius ** 2 + 1;
+            Col_Addr, Los_Addr : System.Address;
+            Col_Bytes, Los_Bytes : U64;
+            Is_Mask16 : Boolean;
+         begin
+            Get_Map_Masks (Ctx, S, Col_Addr, Col_Bytes, Los_Addr, Los_Bytes, Is_Mask16);
+            Rebuild_Blockers (Ctx, S);
+            for Slot in 0 .. Max_Entities - 1 loop
+               if Slot_Is_Valid (U16 (Slot)) then
+                  Get_Entity (Slot_Handle (U16 (Slot)), E, Ok);
+                  if Ok and then E.Kind = Kind_Enemy and then E.Hp > 0
+                    and then Near (Hero.X_Px, Hero.Y_Px, E.X_Px, E.Y_Px, Radius)
+                  then
+                     declare
+                        D2 : constant I32 := (E.X_Px - Hero.X_Px) ** 2 + (E.Y_Px - Hero.Y_Px) ** 2;
+                     begin
+                        if D2 < Best_D2
+                          and then Enemy_Target_Has_Los (S, Hero, E, Los_Addr, Los_Bytes, Is_Mask16)
+                        then
+                           Best_D2 := D2;
+                           Has_Target := True;
+                           TX := E.X_Px; TY := E.Y_Px;
+                        end if;
+                     end;
+                  end if;
+               end if;
+            end loop;
+         end;
+      end if;
+      if (not Has_Target and then TX = 0 and then TY = 0)
+        or else (TX = Hero.X_Px and then TY = Hero.Y_Px)
+      then
          TX := Hero.X_Px + Facing_X (Natural (Hero.Facing mod 8)) * 240;
          TY := Hero.Y_Px + Facing_Y (Natural (Hero.Facing mod 8)) * 240;
       end if;
@@ -3802,6 +3867,18 @@ package body SoA.World is
       end if;
    end Touch_Hud;
 
+   procedure C_Set_Paused (Paused : Interfaces.C.Extensions.bool) is
+   begin
+      if Save_Ptr /= Null_Address then
+         declare
+            S : Save_World_Record with Address => Save_Ptr, Import => True;
+         begin
+            S.Paused := Boolean (Paused);
+            Touch_Hud (S);
+         end;
+      end if;
+   end C_Set_Paused;
+
    function Copy_Buf_To_C
      (Src      : String;
       Src_Len  : Natural;
@@ -4483,6 +4560,31 @@ package body SoA.World is
       end if;
    end C_Set_Screen;
 
+   function C_Toggle_Combat return Interfaces.C.Extensions.bool is
+      Rec   : Entity_Record;
+      Has_P : Boolean;
+   begin
+      if Save_Ptr /= Null_Address and then Last_Ctx_Addr /= Null_Address then
+         declare
+            Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+            S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+         begin
+            if S.Screen_Mode = 2 then
+               Get_Entity (Player_Ent, Rec, Has_P);
+               if (not Has_P)
+                 or else (Rec.Recovery_Ticks = 0 and then Rec.CC_Ticks = 0)
+               then
+                  S.Combat_On := not S.Combat_On;
+                  Refresh_Hero_Stats (Ctx, S);
+                  Touch_Hud (S);
+                  return Interfaces.C.Extensions.bool (True);
+               end if;
+            end if;
+         end;
+      end if;
+      return Interfaces.C.Extensions.bool (False);
+   end C_Toggle_Combat;
+
    procedure C_Start_New_Game
      (Hero_Class : U8;
       Ruleset    : U8;
@@ -4544,6 +4646,153 @@ package body SoA.World is
          Touch_Hud (S);
       end;
    end C_Start_New_Game;
+
+   function Utf8_Char_Bytes (Buf : String; Pos, Limit : Natural) return Natural is
+      Lead, Count : Natural;
+   begin
+      if Pos not in Buf'Range or else Pos > Limit then return 0; end if;
+      Lead := Character'Pos (Buf (Pos));
+      case Lead is
+         when 1 .. 16#7F# => return 1;
+         when 16#C2# .. 16#DF# => Count := 2;
+         when 16#E0# .. 16#EF# => Count := 3;
+         when 16#F0# .. 16#F4# => Count := 4;
+         when others => return 0;
+      end case;
+      if Count - 1 > Natural'Min (Limit, Buf'Last) - Pos then return 0; end if;
+      for I in 1 .. Count - 1 loop
+         if Character'Pos (Buf (Pos + I)) not in 16#80# .. 16#BF# then return 0; end if;
+      end loop;
+      declare
+         Second : constant Natural := Character'Pos (Buf (Pos + 1));
+      begin
+         if (Lead = 16#E0# and then Second < 16#A0#)
+           or else (Lead = 16#ED# and then Second > 16#9F#)
+           or else (Lead = 16#F0# and then Second < 16#90#)
+           or else (Lead = 16#F4# and then Second > 16#8F#)
+         then
+            return 0;
+         end if;
+      end;
+      return Count;
+   end Utf8_Char_Bytes;
+
+   function Valid_Utf8_Prefix_Len (Buf : String; Raw_Len : Natural) return U8 is
+      Limit : constant Natural := Buf'First - 1 + Natural'Min (Buf'Length, Raw_Len);
+      Pos : Natural := Buf'First;
+      Count : Natural;
+   begin
+      while Pos <= Limit loop
+         Count := Utf8_Char_Bytes (Buf, Pos, Limit);
+         exit when Count = 0;
+         Pos := Pos + Count;
+      end loop;
+      return U8 (Pos - Buf'First);
+   end Valid_Utf8_Prefix_Len;
+
+   procedure C_Set_Hero_Appearance
+     (Shirt_Color, Pants_Color, Hair_Color, Hair_Style, Beard : U8;
+      Name_Ptr : System.Address)
+   is
+   begin
+      if Save_Ptr = Null_Address then return; end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+         Name : String (1 .. 24) := (others => ' ');
+         Raw_Len : Natural := 0;
+         Len : U8;
+         Has_Name : Boolean := False;
+      begin
+         S.Hero_Shirt_Color := U8'Min (Shirt_Color, 5);
+         S.Hero_Pants_Color := U8'Min (Pants_Color, 5);
+         S.Hero_Hair_Color := U8'Min (Hair_Color, 3);
+         S.Hero_Hair_Style := U8'Min (Hair_Style, 3);
+         S.Hero_Beard := U8'Min (Beard, 1);
+         if Name_Ptr /= Null_Address then
+            for I in 0 .. Name'Length - 1 loop
+               declare
+                  Byte : U8 with Address => Name_Ptr + Storage_Offset (I), Import => True;
+               begin
+                  exit when Byte = 0;
+                  Name (I + 1) := Character'Val (Byte);
+                  Raw_Len := I + 1;
+               end;
+            end loop;
+            Len := Valid_Utf8_Prefix_Len (Name, Raw_Len);
+            Name (Natural (Len) + 1 .. Name'Last) := (others => ' ');
+            for I in 1 .. Natural (Len) loop
+               Has_Name := Has_Name or else Name (I) /= ' ';
+            end loop;
+            S.Hero_Name := Name;
+            S.Hero_Name_Len := (if Has_Name then Len else 0);
+         end if;
+         Touch_Hud (S);
+      end;
+   end C_Set_Hero_Appearance;
+
+   procedure C_Get_Hero_Appearance
+     (Out_Shirt, Out_Pants, Out_Hair_Color, Out_Hair_Style, Out_Beard, Out_Name : System.Address;
+      Name_Cap : U32)
+   is
+      procedure Write_Byte (Dst : System.Address; Val : U8) is
+      begin
+         if Dst /= Null_Address then
+            declare
+               Byte : U8 with Address => Dst, Import => True;
+            begin
+               Byte := Val;
+            end;
+         end if;
+      end Write_Byte;
+   begin
+      if Save_Ptr = Null_Address then return; end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         Write_Byte (Out_Shirt, U8'Min (S.Hero_Shirt_Color, 5));
+         Write_Byte (Out_Pants, U8'Min (S.Hero_Pants_Color, 5));
+         Write_Byte (Out_Hair_Color, U8'Min (S.Hero_Hair_Color, 3));
+         Write_Byte (Out_Hair_Style, U8'Min (S.Hero_Hair_Style, 3));
+         Write_Byte (Out_Beard, U8'Min (S.Hero_Beard, 1));
+         if Out_Name /= Null_Address and then Name_Cap > 0 then
+            declare
+               Len : constant U32 := U32'Min (U32 (S.Hero_Name_Len), S.Hero_Name'Length);
+               N : constant Natural :=
+                 Natural (Valid_Utf8_Prefix_Len (S.Hero_Name, Natural (U32'Min (Len, Name_Cap - 1))));
+               Dst : Storage_Array (0 .. Storage_Offset (N))
+                 with Address => Out_Name, Import => True;
+            begin
+               for I in 0 .. N - 1 loop
+                  Dst (Storage_Offset (I)) := Storage_Element (Character'Pos (S.Hero_Name (I + 1)));
+               end loop;
+               Dst (Storage_Offset (N)) := 0;
+            end;
+         end if;
+      end;
+   end C_Get_Hero_Appearance;
+
+   function Clamp_Active_Spell (Spell_Idx : U8) return U8 is
+     (U8'Max (1, U8'Min (Spell_Idx, 4)));
+
+   procedure C_Set_Active_Spell (Spell_Idx : U8) is
+   begin
+      if Save_Ptr = Null_Address then return; end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         S.Active_Spell := Clamp_Active_Spell (Spell_Idx);
+      end;
+   end C_Set_Active_Spell;
+
+   function C_Get_Active_Spell return U8 is
+   begin
+      if Save_Ptr = Null_Address then return 1; end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+      begin
+         return Clamp_Active_Spell (S.Active_Spell);
+      end;
+   end C_Get_Active_Spell;
 
    procedure C_Set_Lang (Lang : U8) is
    begin
@@ -4619,6 +4868,126 @@ package body SoA.World is
          S.Direct_Move_X := DX; S.Direct_Move_Y := DY;
       end;
    end C_Move_Dir;
+
+   function C_Attack_Nearest return Interfaces.C.Extensions.bool is
+      Search_Radius : constant := 360;
+      Score_Penalty : constant := Search_Radius ** 2 + 1;
+      Hero, E, Best_E : Entity_Record;
+      H, Best_H : Entity_Handle;
+      Ok, Spawned : Boolean;
+      Best_Slot : U16 := Invalid_Idx_U16;
+      Best_Score : I32 := I32'Last;
+      Best_Has_Los : Boolean := False;
+      Col_Addr, Los_Addr : System.Address;
+      Col_Bytes, Los_Bytes : U64;
+      Is_Mask16 : Boolean;
+      Radius, FDmg, TCC : I32;
+   begin
+      if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         if S.Screen_Mode /= 2 or else S.Paused then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Get_Entity (Player_Ent, Hero, Ok);
+         if not Ok or else Hero.Hp <= 0 or else Hero.Recovery_Ticks > 0 or else Hero.CC_Ticks > 0 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         Get_Map_Masks (Ctx, S, Col_Addr, Col_Bytes, Los_Addr, Los_Bytes, Is_Mask16);
+         Rebuild_Blockers (Ctx, S);
+         Radius := (if S.Gear.Using_Alt_Set then 280 else 76);
+         for Slot in 0 .. Max_Entities - 1 loop
+            if Slot_Is_Valid (U16 (Slot)) then
+               H := Slot_Handle (U16 (Slot));
+               Get_Entity (H, E, Ok);
+               if Ok and then E.Kind = Kind_Enemy and then E.Hp > 0
+                 and then Near (Hero.X_Px, Hero.Y_Px, E.X_Px, E.Y_Px, Search_Radius)
+               then
+                  declare
+                     DX : constant I32 := E.X_Px - Hero.X_Px;
+                     DY : constant I32 := E.Y_Px - Hero.Y_Px;
+                     Facing : constant Natural := Natural (Hero.Facing mod 8);
+                     In_Front : constant Boolean := DX * Facing_X (Facing) + DY * Facing_Y (Facing) > 0;
+                     Has_Los : constant Boolean :=
+                       Enemy_Target_Has_Los (S, Hero, E, Los_Addr, Los_Bytes, Is_Mask16);
+                     In_Reach : constant Boolean :=
+                       Near (Hero.X_Px, Hero.Y_Px, E.X_Px, E.Y_Px, Radius);
+                     --  Rank by LOS, then immediate attack reach (for LOS targets), then facing, then squared distance.
+                     Score : constant I32 := DX * DX + DY * DY
+                       + (if not Has_Los then 4 * Score_Penalty
+                          elsif not In_Reach then 2 * Score_Penalty
+                          else 0)
+                       + (if In_Front then 0 else Score_Penalty);
+                  begin
+                     if Score < Best_Score then
+                        Best_Score := Score;
+                        Best_Has_Los := Has_Los;
+                        Best_Slot := U16 (Slot);
+                        Best_H := H;
+                        Best_E := E;
+                     end if;
+                  end;
+               end if;
+            end if;
+         end loop;
+         if Best_Slot = Invalid_Idx_U16 then
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+
+         if not S.Combat_On then
+            S.Combat_On := True;
+            Refresh_Hero_Stats (Ctx, S);
+            Get_Entity (Player_Ent, Hero, Ok);
+            if not Ok then
+               return Interfaces.C.Extensions.bool (False);
+            end if;
+         end if;
+         S.Target_Door_Idx := Invalid_Idx_U16;
+         S.Target_Npc_Slot := Invalid_Idx_U16;
+         S.Target_Chest_Slot := Invalid_Idx_U16;
+         S.Target_Enemy_Slot := Best_Slot;
+         S.Direct_Move_X := 0; S.Direct_Move_Y := 0;
+         if Near (Hero.X_Px, Hero.Y_Px, Best_E.X_Px, Best_E.Y_Px, Radius) and then Best_Has_Los then
+            Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px;
+            Hero.Sub_X := 0; Hero.Sub_Y := 0;
+            S.Path_Len := 0; S.Path_Idx := 0;
+            Step_Toward (Ctx, S, Hero, Best_E.X_Px, Best_E.Y_Px, 0);
+            if S.Gear.Using_Alt_Set then
+               Spawn_Projectile (Hero, Best_E.X_Px, Best_E.Y_Px, 1, Spawned);
+               if Spawned then
+                  Enqueue_Audio (Ctx, Sfx_Arrow_Id, 190, Stereo_Pan (Hero.X_Px, Best_E.X_Px), 0);
+               end if;
+            else
+               Spawned := True;
+               Apply_Hit (S.Campaign.Ruleset, S.Combat, S.Rng_Seed, Hero, Best_E,
+                          8 + S.Combat.Attack_Bonus, 6, True, FDmg, TCC);
+               Push_Fx (S, Best_E.X_Px, Best_E.Y_Px, FDmg,
+                 Kind => (if TCC /= 0 or else FDmg >= 18 then 1 else 0));
+               Set_Entity (Best_H, Best_E, Ok);
+               Enqueue_Audio (Ctx, Sfx_Sword_Id, 200, 0, 0);
+            end if;
+            if Spawned then
+               Hero.Recovery_Ticks := I32'Max (2, S.Combat.Attack_Recovery);
+               if Hero.Action /= 1 then
+                  Hero.Action := 1;
+                  Hero.Anim_Tick := 0;
+                  Hero.Frame_Idx := U16'Last;
+               end if;
+            end if;
+         else
+            Plan_Path (Ctx, S, Hero, Best_E.X_Px, Best_E.Y_Px);
+         end if;
+         Set_Entity (Player_Ent, Hero, Ok);
+         Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (True);
+      end;
+   end C_Attack_Nearest;
 
    procedure C_Set_Auto_Pickup (Enabled : Interfaces.C.Extensions.bool) is
    begin
@@ -4907,10 +5276,21 @@ package body SoA.World is
       end if;
    end C_Cnv_Close;
 
+   function Training_Stat_Slot (Stat_Idx : U8) return Stat_Index is
+     (case Stat_Idx is
+         when 0 => 0,
+         when 1 => 1,
+         when 2 => 2,
+         when 3 => 9,
+         when 4 => 10,
+         when 5 => 3,
+         when 6 => 4,
+         when others => 5);
+
    function C_Spend_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool is
       Rec  : Entity_Record;
       Ok   : Boolean;
-      Slot : Stat_Index;
+      Slot : constant Stat_Index := Training_Stat_Slot (Stat_Idx);
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address or else Stat_Idx > 7 then
          return Interfaces.C.Extensions.bool (False);
@@ -4925,16 +5305,6 @@ package body SoA.World is
          end if;
          Get_Entity (Player_Ent, Rec, Ok);
          if not Ok then return Interfaces.C.Extensions.bool (False); end if;
-         case Stat_Idx is
-            when 0 => Slot := 0;
-            when 1 => Slot := 1;
-            when 2 => Slot := 2;
-            when 3 => Slot := 9;
-            when 4 => Slot := 10;
-            when 5 => Slot := 3;
-            when 6 => Slot := 4;
-            when others => Slot := 5;
-         end case;
          if Rec.Base_Stats (Slot) >= 999 then
             Set_Status (S, "Attribute at maximum", "Attribut am Maximum");
             Touch_Hud (S);
@@ -4950,6 +5320,54 @@ package body SoA.World is
          return Interfaces.C.Extensions.bool (True);
       end;
    end C_Spend_TP;
+
+   function C_Refund_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool is
+      Rec : Entity_Record;
+      Ok : Boolean;
+      Slot : constant Stat_Index := Training_Stat_Slot (Stat_Idx);
+      Class_Min : Stat_Mod_Array;
+   begin
+      if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address or else Stat_Idx > 7 then
+         return Interfaces.C.Extensions.bool (False);
+      end if;
+      declare
+         Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+         S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+      begin
+         Get_Entity (Player_Ent, Rec, Ok);
+         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         Apply_Class_Base_Stats (Class_Min, S.Campaign.Hero_Class);
+         if Rec.Base_Stats (Slot) <= Class_Min (Slot) then
+            Set_Status (S, "Minimum class attribute", "Klassenminimum erreicht");
+            Touch_Hud (S);
+            return Interfaces.C.Extensions.bool (False);
+         end if;
+         Rec.Base_Stats (Slot) := Rec.Base_Stats (Slot) - 1;
+         S.Hero_Base := Rec.Base_Stats; S.Has_Hero_Base := True;
+         S.Campaign.Training_Pts := S.Campaign.Training_Pts + 1;
+         Set_Entity (Player_Ent, Rec, Ok);
+         Refresh_Hero_Stats (Ctx, S);
+         Set_Status (S, "Refunded Attribute (+1 TP)", "Attribut zurückgesetzt (+1 TP)");
+         Touch_Hud (S);
+         return Interfaces.C.Extensions.bool (True);
+      end;
+   end C_Refund_TP;
+
+   procedure C_Weapon_Swap is
+   begin
+      if Save_Ptr /= Null_Address and then Last_Ctx_Addr /= Null_Address then
+         declare
+            Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+            S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+         begin
+            if S.Screen_Mode = 2 then
+               Toggle_Weapon_Swap (S.Gear);
+               Refresh_Hero_Stats (Ctx, S);
+               Touch_Hud (S);
+            end if;
+         end;
+      end if;
+   end C_Weapon_Swap;
 
    function Has_Backpack_Space (Gear : Hero_Gear_State; W, H : U16) return Boolean;
 
@@ -5616,6 +6034,16 @@ package body SoA.World is
       end if;
    end C_Get_Save_Span;
 
+   Legacy_Save_Bytes : constant U32 := 44_936;
+   pragma Compile_Time_Error
+     (Save_World_Record'Size /= 359_736,
+      "Save_World_Record layout changed; update Legacy_Save_Bytes");
+
+   function C_Get_Legacy_Save_Bytes return U32 is
+   begin
+      return Legacy_Save_Bytes;
+   end C_Get_Legacy_Save_Bytes;
+
    procedure C_Post_Load_Refresh is
    begin
       if Save_Ptr /= System.Null_Address and then Last_Ctx_Addr /= System.Null_Address then
@@ -5647,6 +6075,19 @@ package body SoA.World is
             if not S.Doctrine'Valid then S.Doctrine := Hold_And_Ambush; end if;
             if S.Campaign.Hero_Class > 2 then S.Campaign.Hero_Class := 0; end if;
             if S.Screen_Mode > 2 then S.Screen_Mode := 2; end if;
+            S.Hero_Shirt_Color := U8'Min (S.Hero_Shirt_Color, 5);
+            S.Hero_Pants_Color := U8'Min (S.Hero_Pants_Color, 5);
+            S.Hero_Hair_Color := U8'Min (S.Hero_Hair_Color, 3);
+            S.Hero_Hair_Style := U8'Min (S.Hero_Hair_Style, 3);
+            S.Hero_Beard := U8'Min (S.Hero_Beard, 1);
+            S.Active_Spell := Clamp_Active_Spell (S.Active_Spell);
+            S.Hero_Name_Len := U8'Min (S.Hero_Name_Len, S.Hero_Name'Length);
+            S.Hero_Name_Len := Valid_Utf8_Prefix_Len (S.Hero_Name, Natural (S.Hero_Name_Len));
+            if S.Hero_Name_Len = 0 then
+               S.Hero_Name := "Hero                    ";
+            else
+               S.Hero_Name (Natural (S.Hero_Name_Len) + 1 .. S.Hero_Name'Last) := (others => ' ');
+            end if;
             S.Active_Charm_Mask := 0;
             for C in 0 .. 2 loop
                declare

@@ -11,12 +11,33 @@
 #include "../abi/soa_pak_format.h"
 #include "../abi/soa_core_api.h"
 
+static SoaHeroAppearance g_hero_app = {0, 0, 0, 0, 0, 5};
+
+void soa_lvl_set_hero_appearance(const SoaHeroAppearance *app)
+{
+    if (!app) return;
+    g_hero_app = *app;
+    if (g_hero_app.shirt_color > 5) g_hero_app.shirt_color = 5;
+    if (g_hero_app.pants_color > 5) g_hero_app.pants_color = 5;
+    if (g_hero_app.hair_color > 3) g_hero_app.hair_color = 3;
+    if (g_hero_app.hair_style > 3) g_hero_app.hair_style = 3;
+    if (g_hero_app.beard > 1) g_hero_app.beard = 1;
+    g_hero_app.preview_dir &= 7u;
+}
+
+void soa_lvl_get_hero_appearance(SoaHeroAppearance *out_app)
+{
+    if (out_app) *out_app = g_hero_app;
+}
+
 static struct {
     const uint8_t *pak_base;
     uint64_t mapping_gen;
     bool valid;
     uint32_t allblack_id;
     uint32_t pants, boots, tunic, hair;
+    uint32_t shirts[6], pants_list[6], hair_styles[4][4][2];
+    uint32_t starter_vest, starter_pants;
     uint32_t low_boots;
     uint32_t comp_boots, comp_tunic, comp_hair;
     uint32_t player, basehuman, sword, bow, shield, armor;
@@ -38,6 +59,37 @@ static void soa_cache_assets(const SoaPakMapping *pak)
     CACHE_LAYER(low_boots, "lowleatherboots");
     CACHE_LAYER(tunic, "tunicblue");
     CACHE_LAYER(hair, "shorthairlight");
+    CACHE_LAYER(starter_vest, "bluevest");
+    CACHE_LAYER(starter_pants, "ahoulleatherwrappants");
+    CACHE_LAYER(shirts[0], "tunicblue");
+    CACHE_LAYER(shirts[1], "tunicbrown");
+    CACHE_LAYER(shirts[2], "tunicdrk");
+    CACHE_LAYER(shirts[3], "tunicgreen");
+    CACHE_LAYER(shirts[4], "tunicw");
+    CACHE_LAYER(shirts[5], "tunicyellow");
+    CACHE_LAYER(pants_list[0], "bluepants");
+    CACHE_LAYER(pants_list[1], "brownpants");
+    CACHE_LAYER(pants_list[2], "drkpant");
+    CACHE_LAYER(pants_list[3], "greenpants");
+    CACHE_LAYER(pants_list[4], "wpant");
+    CACHE_LAYER(pants_list[5], "yellowpants");
+#define CACHE_HAIR(style, color, name) \
+    CACHE_LAYER(hair_styles[style][color][0], name)
+#define CACHE_HAIR_COLOR(color, suffix) \
+    CACHE_HAIR(0, color, "shorthair" suffix); \
+    CACHE_LAYER(hair_styles[0][color][1], "shorthairbeard" suffix); \
+    CACHE_HAIR(1, color, "longhair" suffix); \
+    CACHE_LAYER(hair_styles[1][color][1], "longhairbeard" suffix); \
+    CACHE_HAIR(2, color, "ponytail" suffix); \
+    CACHE_LAYER(hair_styles[2][color][1], "ponybeard" suffix); \
+    g_asset_cache.hair_styles[3][color][0] = SOA_INVALID_ASSET_ID; \
+    CACHE_LAYER(hair_styles[3][color][1], "beard" suffix)
+    CACHE_HAIR_COLOR(0, "light");
+    CACHE_HAIR_COLOR(1, "dark");
+    CACHE_HAIR_COLOR(2, "red");
+    CACHE_HAIR_COLOR(3, "grey");
+#undef CACHE_HAIR_COLOR
+#undef CACHE_HAIR
     CACHE_LAYER(comp_boots, "blackboots");
     CACHE_LAYER(comp_tunic, "brvhrttunic");
     CACHE_LAYER(comp_hair, "shorthairdark");
@@ -351,19 +403,31 @@ static void soa_fill_hero_equip(
         equip[i] = SOA_INVALID_ASSET_ID;
     }
     soa_cache_assets(pak);
+    uint32_t custom_shirt = g_asset_cache.shirts[g_hero_app.shirt_color];
+    uint32_t custom_pants = g_asset_cache.pants_list[g_hero_app.pants_color];
+    uint32_t custom_hair = g_asset_cache.hair_styles[g_hero_app.hair_style]
+                                                       [g_hero_app.hair_color][g_hero_app.beard];
     if (st && st->screen_mode == SOA_SCREEN_IN_GAME) {
         uint32_t rig_layers[17];
         uint32_t rig_cnt = soa_core_get_hero_rig_layers(rig_layers);
         if (rig_cnt > 0u) {
             for (size_t i = 0; i < 17; ++i) equip[i] = rig_layers[i];
-            if (equip[10] == SOA_INVALID_ASSET_ID) equip[10] = g_asset_cache.hair;
+            if (equip[10] == SOA_INVALID_ASSET_ID) equip[10] = custom_hair;
+            if (custom_shirt != SOA_INVALID_ASSET_ID &&
+                (equip[3] == SOA_INVALID_ASSET_ID || equip[3] == g_asset_cache.starter_vest ||
+                 equip[3] == g_asset_cache.shirts[0] || equip[3] == g_asset_cache.tunic))
+                equip[3] = custom_shirt;
+            if (custom_pants != SOA_INVALID_ASSET_ID &&
+                (equip[0] == SOA_INVALID_ASSET_ID || equip[0] == g_asset_cache.starter_pants ||
+                 equip[0] == g_asset_cache.pants_list[0] || equip[0] == g_asset_cache.pants))
+                equip[0] = custom_pants;
             return;
         }
     }
-    equip[0] = g_asset_cache.pants;
+    equip[0] = custom_pants != SOA_INVALID_ASSET_ID ? custom_pants : g_asset_cache.pants;
     equip[1] = g_asset_cache.low_boots != SOA_INVALID_ASSET_ID ? g_asset_cache.low_boots : g_asset_cache.boots;
-    equip[3] = g_asset_cache.tunic;
-    equip[10] = g_asset_cache.hair;
+    equip[3] = custom_shirt != SOA_INVALID_ASSET_ID ? custom_shirt : g_asset_cache.tunic;
+    equip[10] = custom_hair;
     if (st && st->combat_on != 0) {
         if (armor_id != SOA_INVALID_ASSET_ID) {
             equip[4] = armor_id;
@@ -422,7 +486,8 @@ void soa_lvl_draw_hero_portrait(
         const SoaPoxHeader *naked = soa_pox_hdr(pak, hero->naked_asset_id);
         if (naked) max_frames = naked->frame_count;
     }
-    uint64_t seq_off = (uint64_t)hero->action_lut_off + 5u * sizeof(SoaPoxAnimSeq);
+    uint8_t dir = (st->screen_mode == SOA_SCREEN_CHAR_CREATE) ? (g_hero_app.preview_dir & 7u) : 5u;
+    uint64_t seq_off = (uint64_t)hero->action_lut_off + (uint64_t)dir * sizeof(SoaPoxAnimSeq);
     if (seq_off + sizeof(SoaPoxAnimSeq) <= asset_sz) {
         SoaPoxAnimSeq seq;
         memcpy(&seq, data + seq_off, sizeof(seq));

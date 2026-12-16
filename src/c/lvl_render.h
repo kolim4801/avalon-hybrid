@@ -8,6 +8,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef struct SoaHeroAppearance {
+    uint8_t shirt_color; /* 0..5: blue, brown, dark, green, white, yellow */
+    uint8_t pants_color; /* 0..5: blue, brown, dark, green, white, yellow */
+    uint8_t hair_color;  /* 0..3: light, dark, red, grey */
+    uint8_t hair_style;  /* 0..3: short, long, ponytail, bald */
+    uint8_t beard;       /* 0..1: none, beard */
+    uint8_t preview_dir; /* 0..7: portrait direction (default 5 = front) */
+} SoaHeroAppearance;
+
+void soa_lvl_set_hero_appearance(const SoaHeroAppearance *app);
+void soa_lvl_get_hero_appearance(SoaHeroAppearance *out_app);
+
 typedef struct SoaSortRenderItem {
     int32_t  world_y;
     int16_t  screen_x;

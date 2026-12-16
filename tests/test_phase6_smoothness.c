@@ -11,6 +11,7 @@
 #include "audio_alsa_dma.h"
 #include "lvl_render.h"
 #include "ui_borders.h"
+#include "ui_panels.h"
 
 #include <errno.h>
 #include <math.h>
@@ -79,6 +80,48 @@ static int check_touch_mapping(void) {
         CHECK(fabsf(x - cases[i].x) < 0.01f);
         CHECK(fabsf(y - cases[i].y) < 0.01f);
     }
+    return 0;
+}
+
+static uint32_t controller_button(SoaSdlPlatform *p, uint8_t button, bool down) {
+    const SDL_ControllerButtonEvent event = {
+        .type = down ? SDL_CONTROLLERBUTTONDOWN : SDL_CONTROLLERBUTTONUP,
+        .button = button,
+    };
+    uint32_t edges = 0;
+    SDL_Point press = {-1, -1};
+    soa_sdl_controller_button(p, &event, &edges, &press);
+    return edges;
+}
+
+static int check_controller_chords(void) {
+    SoaSdlPlatform p = {0};
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, true) == 0);
+    CHECK(p.ui_nav_edges == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_START, true) == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_START, false) == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, false) == 0);
+    CHECK(p.display_panel_edge && p.ui_nav_edges == 0);
+
+    p.display_panel_edge = false;
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, true) == 0);
+    CHECK(p.ui_nav_edges == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_BACK, true) == SOA_IN_MODS_MENU);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_BACK, false) == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, false) == 0);
+    CHECK(!p.display_panel_edge && p.ui_nav_edges == 0);
+
+    p.pad_cursor_active = true;
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, true) == 0);
+    CHECK(p.ui_nav_edges == 0 && p.pad_cursor_active);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, false) == 0);
+    CHECK(p.ui_nav_edges == SOA_NAV_LB && !p.pad_cursor_active);
+
+    p.ui_nav_edges = 0;
+    p.lt_held = true;
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, true) == SOA_IN_DOCTRINE);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, false) == 0);
+    CHECK(p.ui_nav_edges == 0);
     return 0;
 }
 
@@ -215,6 +258,427 @@ static int check_display_config(void) {
     return 0;
 }
 
+static void ui_nav(SoaUiState *ui, uint32_t nav) {
+    SoaCoreState st;
+    soa_core_get_state(&st);
+    ui->nav_edges = nav;
+    (void)soa_ui_handle_input(ui, 0, false, 0, 0, &st, NULL);
+}
+
+static int check_escape_auto_pause(SoaUiState *ui) {
+    SoaCoreState st;
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && st.paused == 0);
+
+    ui_nav(ui, SOA_NAV_START);
+    soa_core_get_state(&st);
+    CHECK(ui->active_panel == SOA_PANEL_ESCAPE && st.paused == 1);
+    ui->panel_focus = 3;
+    ui_nav(ui, SOA_NAV_CONFIRM);
+    soa_core_get_state(&st);
+    CHECK(ui->active_panel == SOA_PANEL_DISPLAY && st.paused == 1);
+    ui_nav(ui, SOA_NAV_BACK);
+    soa_core_get_state(&st);
+    CHECK(ui->active_panel == SOA_PANEL_NONE && st.paused == 0);
+
+    soa_core_set_paused(true);
+    ui_nav(ui, SOA_NAV_START);
+    CHECK(ui->active_panel == SOA_PANEL_ESCAPE);
+    ui_nav(ui, SOA_NAV_START);
+    soa_core_get_state(&st);
+    CHECK(ui->active_panel == SOA_PANEL_NONE && st.paused == 1);
+    soa_core_set_paused(false);
+
+    soa_core_get_state(&st);
+    CHECK(soa_ui_handle_input(ui, SOA_IN_ESCAPE, false, 0, 0, &st, NULL));
+    soa_core_get_state(&st);
+    CHECK(ui->active_panel == SOA_PANEL_ESCAPE && st.paused == 1);
+    CHECK(soa_ui_handle_input(ui, SOA_IN_ESCAPE, false, 0, 0, &st, NULL));
+    soa_core_get_state(&st);
+    CHECK(ui->active_panel == SOA_PANEL_NONE && st.paused == 0);
+    ui_nav(ui, SOA_NAV_START);
+    ui->panel_focus = 5;
+    ui_nav(ui, SOA_NAV_CONFIRM);
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_MAIN_MENU && ui->active_panel == SOA_PANEL_NONE && st.paused == 0);
+    ui_nav(ui, SOA_NAV_BACK);
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && st.paused == 0);
+    return 0;
+}
+
+static bool cleanup_ui_dir(const char *dir) {
+    char path[sizeof("/srv/storage/tmp/p6_ui_XXXXXX/avalon_vault.bin")];
+    (void)snprintf(path, sizeof(path), "%s/avalon_vault.bin", dir);
+    bool vault_removed = unlink(path) == 0 || errno == ENOENT;
+    return rmdir(dir) == 0 && vault_removed;
+}
+
+static int check_controller_ui(void) {
+    SoaUiState ui;
+    SoaCoreState st;
+    char dir[] = "/srv/storage/tmp/p6_ui_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    soa_ui_init(&ui, dir);
+    soa_core_set_screen(SOA_SCREEN_IN_GAME);
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && !ui.has_active_game);
+    (void)soa_ui_handle_input(&ui, 0, false, 0, 0, &st, NULL);
+    CHECK(ui.has_active_game);
+
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_ESCAPE, false, 0, 0, &st, NULL));
+    soa_core_get_state(&st);
+    CHECK(ui.active_panel == SOA_PANEL_ESCAPE && st.paused);
+    uint8_t paused_combat_on = st.combat_on;
+    (void)soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 740, 280, &st, NULL);
+    soa_core_get_state(&st);
+    CHECK(st.combat_on == paused_combat_on && ui.active_panel == SOA_PANEL_ESCAPE);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_ESCAPE, false, 0, 0, &st, NULL));
+    soa_core_set_paused(true);
+    soa_core_get_state(&st);
+    (void)soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 740, 280, &st, NULL);
+    soa_core_get_state(&st);
+    CHECK(st.combat_on == paused_combat_on);
+    soa_core_set_paused(false);
+    soa_core_get_state(&st);
+
+    SoaCoreState cnv_st = st;
+    cnv_st.cnv_active = 1;
+    cnv_st.cnv_choices = 3;
+    const uint32_t exit_nav[] = {SOA_NAV_BACK, SOA_NAV_CONFIRM, 0};
+    for (size_t i = 0; i < sizeof(exit_nav) / sizeof(exit_nav[0]); ++i) {
+        ui.nav_edges = SOA_NAV_DOWN;
+        CHECK(soa_ui_handle_input(&ui, 0, false, 0, 0, &cnv_st, NULL));
+        CHECK(ui.cnv_focus == 1);
+        ui.nav_edges = exit_nav[i];
+        if (exit_nav[i] == 0) cnv_st.cnv_active = 0;
+        (void)soa_ui_handle_input(&ui, 0, false, 0, 0, &cnv_st, NULL);
+        CHECK(ui.cnv_focus == 0);
+    }
+
+    soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+    soa_core_get_state(&st);
+    const uint32_t skills[] = {SOA_IN_SKILL_1, SOA_IN_SKILL_2, SOA_IN_SKILL_3, SOA_IN_SKILL_4};
+    for (size_t i = 0; i < sizeof(skills) / sizeof(skills[0]); ++i) {
+        bool want_quit = false;
+        CHECK(soa_ui_handle_input(&ui, skills[i], false, 0, 0, &st, &want_quit));
+        soa_core_get_state(&st);
+        CHECK(!want_quit && st.screen_mode == SOA_SCREEN_MAIN_MENU && ui.active_panel == SOA_PANEL_NONE);
+    }
+    for (int i = 0; i < 3; ++i) ui_nav(&ui, SOA_NAV_DOWN);
+    CHECK(ui.menu_focus == 3);
+    soa_core_get_state(&st);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_CONFIRM, false, 0, 0, &st, NULL));
+    CHECK(ui.active_panel == SOA_PANEL_DISPLAY);
+    int disp_visual = ui.disp_visual;
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 200, 130, &st, NULL));
+    CHECK(ui.disp_visual == disp_visual);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 200, 162, &st, NULL));
+    CHECK(ui.disp_visual == disp_visual);
+    CHECK(!ui.panel_keyboard_focus);
+    ui_nav(&ui, SOA_NAV_DOWN);
+    CHECK(ui.panel_keyboard_focus);
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_MAIN_MENU);
+    ui_nav(&ui, SOA_NAV_BACK);
+    CHECK(ui.active_panel == SOA_PANEL_NONE);
+    for (int i = 0; i < 3; ++i) ui_nav(&ui, SOA_NAV_UP);
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_CHAR_CREATE);
+    for (uint8_t row = 0; row < 6; ++row) {
+        ui.char_row[0] = row;
+        ui_nav(&ui, SOA_NAV_RIGHT);
+    }
+    CHECK(ui.preview_dir == 6 && ui.shirt_color == 1 && ui.pants_color == 1);
+    CHECK(ui.hair_color == 1 && ui.hair_style == 1 && ui.beard == 1);
+    ui.char_col = 1; ui.char_row[1] = 2;
+    for (int i = 0; i < 3; ++i) ui_nav(&ui, SOA_NAV_RIGHT);
+    ui_nav(&ui, SOA_NAV_LEFT);
+    CHECK(ui.create_tp == 8 && ui.create_bonus[0] == 2);
+    memcpy(ui.hero_name, "A", sizeof("A"));
+    CHECK(!ui.char_name_editing);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 340, 100, &st, NULL));
+    CHECK(ui.char_name_editing && strcmp(ui.hero_name, "A") == 0);
+    memcpy(ui.typed_chars, "bc\bd", sizeof("bc\bd") - 1);
+    ui.typed_count = sizeof("bc\bd") - 1;
+    ui_nav(&ui, 0);
+    CHECK(strcmp(ui.hero_name, "Abd") == 0 && ui.typed_count == 0);
+    memcpy(ui.typed_chars, "\xC3\xA4", 2);
+    ui.typed_count = 2;
+    ui_nav(&ui, 0);
+    CHECK(ui.char_name_editing && strcmp(ui.hero_name, "Abd\xC3\xA4") == 0);
+    ui.typed_chars[0] = '\b';
+    ui.typed_count = 1;
+    ui_nav(&ui, 0);
+    CHECK(strcmp(ui.hero_name, "Abd") == 0);
+    uint8_t lang = st.lang;
+    ui.typed_chars[0] = 'l';
+    ui.typed_count = 1;
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_LANG_TOGGLE, false, 0, 0, &st, NULL));
+    soa_core_get_state(&st);
+    CHECK(st.lang == lang && strcmp(ui.hero_name, "Abdl") == 0);
+    ui.typed_chars[0] = 'x';
+    ui.typed_count = 1;
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_CONFIRM, false, 0, 0, &st, NULL));
+    soa_core_get_state(&st);
+    CHECK(strcmp(ui.hero_name, "Abdlx") == 0 && !ui.char_name_editing &&
+          st.screen_mode == SOA_SCREEN_CHAR_CREATE);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 340, 100, &st, NULL));
+    CHECK(ui.char_name_editing && ui.char_col == 1 && ui.char_row[1] == 0);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 340, 100, &st, NULL));
+    CHECK(ui.char_name_editing && strcmp(ui.hero_name, "Abdlx") == 0);
+    ui_nav(&ui, SOA_NAV_LEFT);
+    CHECK(ui.char_name_editing && strcmp(ui.hero_name, "Abdlx") == 0);
+    ui_nav(&ui, SOA_NAV_RIGHT);
+    CHECK(ui.char_name_editing && strcmp(ui.hero_name, "Abdlx") == 0);
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    CHECK(!ui.char_name_editing && strcmp(ui.hero_name, "Abdlx") == 0);
+    soa_core_get_state(&st);
+    lang = st.lang;
+    ui.typed_chars[0] = 'l';
+    ui.typed_count = 1;
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L | SOA_IN_LANG_TOGGLE, false, 340, 100, &st, NULL));
+    soa_core_get_state(&st);
+    CHECK(ui.char_name_editing && strcmp(ui.hero_name, "Abdlxl") == 0 && st.lang == lang);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_R, false, 340, 100, &st, NULL));
+    CHECK(!ui.char_name_editing && ui.hero_name_preset == 1 && strcmp(ui.hero_name, "Corvus") == 0);
+    ui.char_col = 2;
+    ui.char_row[2] = 5;
+    ui_nav(&ui, SOA_NAV_RIGHT);
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_CHAR_CREATE);
+    ui_nav(&ui, SOA_NAV_START);
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && st.training_pts == 8 && st.str_val == 13);
+    uint8_t combat_on = st.combat_on;
+    soa_ui_set_panel(&ui, SOA_PANEL_INVENTORY);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 740, 280, &st, NULL));
+    soa_core_get_state(&st);
+    CHECK(ui.active_panel == SOA_PANEL_INVENTORY && st.combat_on != combat_on);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 740, 280, &st, NULL));
+    soa_core_get_state(&st);
+    CHECK(ui.active_panel == SOA_PANEL_INVENTORY && st.combat_on == combat_on);
+    soa_ui_set_panel(&ui, SOA_PANEL_NONE);
+    uint8_t shirt, pants, hair, style, beard;
+    soa_core_get_hero_appearance(&shirt, &pants, &hair, &style, &beard, NULL, 0);
+    CHECK(shirt == 1 && pants == 1 && hair == 1 && style == 1 && beard == 1);
+    CHECK(check_escape_auto_pause(&ui) == 0);
+    soa_ui_set_panel(&ui, SOA_PANEL_STATS);
+    CHECK(ui.nav_edges == 0);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_CONFIRM, false, 0, 0, &st, NULL));
+    soa_core_get_state(&st);
+    CHECK(st.str_val == 14 && st.training_pts == 7);
+    soa_ui_set_panel(&ui, SOA_PANEL_NONE);
+    uint32_t training_pts = st.training_pts;
+    int32_t strength = st.str_val;
+    soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+    ui_nav(&ui, SOA_NAV_BACK_BTN);
+    CHECK(ui.active_panel == SOA_PANEL_MODS);
+    ui.panel_focus = 5;
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    CHECK(ui.active_panel == SOA_PANEL_MODS && ui.mods_page == 1);
+    ui_nav(&ui, SOA_NAV_BACK);
+    CHECK(ui.active_panel == SOA_PANEL_MODS && ui.mods_page == 0);
+    ui_nav(&ui, SOA_NAV_BACK);
+    soa_core_get_state(&st);
+    CHECK(ui.active_panel == SOA_PANEL_NONE && ui.has_active_game);
+    CHECK(st.screen_mode == SOA_SCREEN_MAIN_MENU);
+    CHECK(st.training_pts == training_pts && st.str_val == strength);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 500, 570, &st, NULL));
+    CHECK(ui.active_panel == SOA_PANEL_MODS);
+    ui_nav(&ui, SOA_NAV_BACK);
+    soa_core_get_state(&st);
+    CHECK(ui.active_panel == SOA_PANEL_NONE && ui.has_active_game);
+    CHECK(st.screen_mode == SOA_SCREEN_MAIN_MENU);
+    CHECK(st.training_pts == training_pts && st.str_val == strength);
+    ui_nav(&ui, SOA_NAV_BACK);
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_IN_GAME);
+    soa_ui_set_panel(&ui, SOA_PANEL_STATS);
+    CHECK(ui.stats_spent[0] == 1);
+    memset(ui.stats_spent, 0, sizeof(ui.stats_spent));
+    ui_nav(&ui, SOA_NAV_LEFT);
+    soa_core_get_state(&st);
+    CHECK(st.str_val == 13 && st.training_pts == 8);
+    CHECK(ui.stats_spent[0] == 0);
+    CHECK(!soa_core_refund_tp(7));
+    soa_ui_set_panel(&ui, SOA_PANEL_NONE);
+    ui_nav(&ui, SOA_NAV_BACK_BTN);
+    CHECK(ui.active_panel == SOA_PANEL_INVENTORY);
+    ui_nav(&ui, SOA_NAV_BACK_BTN);
+    CHECK(ui.active_panel == SOA_PANEL_NONE);
+    soa_core_get_state(&st);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_INVENTORY, false, 0, 0, &st, NULL));
+    CHECK(ui.active_panel == SOA_PANEL_INVENTORY);
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    ui_nav(&ui, SOA_NAV_RB);
+    CHECK(ui.inv_zone == 1);
+    SoaItemSnap eq[17];
+    bool before_swap = st.weapon_swapped;
+    ui.inv_focus = 16;
+    ui_nav(&ui, SOA_NAV_Y);
+    soa_core_get_state(&st);
+    CHECK(st.weapon_swapped != before_swap);
+    uint32_t eq_count = soa_core_get_equip_items(eq);
+    CHECK(eq_count == 0 ? ui.inv_focus == 0 : ui.inv_focus < eq_count);
+    ui.inv_focus = 16;
+    ui_nav(&ui, SOA_NAV_Y);
+    soa_core_get_state(&st);
+    CHECK(st.weapon_swapped == before_swap);
+    eq_count = soa_core_get_equip_items(eq);
+    CHECK(eq_count == 0 ? ui.inv_focus == 0 : ui.inv_focus < eq_count);
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    ui_nav(&ui, SOA_NAV_LB);
+    CHECK(ui.inv_zone == 0);
+    soa_ui_set_panel(&ui, SOA_PANEL_NONE);
+    soa_core_set_active_spell(2);
+    CHECK(soa_core_get_active_spell() == 2);
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && ui.active_panel == SOA_PANEL_NONE && ui.fb_w == 800);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_R, false, 620, 550, &st, NULL));
+    CHECK(ui.active_panel == SOA_PANEL_NONE);
+    CHECK(soa_core_get_active_spell() == 2);
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_R, false, 350, 550, &st, NULL));
+    CHECK(soa_core_get_active_spell() == 3);
+    ui.nav_edges = SOA_NAV_X;
+    CHECK(!soa_ui_handle_input(&ui, SOA_IN_CAST, false, 0, 0, &st, NULL));
+    soa_ui_set_panel(&ui, SOA_PANEL_JOURNAL);
+    for (int i = 0; i < 50; ++i) {
+        ui.nav_edges = SOA_NAV_RB;
+        CHECK(soa_ui_handle_input(&ui, SOA_IN_CHOICE_2, false, 0, 0, &st, NULL));
+    }
+    CHECK(ui.journal_scroll <= 256u);
+    if (ui.journal_scroll > 0) {
+        uint16_t before = ui.journal_scroll;
+        ui_nav(&ui, SOA_NAV_UP);
+        CHECK(ui.journal_scroll == before - 1u);
+    }
+    soa_ui_set_panel(&ui, SOA_PANEL_NONE);
+    soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+    ui.menu_focus = 4;
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    CHECK(ui.active_panel == SOA_PANEL_HISTORY);
+    for (int i = 0; i < 10; ++i) ui_nav(&ui, SOA_NAV_RB);
+    CHECK(ui.history_scroll == SOA_HISTORY_LINES - SOA_HISTORY_VISIBLE);
+    ui_nav(&ui, SOA_NAV_UP);
+    CHECK(ui.history_scroll == SOA_HISTORY_LINES - SOA_HISTORY_VISIBLE - 1);
+    ui_nav(&ui, SOA_NAV_RIGHT);
+    ui_nav(&ui, SOA_NAV_BACK);
+    CHECK(ui.active_panel == SOA_PANEL_NONE);
+    ui.menu_focus = 5;
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    CHECK(ui.active_panel == SOA_PANEL_CREDITS);
+    ui_nav(&ui, SOA_NAV_RIGHT);
+    CHECK(ui.credits_page == 1);
+    ui_nav(&ui, SOA_NAV_BACK);
+    CHECK(ui.active_panel == SOA_PANEL_NONE);
+
+    SoaUiState ui2;
+    CHECK(cleanup_ui_dir(dir));
+    char dir2[] = "/srv/storage/tmp/p6_ui_XXXXXX";
+    CHECK(mkdtemp(dir2) != NULL);
+    soa_ui_init(&ui2, dir2);
+    CHECK(!ui2.has_active_game);
+    ui_nav(&ui2, SOA_NAV_BACK_BTN);
+    CHECK(ui2.active_panel == SOA_PANEL_MODS && !ui2.has_active_game);
+    ui_nav(&ui2, SOA_NAV_BACK);
+    soa_core_get_state(&st);
+    CHECK(ui2.active_panel == SOA_PANEL_NONE && !ui2.has_active_game);
+    CHECK(st.screen_mode == SOA_SCREEN_MAIN_MENU);
+    ui_nav(&ui2, SOA_NAV_BACK_BTN);
+    CHECK(ui2.active_panel == SOA_PANEL_MODS && ui2.panel_focus == 0);
+    ui_nav(&ui2, SOA_NAV_CONFIRM);
+    soa_core_get_state(&st);
+    CHECK(ui2.has_active_game && st.screen_mode == SOA_SCREEN_IN_GAME);
+    soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+    CHECK(cleanup_ui_dir(dir2));
+    return 0;
+}
+
+static int check_hero_name_utf8(void) {
+    char out[25];
+    soa_core_set_hero_appearance(0, 0, 0, 0, 0, "aaaaaaaaaaaaaaaaaaaaaaa\xC3\xA4");
+    soa_core_get_hero_appearance(NULL, NULL, NULL, NULL, NULL, out, sizeof(out));
+    CHECK(strlen(out) == 23 && strcmp(out, "aaaaaaaaaaaaaaaaaaaaaaa") == 0);
+    soa_core_set_hero_appearance(0, 0, 0, 0, 0, "\xC3\xA4");
+    soa_core_get_hero_appearance(NULL, NULL, NULL, NULL, NULL, out, sizeof(out));
+    CHECK(strcmp(out, "\xC3\xA4") == 0);
+    soa_core_get_hero_appearance(NULL, NULL, NULL, NULL, NULL, out, 2);
+    CHECK(out[0] == '\0');
+    return 0;
+}
+
+static int check_legacy_save_load(SoaSharedContext *ctx) {
+    /* v1.0.4 (3e9aeec) save layout, with little-endian fields. */
+    static uint8_t legacy[44936];
+    CHECK(soa_core_get_legacy_save_bytes() == sizeof(legacy));
+    memset(legacy, 0, sizeof(legacy));
+    legacy[0] = 2;  /* Chapter_Id (u16) */
+    legacy[2] = 1;  /* Ruleset */
+    legacy[3] = 1;  /* Difficulty */
+    legacy[4] = 1;  /* Language (DE) */
+    legacy[5] = 1;  /* Hero_Class (Scout) */
+    legacy[8] = 19; /* Training_Pts (u32) */
+    legacy[5820] = 0; /* Paused */
+    legacy[5832] = 0; /* Cur_Map_Idx (u32) */
+    legacy[5850] = 2; /* Screen_Mode (in-game) */
+    legacy[5896] = 255; /* Active_Container */
+    memset(&legacy[6490], 0xFF, 8); /* Four u16 Target_* sentinels. */
+    legacy[7556] = 0; /* Auto_Pickup */
+
+    uint32_t checksum = 2166136261u;
+    for (size_t i = 0; i < sizeof(legacy); ++i) {
+        checksum ^= legacy[i];
+        checksum *= 16777619u;
+    }
+    const uint32_t header[3] = {0x31564153u, 44936u, checksum};
+    char dir[] = "/srv/storage/tmp/p6_legacy_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char path[64];
+    int pn = snprintf(path, sizeof(path), "%s/avalon_save.bin", dir);
+    CHECK(pn > 0 && (size_t)pn < sizeof(path));
+    SoaUiState ui;
+    soa_ui_init(&ui, dir);
+    ui.cnv_focus = 1;
+    ui.cnv_vis_count = 3;
+    soa_core_start_new_game(0, 0, 0, 0);
+    soa_core_set_auto_pickup(true);
+    soa_core_set_hero_appearance(1, 1, 1, 1, 1, "Corvus");
+    soa_core_set_active_spell(4);
+
+    FILE *file = fopen(path, "wbx");
+    bool written = false;
+    if (file != NULL) {
+        written = fwrite(header, 1, sizeof(header), file) == sizeof(header) &&
+                  fwrite(legacy, 1, sizeof(legacy), file) == sizeof(legacy);
+        if (fclose(file) != 0) written = false;
+    }
+    /* Keep map metadata from replacing the chapter decoded from the save. */
+    const uint8_t *pak_base = ctx->pak_base;
+    uint64_t pak_size = ctx->pak_size;
+    ctx->pak_base = NULL;
+    ctx->pak_size = 0;
+    bool loaded = written && soa_ui_load_game(&ui, 0);
+    ctx->pak_base = pak_base;
+    ctx->pak_size = pak_size;
+    int removed = remove(path);
+    int dir_removed = rmdir(dir);
+    CHECK(written && loaded && removed == 0 && dir_removed == 0);
+    SoaCoreState st;
+    soa_core_get_state(&st);
+    CHECK(st.chapter_id == 2 && st.ruleset == 1 && st.difficulty == 1 && st.lang == 1);
+    CHECK(st.hero_class == 1 && st.training_pts == 19);
+    CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && st.paused == 0 && st.cur_map_idx == 0);
+    CHECK(soa_core_is_container_open() == 0);
+    CHECK(!soa_core_get_auto_pickup());
+    CHECK(soa_core_get_active_spell() == 1);
+    CHECK(ui.shirt_color == 0 && ui.pants_color == 0 && ui.hair_color == 0 &&
+          ui.hair_style == 0 && ui.beard == 0 && ui.hero_name[0] == '\0');
+    CHECK(ui.cnv_focus == 0 && ui.cnv_vis_count == 0);
+    return 0;
+}
+
 static int check_core_audio(const char *pak_path) {
     SoaPakMapping pak = {0};
     CHECK(soa_pak_open(&pak, pak_path));
@@ -222,6 +686,7 @@ static int check_core_audio(const char *pak_path) {
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(slab != MAP_FAILED);
     soa_init();
+    CHECK(soa_core_get_legacy_save_bytes() == 44936u);
 
     uint8_t *scratch = slab + SOA_STATIC_CAP + SOA_SAVE_CAP + SOA_LEVEL_CAP;
     SoaSharedContext ctx = {0};
@@ -331,6 +796,49 @@ static int check_core_audio(const char *pak_path) {
     CHECK(old_voice->active && new_voice->active);
     CHECK(old_voice->fade_q16 < old_fade && new_voice->fade_q16 > 0u);
     CHECK(aud.frames_mixed == 1536u);
+    CHECK(!dma.hw_available);
+    memset(aud.voices, 0, sizeof(aud.voices));
+    CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, true));
+    for (unsigned i = 1; i < SOA_AUDIO_MAX_VOICES; ++i)
+        CHECK(soa_audio_play_asset(&aud, &pak, next, 180u, 0, false));
+    CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, false));
+    unsigned active = 0, music_loop = 0, ninth = 0;
+    for (unsigned i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
+        SoaAudioVoice *v = &aud.voices[i];
+        if (v->active) { ++active; music_loop += v->loop && v->asset_id == music; ninth += !v->loop && v->asset_id == music; }
+    }
+    CHECK(active <= SOA_AUDIO_MAX_VOICES && music_loop == 1u && ninth == 1u);
+    memset(aud.voices, 0, sizeof(aud.voices));
+    CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, true));
+    for (unsigned i = 1; i < SOA_AUDIO_MAX_VOICES; ++i)
+        CHECK(soa_audio_play_asset(&aud, &pak, next, 180u, 0, false));
+    aud.headless = false;
+    CHECK(!soa_audio_play_asset(&aud, &pak, music, 180u, 0, false));
+    aud.headless = true;
+    CHECK(soa_audio_stream_attach_pak(&aud, &pak));
+    aud.headless = false;
+    CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, false));
+    CHECK(soa_audio_mix_frames(&aud, &pak, mixed, 1u) == 1u);
+    active = music_loop = ninth = 0;
+    for (unsigned i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
+        SoaAudioVoice *v = &aud.voices[i];
+        if (v->active) { ++active; music_loop += v->loop && v->asset_id == music; ninth += !v->loop && v->asset_id == music; }
+    }
+    CHECK(active <= SOA_AUDIO_MAX_VOICES && music_loop == 1u && ninth == 1u);
+    memset(aud.voices, 0, sizeof(aud.voices));
+    aud.headless = true;
+    CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, true));
+    CHECK(soa_audio_play_asset(&aud, &pak, next, 180u, 0, true));
+    old_voice = &aud.voices[0];
+    aud.headless = false;
+    SoaPakMapping other = pak;
+    CHECK(!soa_audio_play_asset(&aud, &other, music, 180u, 0, true));
+    CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, true));
+    CHECK(atomic_load(&aud.cmd_write) == 2u);
+    CHECK(atomic_load(&aud.cmd_read) == 1u && old_voice->fading_out);
+    CHECK(soa_audio_mix_frames(&aud, &pak, mixed, 64u) == 64u);
+    CHECK(atomic_load(&aud.cmd_read) == 2u && !old_voice->fading_out);
+    aud.headless = true;
     soa_audio_stream_shutdown(&aud);
     soa_alsa_dma_shutdown(&dma);
 
@@ -340,9 +848,12 @@ static int check_core_audio(const char *pak_path) {
 #else
     puts("ALLOC_CHECK_SKIPPED");
 #endif
+    CHECK(check_controller_ui() == 0);
     {
         SoaUiState ui;
-        soa_ui_init(&ui, "/srv/storage/tmp");
+        char dir[] = "/srv/storage/tmp/p6_ui_XXXXXX";
+        CHECK(mkdtemp(dir) != NULL);
+        soa_ui_init(&ui, dir);
         ui.border_active = true;
         ui.touch_bar_visible = true;
         SoaCoreState bst = {0};
@@ -375,6 +886,28 @@ static int check_core_audio(const char *pak_path) {
         CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 66, 392, &bst, &want_quit));
         CHECK(ui.touch_cam_recenter && ui.touch_stick_active);
 
+        SoaTouchState stick_touch = {0};
+        stick_touch.mode = SOA_TM_DRAG;
+        stick_touch.f[0].tid = 1;
+        stick_touch.f[0].id = 42;
+        stick_touch.f[0].sx = 66.0f;
+        stick_touch.f[0].sy = 392.0f;
+        stick_touch.f[0].x = 200.0f;
+        stick_touch.f[0].y = 392.0f;
+        CHECK(soa_ui_handle_border_input(&ui, &stick_touch, 0, 0, false, 200, 392, &bst, &want_quit));
+        CHECK(ui.touch_stick_latched && ui.touch_stick_active);
+        stick_touch.mode = SOA_TM_NONE;
+        (void)soa_ui_handle_border_input(&ui, &stick_touch, 0, 0, false, 200, 392, &bst, &want_quit);
+        CHECK(!ui.touch_stick_active && !ui.touch_stick_latched);
+        stick_touch.mode = SOA_TM_DRAG;
+        stick_touch.f[0].tid = 2;
+        stick_touch.f[0].sx = 400.0f;
+        stick_touch.f[0].sy = 300.0f;
+        stick_touch.f[0].x = 66.0f;
+        stick_touch.f[0].y = 392.0f;
+        (void)soa_ui_handle_border_input(&ui, &stick_touch, 0, 0, false, 66, 392, &bst, &want_quit);
+        CHECK(!ui.touch_stick_latched && !ui.touch_stick_active);
+
         CHECK(!ui.touch_loot_labels);
         CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 30, 200, &bst, &want_quit));
         CHECK(ui.touch_loot_labels);
@@ -391,7 +924,10 @@ static int check_core_audio(const char *pak_path) {
         CHECK(soa_ui_handle_border_input(&ui, NULL, SOA_IN_MOUSE_L, SOA_IN_MOUSE_L, true, 60, 535, &bst, &want_quit));
         CHECK(ui.active_panel == SOA_PANEL_NONE);
         CHECK(!want_quit);
+        CHECK(cleanup_ui_dir(dir));
     }
+    CHECK(check_hero_name_utf8() == 0);
+    CHECK(check_legacy_save_load(&ctx) == 0);
     soa_final();
     CHECK(munmap(slab, SOA_SLAB_BYTES) == 0);
     soa_pak_close(&pak);
@@ -399,7 +935,7 @@ static int check_core_audio(const char *pak_path) {
 }
 
 static int check_aspect_render_ex(const char *pak_path, const char *avalon_bin,
-                                  const char *aspect, bool with_borders, const char *touch_opt,
+                                  const char *screen, const char *aspect, bool with_borders, const char *touch_opt,
                                   const char *header, size_t pixels, unsigned char *capture) {
     char path[] = "/srv/storage/tmp/p6_aspect_XXXXXX";
     int fd = mkstemp(path);
@@ -417,7 +953,7 @@ static int check_aspect_render_ex(const char *pak_path, const char *avalon_bin,
         args[ai++] = (char *)"--pak";
         args[ai++] = (char *)pak_path;
         args[ai++] = (char *)"--screen";
-        args[ai++] = (char *)"game";
+        args[ai++] = (char *)screen;
         args[ai++] = (char *)"--minimap";
         args[ai++] = (char *)"--aspect";
         args[ai++] = (char *)aspect;
@@ -477,13 +1013,35 @@ int main(int argc, char **argv) {
     const char *pak_path = argc > 1 ? argv[1] : "/srv/storage/tmp/avalon_base_1.pak";
     const char *avalon_bin = argc > 2 ? argv[2] : "build/release/avalon";
     CHECK(check_touch_mapping() == 0);
+    CHECK(check_controller_chords() == 0);
     CHECK(check_touch_gestures() == 0);
     CHECK(check_display_config() == 0);
     CHECK(check_core_audio(pak_path) == 0);
     static unsigned char off[1064u * 600u * 3u], on[1064u * 600u * 3u];
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", false, NULL, "P6\n800 600\n255\n", 800u * 600u, NULL) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", true, "off", "P6\n1064 600\n255\n", 1064u * 600u, off) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "4:3", true, "on", "P6\n1064 600\n255\n", 1064u * 600u, on) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "4:3", false, NULL, "P6\n800 600\n255\n", 800u * 600u, NULL) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "4:3", true, "off", "P6\n1064 600\n255\n", 1064u * 600u, off) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "4:3", true, "on", "P6\n1064 600\n255\n", 1064u * 600u, on) == 0);
+    static unsigned char menu[1064u * 600u * 3u], create[1064u * 600u * 3u];
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "menu", "4:3", true, "off", "P6\n1064 600\n255\n", 1064u * 600u, menu) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "charcreate", "4:3", true, "off", "P6\n1064 600\n255\n", 1064u * 600u, create) == 0);
+    const unsigned char *images[] = {menu, create, off, on};
+    for (size_t i = 0; i < 4; ++i) for (size_t y = 0; y < 600; ++y) {
+        /* Skip the 32x32 headless cursor at (0,0), whose glint is at (3,1). */
+        for (size_t x = 0; x < 1064; ++x) if ((x < 8 && y >= 32) || x >= 1056) {
+            size_t p = (y * 1064 + x) * 3;
+            CHECK(!(images[i][p] >= 210 && images[i][p + 1] >= 210 && images[i][p + 2] >= 210));
+        }
+    }
+    double luma[3] = {0};
+    const unsigned char *themes[] = {menu, create, off};
+    for (size_t i = 0; i < 3; ++i) {
+        for (size_t y = 100; y <= 400; ++y) for (size_t x = 20; x <= 110; ++x) {
+            size_t p = (y * 1064 + x) * 3;
+            luma[i] += 0.2126 * themes[i][p] + 0.7152 * themes[i][p + 1] + 0.0722 * themes[i][p + 2];
+        }
+        luma[i] /= 301.0 * 91.0;
+    }
+    CHECK(luma[0] < 85 && luma[1] < 85 && luma[2] > luma[0] + 35);
     bool overlay_diff = false;
     for (size_t y = 0; y < 600u; ++y) {
         for (size_t x = 0; x < 1064u; ++x) {
@@ -493,10 +1051,10 @@ int main(int argc, char **argv) {
         }
     }
     CHECK(overlay_diff);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:10", true, NULL, "P6\n960 600\n255\n", 960u * 600u, NULL) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:9", true, NULL, "P6\n1064 600\n255\n", 1064u * 600u, NULL) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:10", true, "on", "P6\n960 600\n255\n", 960u * 600u, NULL) == 0);
-    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "16:9", true, "on", "P6\n1064 600\n255\n", 1064u * 600u, NULL) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "16:10", true, NULL, "P6\n960 600\n255\n", 960u * 600u, NULL) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "16:9", true, NULL, "P6\n1064 600\n255\n", 1064u * 600u, NULL) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "16:10", true, "on", "P6\n960 600\n255\n", 960u * 600u, NULL) == 0);
+    CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "16:9", true, "on", "P6\n1064 600\n255\n", 1064u * 600u, NULL) == 0);
     printf("PHASE6_SMOOTHNESS_OK\n");
     return 0;
 }

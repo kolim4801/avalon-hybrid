@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include <string.h>
 
+static uint32_t clamp_idx(uint32_t idx, uint32_t count) {
+    return idx < count ? idx : count - 1u;
+}
+
 static void blit_bmp_alpha(
     const SoaPakMapping *pak, const char *path, int32_t x, int32_t y,
     uint8_t alpha, uint16_t ckey, uint16_t *fb,
@@ -258,13 +262,24 @@ static void draw_parchment_panel(const SoaPakMapping *pak, const SoaCoreState *s
     ptxt(fb, fb_w, fb_h, 40, 36, (st->lang == 1 ? title_de : title_en), 0xFEA0u, 0x4184u);
 }
 
-static void draw_parchment_rows(uint16_t *fb, int32_t w, int32_t h, int32_t vp_w, uint8_t lang, const char *const *rows_en, const char *const *rows_de, int32_t count) {
+static void draw_parchment_rows(const SoaUiState *ui, uint16_t *fb, int32_t w, int32_t h, int32_t vp_w, int32_t vp_h, uint8_t lang, const char *const *rows_en, const char *const *rows_de, int32_t count) {
     const char *const *rows = (lang == 1) ? rows_de : rows_en;
     for (int32_t i = 0; i < count; ++i) {
         int32_t ry = 140 + i * 30;
-        soa_draw_box_border_rgb565(fb, w, h, 40, ry, vp_w - 80, 24, 0xCE31u, 0x5A26u);
-        ptxt(fb, w, h, 48, ry + 4, rows[i], 0x2923u, 0xCE31u);
+        bool selected = (ui->mouse_x >= 40 && ui->mouse_x < vp_w - 40 && ui->mouse_y >= ry && ui->mouse_y < ry + 24) ||
+                        ((ui->input_source == 1 || ui->panel_keyboard_focus) && i == ui->panel_focus);
+        uint16_t fill = selected ? 0xE6D3u : 0xCE31u;
+        soa_draw_box_border_rgb565(fb, w, h, 40, ry, vp_w - 80, 24, fill, selected ? 0xFEA0u : 0x5A26u);
+        ptxt(fb, w, h, 48, ry + 4, rows[i], 0x2923u, fill);
     }
+    ptxt(fb, w, h, 40, vp_h - 48, "[A] Select  [B/Esc] Back", 0x2923u, 0xDED4u);
+}
+
+static void focus_outline(uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t y, int32_t bw, int32_t bh) {
+    soa_fill_rect_rgb565(fb, w, h, x, y, bw, 2, 0xFEA0u);
+    soa_fill_rect_rgb565(fb, w, h, x, y + bh - 2, bw, 2, 0xFEA0u);
+    soa_fill_rect_rgb565(fb, w, h, x, y, 2, bh, 0xFEA0u);
+    soa_fill_rect_rgb565(fb, w, h, x + bw - 2, y, 2, bh, 0xFEA0u);
 }
 
 static int32_t legacy_ui_fallback_colorkey(const char *lower_name) {
@@ -321,7 +336,7 @@ static const char *rarity_name_for(uint8_t rarity, uint8_t lang) {
 }
 
 void soa_ui_render_panel_overlay(
-    const SoaUiState *ui,
+    SoaUiState *ui,
     const SoaPakMapping *pak,
     const SoaCoreState *st,
     uint16_t *fb_rgb565,
@@ -367,6 +382,9 @@ void soa_ui_render_panel_overlay(
                     if (next) *next++ = '\0';
                     int32_t y = i < 0 ? 108 : 140 + i * 30;
                     if (i >= 0) {
+                        if ((ui->mouse_x >= pan_x + 100 && ui->mouse_x < pan_x + 620 && ui->mouse_y >= 138 + i * 30 && ui->mouse_y < 164 + i * 30) ||
+                            ((ui->input_source == 1 || ui->panel_keyboard_focus) && ui->panel_focus == i))
+                            focus_outline(fb_rgb565, fb_w, fb_h, pan_x + 100, 138 + i * 30, 520, 26);
                         snprintf(line, sizeof(line), "[%d]", i + 1);
                         soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 104, y, line, 0x5288,
                                           fb_rgb565, fb_w, fb_h, pan_x + 100, y, vp_w, vp_h);
@@ -389,7 +407,13 @@ void soa_ui_render_panel_overlay(
                 if (clip_bottom > fb_h) clip_bottom = fb_h;
                 int32_t visible = lh > 0 && clip_bottom > 108 ? (clip_bottom - 108) / lh : 0;
                 int32_t max_scroll = lines > visible ? lines - visible : 0;
-                int32_t scroll = ui->journal_scroll < max_scroll ? ui->journal_scroll : max_scroll;
+                if (max_scroll > UINT16_MAX) max_scroll = UINT16_MAX;
+                ui->journal_max_scroll = (uint16_t)max_scroll;
+                ui->journal_max_lang = st->lang;
+                ui->journal_max_vp_h = vp_h;
+                ui->journal_max_valid = true;
+                if (ui->journal_scroll > ui->journal_max_scroll) ui->journal_scroll = ui->journal_max_scroll;
+                int32_t scroll = ui->journal_scroll;
                 soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13, pan_x + 104, pan_x + 620,
                                           108 - scroll * lh, 420,
                                           buf, 0x5288, fb_rgb565, fb_w, fb_h,
@@ -400,6 +424,10 @@ void soa_ui_render_panel_overlay(
                     soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 550, 438, line, 0x5288,
                                       fb_rgb565, fb_w, fb_h, pan_x + 100, 430, vp_w, vp_h);
                 }
+            }
+            if (!merchant) {
+                ptxt(fb_rgb565, fb_w, fb_h, pan_x + 360, 434, "[Prev]", 0xFEA0u, 0x5288u);
+                ptxt(fb_rgb565, fb_w, fb_h, pan_x + 455, 434, "[Next]", 0xFEA0u, 0x5288u);
             }
             soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 104, 438,
                               merchant ? (de ? "[Esc] Schließen" : "[Esc] Close")
@@ -437,10 +465,30 @@ void soa_ui_render_panel_overlay(
                 if (ui->held_bp_idx < 0 && ui->mouse_x >= bx && ui->mouse_x < bx + bw && ui->mouse_y >= by && ui->mouse_y < by + bh) hover_snap = &bp[i];
             }
             if (gr_c > 0) {
-                uint32_t gi = (uint32_t)ui->ground_scroll_idx % gr_c;
+                uint32_t gi = clamp_idx(ui->ground_scroll_idx, gr_c);
                 blit_inv_pox_grid(pak, gr[gi].inv_pox_asset_id, pan_x + 276, 390, 64, 26, gr[gi].tint_rgb565,
                                   fb_rgb565, fb_w, fb_h, pan_x + 276, 390, pan_x + 340, 416);
                 if (ui->held_bp_idx < 0 && ui->mouse_x >= pan_x + 276 && ui->mouse_x < pan_x + 340 && ui->mouse_y >= 390 && ui->mouse_y < 416) hover_snap = &gr[gi];
+            }
+            if ((ui->input_source == 1 || ui->panel_keyboard_focus) && ui->held_bp_idx < 0) {
+                if (ui->inv_zone == 0 && bp_c) {
+                    uint32_t i = ui->inv_focus < bp_c ? ui->inv_focus : bp_c - 1;
+                    hover_snap = &bp[i];
+                    focus_outline(fb_rgb565, fb_w, fb_h, bx0 + bp[i].slot_or_x * 18, by0 + bp[i].grid_y * 26,
+                                  (bp[i].inv_w ? bp[i].inv_w : 1) * 18, (bp[i].inv_h ? bp[i].inv_h : 1) * 26);
+                } else if (ui->inv_zone == 1) {
+                    uint32_t count = 0;
+                    for (uint32_t s = 0; s < 17; ++s) if (eq[s].flags & 1u) ++count;
+                    if (count) {
+                        uint32_t target = clamp_idx(ui->inv_focus, count);
+                        for (uint32_t s = 0; s < 17; ++s) if (eq[s].flags & 1u) {
+                            if (target-- == 0) { hover_snap = &eq[s]; focus_outline(fb_rgb565, fb_w, fb_h, pan_x + slot_xy[s][0] - 20, slot_xy[s][1] - 22, 40, 44); break; }
+                        }
+                    }
+                } else if (ui->inv_zone == 2 && gr_c) {
+                    hover_snap = &gr[clamp_idx(ui->ground_scroll_idx, gr_c)];
+                    focus_outline(fb_rgb565, fb_w, fb_h, pan_x + 276, 390, 64, 26);
+                }
             }
             if (ui->mouse_x >= pan_x + 258 && ui->mouse_x <= pan_x + 275 && ui->mouse_y >= 390 && ui->mouse_y <= 416)
                 soa_ui_draw_bmp_bilingual(pak, st->lang, "invleftarrow.bmp", pan_x + 261, 394, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
@@ -479,6 +527,7 @@ void soa_ui_render_panel_overlay(
             }
             if (ui->mouse_x >= pan_x + 530 && ui->mouse_x <= pan_x + 665 && ui->mouse_y >= 415 && ui->mouse_y <= 475)
                 soa_ui_draw_bmp_bilingual(pak, st->lang, "invbacktogame.bmp", pan_x + 595, 416, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+            if (ui->input_source == 1) ptxt(fb_rgb565, fb_w, fb_h, pan_x + 24, 456, "[LB/RB] Zone [A] Equip [X] Drop [Y] Swap [B] Close", 0xFEA0u, 0x2923u);
             break;
         }
 
@@ -520,10 +569,29 @@ void soa_ui_render_panel_overlay(
                 if (ui->mouse_x >= cx && ui->mouse_x < cx + cw && ui->mouse_y >= cy && ui->mouse_y < cy + ch) hover_snap = &citems[i];
             }
             if (gr_c > 0) {
-                uint32_t gi = (uint32_t)ui->ground_scroll_idx % gr_c;
+                uint32_t gi = clamp_idx(ui->ground_scroll_idx, gr_c);
                 blit_inv_pox_grid(pak, gr[gi].inv_pox_asset_id, pan_x + 287, 376, 76, 30, gr[gi].tint_rgb565,
                                   fb_rgb565, fb_w, fb_h, pan_x + 287, 376, pan_x + 363, 406);
                 if (ui->mouse_x >= pan_x + 287 && ui->mouse_x < pan_x + 363 && ui->mouse_y >= 376 && ui->mouse_y < 406) hover_snap = &gr[gi];
+            }
+            if (ui->input_source == 1 || ui->panel_keyboard_focus) {
+                const SoaItemSnap *item = NULL;
+                int32_t x = 0, y = 0, bw = 0, bh = 0;
+                if (ui->cont_zone == 0 && c_cnt) {
+                    uint32_t i = ui->cont_focus < c_cnt ? ui->cont_focus : c_cnt - 1;
+                    item = &citems[i]; x = cg_x; y = cg_y;
+                } else if (ui->cont_zone == 1 && bp_c) {
+                    uint32_t i = ui->cont_focus < bp_c ? ui->cont_focus : bp_c - 1;
+                    item = &bp[i]; x = bx0; y = by0;
+                } else if (ui->cont_zone == 2 && gr_c) {
+                    hover_snap = &gr[clamp_idx(ui->ground_scroll_idx, gr_c)];
+                    focus_outline(fb_rgb565, fb_w, fb_h, pan_x + 287, 376, 76, 30);
+                }
+                if (item) {
+                    x += item->slot_or_x * 18; y += item->grid_y * 26;
+                    bw = (item->inv_w ? item->inv_w : 1) * 18; bh = (item->inv_h ? item->inv_h : 1) * 26;
+                    focus_outline(fb_rgb565, fb_w, fb_h, x, y, bw, bh); hover_snap = item;
+                }
             }
             if (ui->mouse_x >= pan_x + 268 && ui->mouse_x <= pan_x + 286 && ui->mouse_y >= 376 && ui->mouse_y <= 406)
                 soa_ui_draw_bmp_bilingual(pak, st->lang, "invleftarrow.bmp", pan_x + 272, 385, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
@@ -544,6 +612,7 @@ void soa_ui_render_panel_overlay(
                 if (!soa_ui_draw_bmp_bilingual(pak, st->lang, "obinvbacktogame.bmp", pan_x + 588, 407, fb_rgb565, fb_w, fb_h, vp_w, vp_h))
                     soa_ui_draw_bmp_bilingual(pak, st->lang, "invbacktogame.bmp", pan_x + 588, 407, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
             }
+            if (ui->input_source == 1) ptxt(fb_rgb565, fb_w, fb_h, pan_x + 24, 456, "[LB/RB] Zone [A] Take/Put [X] TakeAll [Y] PutAll [B] Close", 0xFEA0u, 0x2923u);
             break;
         }
 
@@ -554,7 +623,7 @@ void soa_ui_render_panel_overlay(
 
             soa_bmp_font_set_alpha(240);
             soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_STAT, pan_x + 120, pan_x + 640, 8,
-                                       de ? "Held" : "Hero", 0xFFFF,
+                                       ui->hero_name[0] ? ui->hero_name : (de ? "Held" : "Hero"), 0xFFFF,
                                        fb_rgb565, fb_w, fb_h, pan_x + 0, 0, vp_w, vp_h);
             snprintf(line, sizeof(line), "%u", (unsigned)st->training_pts);
             soa_bmp_font_draw(pak, st->lang, SOA_BFNT_STAT, pan_x + 130, 46, line, 0xFFFF,
@@ -567,10 +636,13 @@ void soa_ui_render_panel_overlay(
             for (int32_t r = 0; r < 8; ++r) {
                 int32_t y = r < 5 ? 104 + r * 24 : 248 + (r - 5) * 24;
                 bool hover_y = ui->mouse_y >= y && ui->mouse_y <= y + 22;
-                uint8_t left_alpha = hover_y && ui->mouse_x >= pan_x + 103 &&
-                    ui->mouse_x <= pan_x + 123 ? 255u : 100u;
-                uint8_t right_alpha = hover_y && ui->mouse_x >= pan_x + 190 &&
-                    ui->mouse_x <= pan_x + 210 ? 255u : 100u;
+                bool focused = (ui->input_source == 1 || ui->panel_keyboard_focus) && ui->panel_focus == (uint8_t)r;
+                uint8_t left_alpha = focused ? 255u : 100u;
+                uint8_t right_alpha = focused ? (st->training_pts > 0 ? 255u : 140u) : 100u;
+                if (hover_y && ui->mouse_x >= pan_x + 96 && ui->mouse_x <= pan_x + 126) left_alpha = 255u;
+                if (hover_y && ui->mouse_x >= pan_x + 184 && ui->mouse_x <= pan_x + 220) right_alpha = 255u;
+                if (ui->stats_spent[r] > 0) soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, pan_x + 100, y + 22, 114, 1, 0xB4C0u);
+                if (focused) focus_outline(fb_rgb565, fb_w, fb_h, pan_x + 100, y + 1, 114, 21);
                 blit_bmp_alpha(pak, "interface/staleftarrow.bmp", pan_x + 103, y + 2,
                                left_alpha, 0x07FF, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
                 blit_bmp_alpha(pak, "interface/starightarrow.bmp", pan_x + 190, y + 2,
@@ -624,6 +696,7 @@ void soa_ui_render_panel_overlay(
                                   fb_rgb565, fb_w, fb_h, pan_x + 24, 442, pan_x + 530, vp_h);
             }
             soa_bmp_font_set_alpha(255);
+            if (ui->input_source == 1) ptxt(fb_rgb565, fb_w, fb_h, pan_x + 24, 456, "[Up/Down] Stat  [Right/A] +1 TP  [Left/X] -1 TP  [B] Close", 0xFEA0u, 0x2923u);
             break;
         }
 
@@ -647,7 +720,7 @@ void soa_ui_render_panel_overlay(
                 "[3] 1x3 Kriegsstandarte umschalten (+DEF / Erholung)",
                 "[4] Alle Reliquienschrein-Talismane einstimmen"
             };
-            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 4);
+            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 4);
             for (int32_t r = 0; r < 4; ++r) {
                 for (int32_t c = 0; c < 6; ++c) {
                     uint32_t idx = (uint32_t)(r * 6 + c);
@@ -690,7 +763,7 @@ void soa_ui_render_panel_overlay(
                 "[4] Mystik-Rüstung schmieden",
                 "[5] Eidwort schmieden (Schattenmantel / Flammendornen)"
             };
-            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 5);
+            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 5);
             SoaItemSnap bp[4];
             uint32_t bpc = soa_core_get_backpack_items(bp, 4);
             if (bpc > 0u) {
@@ -717,7 +790,7 @@ void soa_ui_render_panel_overlay(
                 "[1] Erstes Item einlagern / Deposit First Item",
                 "[2] Letztes Item entnehmen / Withdraw Last Item"
             };
-            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 2);
+            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 2);
             SoaItemSnap bp[4];
             uint32_t bpc = soa_core_get_backpack_items(bp, 4);
             if (bpc > 0u) {
@@ -744,7 +817,7 @@ void soa_ui_render_panel_overlay(
             static const char *const rows_de[1] = {
                 "[1/Enter] Beute würfeln (-25 Kronen) / Gamble Spoils"
             };
-            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 1);
+            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 1);
 
             if (ui->last_gamble_base_id != 0) {
             soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 48, 188, 84, 172, 0xCE31u, 0x5A26u);
@@ -789,7 +862,7 @@ void soa_ui_render_panel_overlay(
                     "[7] Rise of Dwarf (Zwerg)",
                     "[8] <- Zurück zum Stufen-1-3-Hub"
                 };
-                draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 8);
+                draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 8);
                 break;
             }
 
@@ -815,7 +888,7 @@ void soa_ui_render_panel_overlay(
                 "[5] Stufe 3 Elfen-Chronik (Tier 3 Elf Chronicle Toggle)",
                 "[6] Fertige Kampagnen (Kap.7 & 6 Storys) ->"
             };
-            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 6);
+            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 6);
             break;
         }
 
@@ -845,7 +918,7 @@ void soa_ui_render_panel_overlay(
                 "[5] Schwierigkeit / Next Difficulty",
                 "[6] Champion Strike & Stun Buffer"
             };
-            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 6);
+            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 6);
             break;
         }
 
@@ -871,7 +944,7 @@ void soa_ui_render_panel_overlay(
                 "[6] Hauptmenü / Main Menu",
                 "[7] Beenden / Quit"
             };
-            draw_parchment_rows(fb_rgb565, fb_w, fb_h, vp_w, st->lang, rows_en, rows_de, 7);
+            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 7);
             break;
         }
 
@@ -913,16 +986,66 @@ void soa_ui_render_panel_overlay(
                 int32_t y = 136 + i * 28;
                 bool hover = ui->mouse_x >= 40 && ui->mouse_x < vp_w - 40 &&
                              ui->mouse_y >= y && ui->mouse_y < y + 24;
+                bool selected = hover || ((ui->input_source == 1 || ui->panel_keyboard_focus) && ui->panel_focus == i);
+                uint16_t fill = selected ? 0xE6D3u : 0xCE31u;
                 soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 40, y, vp_w - 80, 24,
-                                           0xCE31u, hover ? 0xFEA0u : 0x5A26u);
+                                           fill, selected ? 0xFEA0u : 0x5A26u);
                 if (i < 8) {
                     snprintf(line, sizeof(line), "[%d] %s: %s", i + 1,
                              (de ? labels_de : labels_en)[i], values[i]);
                 } else {
                     snprintf(line, sizeof(line), "[Esc] %s", (de ? labels_de : labels_en)[i]);
                 }
-                soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, 48, y + 4, line, 0x2923u, 0xCE31u);
+                soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, 48, y + 4, line, 0x2923u, fill);
             }
+            break;
+        }
+        case SOA_PANEL_HISTORY: {
+            static const char *const en[SOA_HISTORY_LINES] = {
+                "Avalon stands as a bastion against the darkness.", "Its walls shelter the people of six kingdoms.",
+                "Beyond the walls, enemy armies gather.", "The siege has cut off roads and supplies.",
+                "Knights guard the gates through day and night.", "Within, soldiers and refugees share scarce food.",
+                "The castle holds many secrets and old passages.", "Allies bring news from the lands beyond.",
+                "Each kingdom has its own champions and troubles.", "Trust is earned through deeds and courage.",
+                "Merchants and craftsmen sustain the defenders.", "Scholars search for answers in ancient lore.",
+                "Magic can offer hope, but carries its own dangers.", "The wounded need care as battles take their toll.",
+                "A hero arrives amid the gathering storm.", "Every task can strengthen Avalon's defenses.",
+                "Friends and rivals shape the journey ahead.", "The fate of the stronghold remains uncertain.",
+                "Stand with its people against the siege.", "The story of Avalon is yours to discover."
+            };
+            static const char *const german[SOA_HISTORY_LINES] = {
+                "Avalon steht als Bollwerk gegen die Dunkelheit.", "Seine Mauern schützen die Menschen aus sechs Königreichen.",
+                "Vor den Mauern sammeln sich feindliche Heere.", "Die Belagerung versperrt Wege und Nachschub.",
+                "Ritter bewachen die Tore bei Tag und Nacht.", "Soldaten und Flüchtlinge teilen knappe Vorräte.",
+                "Die Burg birgt Geheimnisse und alte Gänge.", "Verbündete bringen Nachrichten aus fernen Landen.",
+                "Jedes Königreich hat eigene Helden und Sorgen.", "Vertrauen entsteht durch Taten und Mut.",
+                "Händler und Handwerker versorgen die Verteidiger.", "Gelehrte suchen Antworten in alten Schriften.",
+                "Magie schenkt Hoffnung, birgt aber auch Gefahren.", "Verwundete brauchen nach den Kämpfen Hilfe.",
+                "Ein Held erscheint inmitten des aufziehenden Sturms.", "Jede Aufgabe kann Avalons Verteidigung stärken.",
+                "Freunde und Rivalen prägen die kommende Reise.", "Das Schicksal der Festung bleibt ungewiss.",
+                "Steht ihren Menschen gegen die Belagerung bei.", "Entdeckt selbst die Geschichte Avalons."
+            };
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h, "Siege of Avalon - History", "Die Belagerung von Avalon - Geschichte");
+            uint32_t scroll = ui->history_scroll;
+            if (scroll > SOA_HISTORY_LINES - SOA_HISTORY_VISIBLE) scroll = SOA_HISTORY_LINES - SOA_HISTORY_VISIBLE;
+            ui->history_scroll = (uint16_t)scroll;
+            for (int32_t i = 0; i < SOA_HISTORY_VISIBLE; ++i)
+                ptxt(fb_rgb565, fb_w, fb_h, 40, 76 + i * 25, (de ? german : en)[scroll + (uint32_t)i], 0x2923u, 0xDED4u);
+            ptxt(fb_rgb565, fb_w, fb_h, pan_x + 100, 434, "[Close]", 0xFEA0u, 0x4184u);
+            ptxt(fb_rgb565, fb_w, fb_h, pan_x + 360, 434, "[Prev]", 0xFEA0u, 0x4184u);
+            ptxt(fb_rgb565, fb_w, fb_h, pan_x + 455, 434, "[Next]", 0xFEA0u, 0x4184u);
+            break;
+        }
+        case SOA_PANEL_CREDITS: {
+            static const char *const paths[3] = {"interface/creditsscreen_001.bmp", "interface/creditsscreen_002.bmp", "interface/creditsscreen_003.bmp"};
+            unsigned page = ui->credits_page % 3u;
+            int32_t x = fb_w > 800 ? (fb_w - 800) / 2 : 0;
+            int32_t right = fb_w > 800 ? x + 800 : fb_w;
+            if (!soa_bmp_blit(pak, paths[page], x, 0, fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h, false, -1))
+                draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h, "Credits", "Mitwirkende");
+            snprintf(line, sizeof(line), "[%u/3]", page + 1);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_13, x, right, vp_h - 48, line, 0xFEA0u, fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_13, x, right, vp_h - 28, "[Click/A: Next | Left: Prev | B/Esc: Close]", 0xFEA0u, fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h);
             break;
         }
     }

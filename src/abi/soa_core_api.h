@@ -13,6 +13,7 @@ extern uint8_t  soa_core_get_lang(void);
 extern uint8_t  soa_core_get_ruleset(void);
 extern uint16_t soa_core_get_hud_dirty_gen(void);
 extern bool     soa_core_is_paused(void);
+extern void     soa_core_set_paused(bool paused);
 extern uint8_t  soa_core_get_doctrine(void);
 extern void     soa_core_load_map(uint32_t map_idx);
 extern uint32_t soa_core_get_hud_banner(uint8_t lang, char *out_buf, uint32_t cap);
@@ -153,12 +154,22 @@ extern uint32_t soa_core_get_entities(SoaEntitySnap *out_arr, uint32_t cap);
 extern uint32_t soa_core_get_entities_with_ids(SoaEntitySnap *out_arr, uint32_t *out_ids, uint32_t cap);
 extern uint32_t soa_core_get_cnv_texts(uint8_t lang, char *say_buf, uint32_t say_cap, char *choices_buf, uint32_t c_stride, uint32_t max_choices, uint32_t *out_cnt);
 extern void     soa_core_set_screen(uint8_t screen);
+extern bool     soa_core_toggle_combat(void);
 extern void     soa_core_start_new_game(uint8_t hero_class, uint8_t ruleset, uint8_t difficulty, uint8_t lang);
+extern void     soa_core_set_hero_appearance(uint8_t shirt_color, uint8_t pants_color,
+                                             uint8_t hair_color, uint8_t hair_style,
+                                             uint8_t beard, const char *name);
+extern void     soa_core_get_hero_appearance(uint8_t *out_shirt, uint8_t *out_pants,
+                                             uint8_t *out_hair_color, uint8_t *out_hair_style,
+                                             uint8_t *out_beard, char *out_name, uint32_t name_cap);
+extern void     soa_core_set_active_spell(uint8_t spell_idx);
+extern uint8_t  soa_core_get_active_spell(void);
 extern void     soa_core_set_lang(uint8_t lang);
 extern void     soa_core_set_ruleset(uint8_t ruleset);
 extern void     soa_core_set_difficulty(uint8_t diff);
 extern void     soa_core_move_to(int32_t world_x, int32_t world_y);
 extern bool     soa_core_interact_nearest(void);
+extern bool     soa_core_attack_nearest(void);
 extern bool     soa_core_cnv_choose(uint8_t idx);
 extern void     soa_core_cnv_close(void);
 extern uint32_t soa_core_get_journal(uint8_t lang, char *out_buf, uint32_t cap);
@@ -168,6 +179,8 @@ extern uint8_t  soa_core_is_merchant_open(void);
 extern void     soa_core_close_merchant(void);
 extern uint64_t soa_core_get_door_mask(void);
 extern bool     soa_core_spend_tp(uint8_t stat_idx);
+extern bool     soa_core_refund_tp(uint8_t stat_idx);
+extern void     soa_core_weapon_swap(void);
 extern bool     soa_core_socket_oathword(uint8_t which_oath);
 extern bool     soa_core_crucible_craft(uint8_t recipe_id);
 extern bool     soa_core_toggle_reliquary_charm(uint8_t charm_idx);
@@ -178,6 +191,7 @@ extern bool     soa_core_trigger_campaign_action(uint8_t act_id, uint32_t arg);
 extern uint32_t soa_core_get_status_msg(uint8_t lang, char *out_buf, uint32_t cap);
 extern void     soa_core_get_vault_span(void **out_ptr, uint32_t *out_bytes);
 extern void     soa_core_get_save_span(void **out_ptr, uint32_t *out_bytes);
+extern uint32_t soa_core_get_legacy_save_bytes(void);
 extern void     soa_core_get_fog_grid(const uint8_t **out_ptr, uint16_t *out_w, uint16_t *out_h);
 extern uint32_t soa_core_get_hero_rig_layers(uint32_t out_17[17]);
 extern uint32_t soa_core_get_equip_items(SoaItemSnap *out_17);

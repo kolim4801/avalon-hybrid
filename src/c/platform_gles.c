@@ -304,8 +304,8 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
         SDL_GL_SetSwapInterval(0);
     }
 
-    fprintf(stderr, "[avalon] renderer gles2-direct (%s; %s; vsync=%d)\n",
-            ren ? ren : "?", ver ? ver : "?", vsync);
+    fprintf(stderr, "[avalon] renderer gles2-direct (%s; %s; hw=%d; vsync=%d)\n",
+            ren ? ren : "?", ver ? ver : "?", !is_sw ? 1 : 0, vsync);
 
     g_gles.initialized = true;
     return &g_gles;

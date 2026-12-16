@@ -46,6 +46,9 @@ package SoA.World is
    function C_Is_Paused return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_is_paused";
 
+   procedure C_Set_Paused (Paused : Interfaces.C.Extensions.bool)
+     with Export => True, Convention => C, External_Name => "soa_core_set_paused";
+
    function C_Get_Doctrine return U8
      with Export => True, Convention => C, External_Name => "soa_core_get_doctrine";
 
@@ -99,12 +102,31 @@ package SoA.World is
    procedure C_Set_Screen (Screen : U8)
      with Export => True, Convention => C, External_Name => "soa_core_set_screen";
 
+   function C_Toggle_Combat return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_toggle_combat";
+
    procedure C_Start_New_Game
      (Hero_Class : U8;
       Ruleset    : U8;
       Difficulty : U8;
       Lang       : U8)
      with Export => True, Convention => C, External_Name => "soa_core_start_new_game";
+
+   procedure C_Set_Hero_Appearance
+     (Shirt_Color, Pants_Color, Hair_Color, Hair_Style, Beard : U8;
+      Name_Ptr : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_set_hero_appearance";
+
+   procedure C_Get_Hero_Appearance
+     (Out_Shirt, Out_Pants, Out_Hair_Color, Out_Hair_Style, Out_Beard, Out_Name : System.Address;
+      Name_Cap : U32)
+     with Export => True, Convention => C, External_Name => "soa_core_get_hero_appearance";
+
+   procedure C_Set_Active_Spell (Spell_Idx : U8)
+     with Export => True, Convention => C, External_Name => "soa_core_set_active_spell";
+
+   function C_Get_Active_Spell return U8
+     with Export => True, Convention => C, External_Name => "soa_core_get_active_spell";
 
    procedure C_Set_Lang (Lang : U8)
      with Export => True, Convention => C, External_Name => "soa_core_set_lang";
@@ -133,6 +155,9 @@ package SoA.World is
    function C_Interact_Nearest return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_interact_nearest";
 
+   function C_Attack_Nearest return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_attack_nearest";
+
    function C_Cnv_Choose (Idx : U8) return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_cnv_choose";
 
@@ -154,6 +179,12 @@ package SoA.World is
 
    function C_Spend_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_spend_tp";
+
+   function C_Refund_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_refund_tp";
+
+   procedure C_Weapon_Swap;
+   pragma Export (C, C_Weapon_Swap, "soa_core_weapon_swap");
 
    function C_Socket_Oathword (Which_Oath : U8) return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_socket_oathword";
@@ -252,6 +283,9 @@ package SoA.World is
 
    procedure C_Get_Save_Span (Out_Ptr : System.Address; Out_Bytes : System.Address)
      with Export => True, Convention => C, External_Name => "soa_core_get_save_span";
+
+   function C_Get_Legacy_Save_Bytes return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_legacy_save_bytes";
 
    procedure C_Post_Load_Refresh
      with Export => True, Convention => C, External_Name => "soa_core_post_load_refresh";

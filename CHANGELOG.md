@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.5 — 2026-12-16
+
+- **Handheld OSK:** Suppressed the screen keyboard with `SDL_HINT_ENABLE_SCREEN_KEYBOARD` and gated text input strictly to active hero name editing.
+- **Controller and touch:** Added native D-Pad and left-stick navigation, LT skill/panel and LB+Start/Back chords, right-stick virtual mouse, latched compass joystick, Inventory/Container/Panel/Dialogue navigation, and bounded Journal and History scrolling.
+- **Citadel borders:** Matched 4:3 borders to each screen: crimson-mahogany stone for the Main Menu and Character Creation, warm parchment and carved bronze-wood in-game; widescreen remains border-free.
+- **Character creation:** Enabled Training Points with mouse, touch and controller; added shirt, pants and hair colors, hair style, beard, eight-direction portrait rotation and UTF-8-safe hero names, with backward-compatible v1.0.4 save loading.
+- **Audio and frame pacing:** Added a zero-XRUN ALSA `MMAP_INTERLEAVED` hardware DMA audio worker, lock-free SPSC command ring and deterministic voice stealing that protects looping music, with an honest miniaudio fallback and GLES2 VSync frame pacing.
+- **Verification:** `make test-all` (`PHASE1`–`PHASE7`), isolated `.run --cli` E2E, and live MSI Claw (Intel LNL) and Khadas VIM1S (Mali-G31 Panfrost) hardware runs (`gles2-direct hw=1; vsync=1`, `alsa-mmap-hw state: RUNNING`).
+
 ## v1.0.4 — 2026-12-16
 
 - **Direct OpenGL ES 2.0 Hardware GPU Backend (`src/c/platform_gles.{c,h}`, `src/c/platform_sdl.c`):** Added direct EGL/GLES2 presentation (`gles2-direct`) with `SOA_REQUIRE_HW_GPU=1` strict verification and `SOA_FORCE_SDL_RENDERER=1` HW SDL fallback, verified live on MSI Claw (Intel LNL) and Khadas VIM1S (Mali-G31 Panfrost).

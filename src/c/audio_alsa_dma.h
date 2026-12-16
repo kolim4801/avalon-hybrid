@@ -10,6 +10,8 @@ typedef struct SoaAudioDma {
     uint32_t period_frames;
     uint32_t periods;
     uint32_t buffer_frames;
+    uint32_t start_threshold;
+    char dev_name[32];
     double irqs_per_sec;
     bool hw_available;
     bool uses_mmap_interleaved;
@@ -22,4 +24,6 @@ typedef struct SoaAudioDma {
 
 bool soa_alsa_dma_init(SoaAudioDma *dma, bool headless);
 uint32_t soa_alsa_dma_pump(SoaAudioDma *dma, const int16_t *stereo_ring, uint32_t frames);
+int soa_alsa_dma_wait(SoaAudioDma *dma, int timeout_ms);
+int32_t soa_alsa_dma_avail(SoaAudioDma *dma);
 void soa_alsa_dma_shutdown(SoaAudioDma *dma);

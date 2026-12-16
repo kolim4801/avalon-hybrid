@@ -25,11 +25,41 @@ typedef enum SoaPanelId {
     SOA_PANEL_JOURNAL   = 10,
     SOA_PANEL_MERCHANT  = 11,
     SOA_PANEL_DISPLAY   = 12,
-    SOA_PANEL_CONTAINER = 13
+    SOA_PANEL_CONTAINER = 13,
+    SOA_PANEL_HISTORY   = 14,
+    SOA_PANEL_CREDITS   = 15
 } SoaPanelId;
+
+enum { SOA_HISTORY_LINES = 20, SOA_HISTORY_VISIBLE = 13 };
 
 typedef struct SoaUiState {
     uint8_t  active_panel;
+    uint32_t nav_edges;
+    char typed_chars[32];
+    uint8_t typed_count;
+    bool has_active_game;
+    bool escape_auto_paused;
+    uint8_t menu_focus;
+    bool menu_keyboard_focus;
+    uint8_t char_col;
+    uint8_t char_row[3];
+    bool char_name_editing;
+    uint8_t create_tp;
+    uint8_t create_bonus[8];
+    uint8_t shirt_color, pants_color, hair_color, hair_style, beard, preview_dir;
+    char hero_name[25];
+    uint8_t hero_name_preset;
+    uint8_t panel_focus;
+    bool panel_keyboard_focus;
+    uint8_t cnv_focus;
+    uint8_t inv_zone, inv_focus;
+    uint8_t cont_zone, cont_focus;
+    uint8_t stats_spent[8];
+    uint8_t credits_page;
+    uint16_t history_scroll;
+    bool touch_stick_latched;
+    int64_t touch_stick_tid;
+    int64_t touch_stick_fid;
     uint8_t  mods_page;
     uint8_t  sel_class;
     uint8_t  sel_ruleset;
@@ -70,6 +100,10 @@ typedef struct SoaUiState {
     int16_t  held_bp_idx;
     uint8_t  ground_scroll_idx;
     uint16_t journal_scroll;
+    uint16_t journal_max_scroll;
+    uint8_t journal_max_lang;
+    bool journal_max_valid;
+    int32_t journal_max_vp_h;
     uint16_t ui_notice_ticks;
     char     save_dir[256];
     char     ui_notice[128];
@@ -77,6 +111,7 @@ typedef struct SoaUiState {
 
 void soa_ui_init(SoaUiState *ui, const char *save_dir);
 void soa_ui_post_action(uint32_t action);
+void soa_ui_set_panel(SoaUiState *ui, SoaPanelId panel);
 bool soa_ui_save_game(SoaUiState *ui, uint8_t lang);
 bool soa_ui_load_game(SoaUiState *ui, uint8_t lang);
 bool soa_ui_save_vault(const SoaUiState *ui);
@@ -84,7 +119,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t new_edge_mask, bool mouse_clic
 void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, const SoaEntitySnap *entities, uint32_t entity_count, void *scratch_mem, size_t scratch_bytes, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h);
 
 bool soa_ui_draw_bmp_bilingual(const SoaPakMapping *pak, uint8_t lang, const char *lower_name, int32_t x, int32_t y, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x1, int32_t clip_y1);
-void soa_ui_render_panel_overlay(const SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t vp_w, int32_t vp_h);
+void soa_ui_render_panel_overlay(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t vp_w, int32_t vp_h);
 
 #ifdef __cplusplus
 }

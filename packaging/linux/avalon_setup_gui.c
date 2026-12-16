@@ -26,7 +26,7 @@
 #include <unistd.h>
 
 #ifndef AVALON_SETUP_VERSION
-#define AVALON_SETUP_VERSION "1.0.4"
+#define AVALON_SETUP_VERSION "1.0.5"
 #endif
 #define TITLE "Siege of Avalon — Native 64-Bit Port"
 enum { WIN_W = 860, WIN_H = 520, PATH_CAP = 4096,

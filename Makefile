@@ -84,11 +84,11 @@ build/aarch64/soa-pack: $(PACK_SRCS) $(HEADERS) Makefile
 
 build/release/avalon-setup-gui: packaging/linux/avalon_setup_gui.c $(HEADERS) Makefile
 	@mkdir -p build/release
-	$(CC) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.4\" $(SDL2_CFLAGS) $< $(SDL2_LIBS) -lpthread $(LDFLAGS_REL) -o $@
+	$(CC) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.5\" $(SDL2_CFLAGS) $< $(SDL2_LIBS) -lpthread $(LDFLAGS_REL) -o $@
 
 build/aarch64/avalon-setup-gui: packaging/linux/avalon_setup_gui.c $(HEADERS) Makefile
 	@mkdir -p build/aarch64
-	$(CC_AARCH64) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.4\" $(SDL2_AARCH64_CFLAGS) $< -L/usr/lib/aarch64-linux-gnu $(SDL2_AARCH64_LIBS) -lpthread $(LDFLAGS_REL) -o $@
+	$(CC_AARCH64) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.0.5\" $(SDL2_AARCH64_CFLAGS) $< -L/usr/lib/aarch64-linux-gnu $(SDL2_AARCH64_LIBS) -lpthread $(LDFLAGS_REL) -o $@
 
 release-tools: soa-pack build/release/avalon-setup-gui
 

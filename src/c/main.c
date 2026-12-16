@@ -283,6 +283,7 @@ static bool play_intro_wmv(const char *path, SoaSdlPlatform *sdl, SoaKmsPlaneSta
         } else {
             SoaInputState inp;
             if (!soa_sdl_poll_wait(sdl, 0, &inp, &quit) || quit ||
+                (sdl->ui_nav_edges & (SOA_NAV_CONFIRM | SOA_NAV_BACK | SOA_NAV_START)) != 0u ||
                 (inp.pressed_edge_mask & (SOA_IN_ESCAPE | SOA_IN_CONFIRM | SOA_IN_PAUSE |
                                           SOA_IN_MOUSE_L | SOA_IN_MOUSE_R)) != 0) {
                 break;
@@ -605,6 +606,10 @@ int main(int argc, char **argv)
     SoaUiState ui;
     soa_ui_init(&ui, save_dir);
     sync_ui_display(&ui, &disp, fb_w, fb_h, legacy_framebuffer);
+    SoaCoreState init_st;
+    soa_core_get_state(&init_st);
+    ui.sel_ruleset = init_st.ruleset;
+    ui.sel_diff = init_st.difficulty;
     ui.touch_bar_visible = (disp.touch_overlay == 1u);
 
     if (initial_screen >= 0) {
@@ -612,6 +617,8 @@ int main(int argc, char **argv)
     } else if (!headless && dump_ppm == NULL && !has_map_arg) {
         soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
     }
+    soa_core_get_state(&init_st);
+    if (init_st.screen_mode == SOA_SCREEN_IN_GAME) ui.has_active_game = true;
 
     SoaKmsPlaneState kms;
     soa_kms_init(&kms, fb_w, fb_h);
@@ -635,7 +642,13 @@ int main(int argc, char **argv)
     }
     SoaAudioDma dma;
     soa_alsa_dma_init(&dma, headless);
-    soa_audio_stream_init(&g_audio, &dma, headless);
+    bool audio_ok = soa_audio_stream_init(&g_audio, &dma, headless);
+    if (!audio_ok) {
+        soa_alsa_dma_shutdown(&dma);
+        if (!headless) fprintf(stderr, "[avalon] audio stream init failed; audio disabled\n");
+    } else if (!headless && !soa_audio_stream_attach_pak(&g_audio, &pak)) {
+        fprintf(stderr, "[avalon] audio playback backend unavailable; audio disabled\n");
+    }
     SoaGpuRle gpu;
     memset(&gpu, 0, sizeof(gpu));
     bool gpu_ok = false;
@@ -720,18 +733,21 @@ int main(int argc, char **argv)
         ui.has_cam_override = true;
         ui.cam_x = (int32_t)cam_fx;
         ui.cam_y = (int32_t)cam_fy;
+        bool prev_presented = false;
         while (!quit && (max_frames < 0 || frames_done < (uint64_t)max_frames)) {
             if (kms.scanout_active && stdin_skip_requested()) break;
             int ring_x, ring_y;
             float ring_progress;
             bool touch_ring = soa_touch_ring(&sdl.touch, &ring_x, &ring_y, &ring_progress);
             bool click_ring = ui.last_click_ms != 0u && ui.now_ms - ui.last_click_ms < 420u;
-            bool idle = pending_edges == 0u && click_count == 0u && ctx.world_idle_can_sleep && !fx_active && !fading &&
+            bool idle = sdl.nav_dir_held == 0u && sdl.ui_nav_edges == 0u && pending_edges == 0u && click_count == 0u && ctx.world_idle_can_sleep && !fx_active && !fading &&
                 !camera_settling && !interpolating && !click_ring && !touch_ring &&
                 sdl.toast_text[0] == '\0' && sdl.move_dx == 0 && sdl.move_dy == 0 &&
                 !ui.touch_stick_active && sdl.rstick_dx == 0.0f && sdl.rstick_dy == 0.0f &&
                 (sdl.prev_buttons_mask & SOA_IN_MOUSE_L) == 0u;
-            int wait_ms = idle ? 100 : 8;
+            bool vsync_paced = !sdl.headless && !kms.scanout_active && sdl.gles_ctx != NULL &&
+                               SDL_GL_GetSwapInterval() != 0;
+            int wait_ms = idle ? 100 : ((vsync_paced && prev_presented) ? 0 : 8);
             SoaInputState input;
             if (!soa_sdl_poll_wait(&sdl, wait_ms, &input, &quit) || quit) break;
             struct timespec ts;
@@ -753,7 +769,7 @@ int main(int argc, char **argv)
                 sdl.minimap_toggle_edge = false;
             }
             if (sdl.display_panel_edge) {
-                ui.active_panel = ui.active_panel == SOA_PANEL_DISPLAY ? SOA_PANEL_NONE : SOA_PANEL_DISPLAY;
+                soa_ui_set_panel(&ui, ui.active_panel == SOA_PANEL_DISPLAY ? SOA_PANEL_NONE : SOA_PANEL_DISPLAY);
                 sdl.display_panel_edge = false;
                 sdl.needs_redraw = true;
             }
@@ -761,7 +777,9 @@ int main(int argc, char **argv)
             int32_t border_w = ui.border_active ? SOA_43_BORDER_W : 0;
             int32_t game_w = ui.border_active ? SOA_43_GAME_W : fb_w;
             ui.input_source = (uint8_t)sdl.input_source;
-            ui.hide_sw_cursor = sdl.input_source == SOA_INPUT_SRC_MOUSE && sdl.hw_cursor != NULL;
+            ui.hide_sw_cursor = (sdl.input_source == SOA_INPUT_SRC_MOUSE && sdl.hw_cursor != NULL) ||
+                (sdl.input_source == SOA_INPUT_SRC_PAD && !sdl.pad_cursor_active) ||
+                (sdl.input_source == SOA_INPUT_SRC_TOUCH);
             ui.touch_bar_visible = disp.touch_overlay == 1u ||
                 (disp.touch_overlay == 0u && sdl.input_source == SOA_INPUT_SRC_TOUCH);
             ui.now_ms = now_ms;
@@ -776,6 +794,9 @@ int main(int argc, char **argv)
             int32_t game_my = input.mouse_y;
             uint32_t ui_edges = in_border ? (input.pressed_edge_mask & ~(SOA_IN_MOUSE_L | SOA_IN_MOUSE_R))
                                           : input.pressed_edge_mask;
+            ui.nav_edges = sdl.ui_nav_edges;
+            ui.typed_count = sdl.typed_count <= sizeof(ui.typed_chars) ? sdl.typed_count : (uint8_t)sizeof(ui.typed_chars);
+            if (ui.typed_count) memcpy(ui.typed_chars, sdl.typed_chars, ui.typed_count);
             bool panel_consumed =
                 soa_ui_handle_input(&ui, ui_edges, click_l && !in_border, game_mx, game_my, &st, &want_quit);
             bool border_interacted = border_consumed &&
@@ -792,6 +813,7 @@ int main(int argc, char **argv)
                 (input.mouse_x < border_w || input.mouse_x >= border_w + game_w);
             /* UI actions may have moved, loaded, paused or changed screens. */
             soa_core_get_state(&st);
+            soa_sdl_set_text_input(&sdl, st.screen_mode == SOA_SCREEN_CHAR_CREATE && ui.char_name_editing);
             if (st.cur_map_idx != last_map_idx) {
                 pending_edges = 0u;
                 click_head = click_count = 0u;
@@ -827,7 +849,7 @@ int main(int argc, char **argv)
             core_in.tick_dt_ms = 40u;
             core_in.pressed_edge_mask &= ~SOA_IN_LANG_TOGGLE;
             if (ui_consumed) {
-                core_in.pressed_edge_mask = (ui.active_panel == SOA_PANEL_INVENTORY) ? (core_in.pressed_edge_mask & SOA_IN_WEAPON_SWAP) : 0u;
+                core_in.pressed_edge_mask = 0u;
             } else {
                 if (in_border || border_interacted ||
                     (st.screen_mode == SOA_SCREEN_IN_GAME && !in_world)) {
@@ -854,6 +876,11 @@ int main(int argc, char **argv)
                     core_in.mouse_y = clamped_my;
                 }
             }
+            if (st.screen_mode == SOA_SCREEN_IN_GAME && sdl.input_source == SOA_INPUT_SRC_PAD &&
+                !sdl.pad_cursor_active && !ui_consumed) {
+                core_in.mouse_x = 0;
+                core_in.mouse_y = 0;
+            }
             uint32_t click_edges = core_in.pressed_edge_mask & (SOA_IN_MOUSE_L | SOA_IN_MOUSE_R);
             pending_edges |= core_in.pressed_edge_mask & ~(SOA_IN_MOUSE_L | SOA_IN_MOUSE_R);
             if (click_edges != 0u && click_count < 16u) {
@@ -868,7 +895,7 @@ int main(int argc, char **argv)
                 (can_steer && in_world && !rmb_latch_active && (input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u);
             if (move_requested) ctx.world_idle_can_sleep = false;
             bool active = !ctx.world_idle_can_sleep || moving || move_requested || interpolating || pending_edges != 0u || click_count != 0u ||
-                ui_consumed || border_interacted || (input.buttons_mask & SOA_IN_MOUSE_L) != 0u;
+                ui_consumed || border_interacted || ui.touch_stick_latched || sdl.ui_nav_edges != 0u || (input.buttons_mask & SOA_IN_MOUSE_L) != 0u;
             if (active) accum_ns += idle ? TICK_NS : dt_ns;
             unsigned ticks = 0;
             while (accum_ns >= TICK_NS && ticks < 4u) {
@@ -1045,11 +1072,12 @@ int main(int argc, char **argv)
                 .fade_alpha = fading ? (uint8_t)(255u - fade_age * 255u / 160u) : 0u };
             ui.render_view = &view;
             touch_ring = soa_touch_ring(&sdl.touch, &ring_x, &ring_y, &ring_progress);
+            bool presented = false;
             if (max_frames >= 0 || ui.ui_notice_ticks > 0 || effects_were_active ||
                 ui_consumed || active || ticks != 0u || fx_active || fading || shaking ||
                 camera_settling || interpolating || touch_ring || click_ring ||
                 sdl.toast_text[0] != '\0' || ctx.hud_dirty_gen != last_hud_gen ||
-                frames_done == 0 || input.pressed_edge_mask != 0u || sdl.needs_redraw) {
+                frames_done == 0 || input.pressed_edge_mask != 0u || ui.touch_stick_latched || sdl.ui_nav_edges != 0u || sdl.needs_redraw) {
                 soa_ui_render(&ui, &pak, &st, ent_buf, ecnt, render_scratch, render_scratch_bytes, fb_rgb565, game_w, fb_h);
                 if (ui.border_active) {
                     soa_ui_compose_43_borders(&ui, &pak, &st, fb_rgb565, fb_w, fb_h, input.mouse_x, input.mouse_y);
@@ -1057,10 +1085,12 @@ int main(int argc, char **argv)
                 soa_kms_commit_damage(&kms, 0, 0, fb_w, fb_h);
                 if (kms.scanout_active) soa_kms_present(&kms, fb_rgb565, fb_w, fb_h);
                 soa_sdl_present(&sdl, fb_rgb565);
+                presented = true;
                 sdl.needs_redraw = false;
                 last_hud_gen = ctx.hud_dirty_gen;
                 frames_done++;
             }
+            prev_presented = presented;
         }
         ui.render_view = NULL;
         if (dump_ppm != NULL) {
