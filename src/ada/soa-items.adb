@@ -1,4 +1,5 @@
 with Interfaces; use Interfaces;
+with System.Storage_Elements; use System.Storage_Elements;
 with SoA.Arenas;
 with SoA.Affixes;
 
@@ -30,6 +31,90 @@ package body SoA.Items is
 
    function Vault_Byte_Size return U32 is
      (U32 (Vault_Pool_Block'Size / 8));
+
+   function Valid_Item_Instance (It : Item_Instance) return Boolean is
+      R     : constant U16 := It.Rarity_Flags and 7;
+      Socks : constant U16 := (It.Rarity_Flags / 64) and 7;
+      Oath  : constant U16 := (It.Rarity_Flags / 512) and 15;
+   begin
+      if R > 6 or else Socks > 4 or else Oath > U16 (SoA.Affixes.Max_Oathwords) then
+         return False;
+      end if;
+      if (It.Rarity_Flags and Flag_Is_Charm) /= 0 then
+         if It.Affix_Suffix /= 0 or else It.Affix_Extra1 /= 0 or else It.Affix_Extra2 /= 0
+           or else Socks /= 0 or else Oath /= 0
+         then
+            return False;
+         end if;
+         for K in It.Sockets'Range loop
+            if It.Sockets (K) /= 0 then
+               return False;
+            end if;
+         end loop;
+      else
+         if It.Affix_Prefix > U16 (SoA.Affixes.Max_Prefixes)
+           or else It.Affix_Suffix > U16 (SoA.Affixes.Max_Suffixes)
+           or else It.Affix_Extra1 > U16 (SoA.Affixes.Max_Prefixes)
+           or else It.Affix_Extra2 > U16 (SoA.Affixes.Max_Suffixes)
+           or else (Oath /= 0 and then R /= U16 (Rarity_Kind'Pos (Rarity_Oathword)))
+         then
+            return False;
+         end if;
+         for K in It.Sockets'Range loop
+            if (U16 (K) >= Socks and then It.Sockets (K) /= 0)
+              or else (U16 (K) < Socks and then It.Sockets (K) > U8 (SoA.Affixes.Max_Sockets))
+            then
+               return False;
+            end if;
+         end loop;
+      end if;
+      return True;
+   end Valid_Item_Instance;
+
+   function Valid_Item_With_Pak
+     (Pak_Base : System.Address; Pak_Size : U64; Header : Pak_Header;
+      Has_Pak : Boolean; It : Item_Instance) return Boolean
+   is
+      Rec : Item_Record;
+      Ok  : Boolean;
+   begin
+      if not Valid_Item_Instance (It) then
+         return False;
+      elsif Is_Charm (It) then
+         return It.Affix_Prefix <= SoA.Affixes.Max_Charms
+           and then SoA.Affixes.Get_Charm (U8 (It.Affix_Prefix)).Charm_Id > 0;
+      elsif Has_Pak and then Pak_Base /= System.Null_Address then
+         Read_Item_Record (Pak_Base, Pak_Size, Header, U32 (It.Base_Id), Rec, Ok);
+         return Ok;
+      end if;
+      return False;
+   end Valid_Item_With_Pak;
+
+   function Validate_Vault_Buffer
+     (Buf : System.Address; Byte_Len : U32; Pak_Base : System.Address;
+      Pak_Size : U64; Header : Pak_Header; Has_Pak : Boolean) return Boolean
+   is
+   begin
+      if Buf = System.Null_Address
+        or else Byte_Len /= Vault_Byte_Size
+        or else To_Integer (Buf) mod Integer_Address (Vault_Pool_Block'Alignment) /= 0
+      then
+         return False;
+      end if;
+      declare
+         Vault : Vault_Pool_Block with Address => Buf, Import => True;
+      begin
+         for I in Vault.Used_Flags'Range loop
+            if Vault.Used_Flags (I) not in 0 | 1
+              or else (Vault.Used_Flags (I) = 1
+                and then not Valid_Item_With_Pak (Pak_Base, Pak_Size, Header, Has_Pak, Vault.Items (I)))
+            then
+               return False;
+            end if;
+         end loop;
+         return True;
+      end;
+   end Validate_Vault_Buffer;
 
    function Get_Level_Addr return System.Address is
    begin
@@ -608,6 +693,82 @@ package body SoA.Items is
       Tot.CTC_Flame_Pct := Tot.CTC_Flame_Pct + I32 (E.CTC_Flame_Pct);
    end Apply_Affix;
 
+   procedure Accumulate_Item
+     (Tot : in out Gear_Accumulator; Out_Tot : in out Gear_Totals;
+      Rec : Item_Record; It : Item_Instance; Slot : Equip_Slot)
+   is
+      Eth_Scale : constant I32 := (if Is_Ethereal (It) then 135 else 100);
+      Oath : SoA.Affixes.Oathword_Def;
+   begin
+      for D in Dmg_Index loop
+         Tot.Dmg_Min (D) := Tot.Dmg_Min (D) +
+           (I32 (Rec.Dmg_Min (Integer (D))) * Eth_Scale) / 100;
+         Tot.Dmg_Max (D) := Tot.Dmg_Max (D) +
+           (I32 (Rec.Dmg_Max (Integer (D))) * Eth_Scale) / 100;
+      end loop;
+      for R in Res_Index loop
+         Tot.Res_Inv (R) := Tot.Res_Inv (R) +
+           (I32 (Rec.Res_Inv (Integer (R))) * Eth_Scale) / 100;
+         Tot.Res_Pct (R) := Tot.Res_Pct (R) + I32 (Rec.Res_Pct (Integer (R)));
+      end loop;
+      for S in Stat_Index loop
+         Tot.Stat_Mods (S) := Tot.Stat_Mods (S) + I32 (Rec.Stat_Mods (Integer (S)));
+      end loop;
+
+      if It.Affix_Prefix > 0 then
+         Apply_Affix (Tot, SoA.Affixes.Get_Prefix (It.Affix_Prefix));
+      end if;
+      if It.Affix_Suffix > 0 then
+         Apply_Affix (Tot, SoA.Affixes.Get_Suffix (It.Affix_Suffix));
+      end if;
+      if It.Affix_Extra1 > 0 then
+         Apply_Affix (Tot, SoA.Affixes.Get_Prefix (It.Affix_Extra1));
+      end if;
+      if It.Affix_Extra2 > 0 then
+         Apply_Affix (Tot, SoA.Affixes.Get_Suffix (It.Affix_Extra2));
+      end if;
+
+      for K in 0 .. Integer (Get_Socket_Count (It)) - 1 loop
+         if It.Sockets (K) > 0 then
+            Apply_Affix
+              (Tot,
+               SoA.Affixes.Get_Socket_Bonus (It.Sockets (K), Slot = Slot_Weapon));
+         end if;
+      end loop;
+
+      if Get_Rarity (It) = Rarity_Oathword
+        and then Get_Oathword_Id (It) > 0
+        and then SoA.Affixes.Match_Oathword
+          (It.Sockets (0), It.Sockets (1), It.Sockets (2), It.Sockets (3),
+           Get_Socket_Count (It),
+           (if Slot = Slot_Weapon then 1
+            elsif Slot = Slot_Shield then 4
+            elsif Slot in Slot_Chest1 .. Slot_Chest3 then 2
+            else 0)) = Get_Oathword_Id (It)
+      then
+         Oath := SoA.Affixes.Get_Oathword (Get_Oathword_Id (It));
+         Tot.Stat_Mods (7) := Tot.Stat_Mods (7) + I32 (Oath.Attack_Rec_Delta);
+         Tot.Stat_Mods (8) := Tot.Stat_Mods (8) + I32 (Oath.Hit_Rec_Delta);
+         Tot.Stat_Mods (12) := Tot.Stat_Mods (12) + I32 (Oath.Recharge_Delta);
+         Tot.Stat_Mods (5) := Tot.Stat_Mods (5) + I32 (Oath.Stealth_Delta);
+         Tot.Stat_Mods (6) := Tot.Stat_Mods (6) - I32 (Oath.Min_Level_Restr);
+         Tot.Crushing_Blow_Pct := Tot.Crushing_Blow_Pct + I32 (Oath.Crushing_Blow_Pct);
+         Tot.Life_Leech_Pct := Tot.Life_Leech_Pct + I32 (Oath.Life_Leech_Pct);
+         Tot.Mana_Leech_Pct := Tot.Mana_Leech_Pct + I32 (Oath.Mana_Leech_Pct);
+         Tot.Spell_Ranks := Tot.Spell_Ranks + I32 (Oath.Spell_Ranks);
+         Tot.CTC_Frost_Pct := Tot.CTC_Frost_Pct + I32 (Oath.CTC_Frost_Pct);
+         if Oath.Grants_Shadow then
+            Out_Tot.Grants_Shadow := True;
+         end if;
+         if Oath.Grants_Flame_Thorns then
+            Out_Tot.Grants_Flame_Thorns := True;
+         end if;
+         for R in Res_Index loop
+            Tot.Res_Pct (R) := Tot.Res_Pct (R) + I32 (Oath.All_Res_Pct);
+         end loop;
+      end if;
+   end Accumulate_Item;
+
    procedure Compute_Gear_Totals
      (Pak_Base  : System.Address;
       Pak_Size  : U64;
@@ -618,12 +779,10 @@ package body SoA.Items is
    is
       Rec        : Item_Record;
       Rec_Ok     : Boolean;
-      Eth_Scale  : I32;
       Tot        : Gear_Accumulator;
       Rarity     : Rarity_Kind;
       Max_Rarity : Rarity_Kind := Rarity_Normal;
       Any_Eth    : Boolean := False;
-      Oath       : SoA.Affixes.Oathword_Def;
       CDef       : SoA.Affixes.Charm_Def;
    begin
       Out_Tot := (others => <>);
@@ -639,7 +798,6 @@ package body SoA.Items is
                     or else Combat_On
                     or else (Slot = Slot_Shield and then Rec.Item_Type = 6)
                   then
-                     Eth_Scale := (if Is_Ethereal (It) then 135 else 100);
                      if Is_Ethereal (It) then
                         Any_Eth := True;
                      end if;
@@ -660,73 +818,7 @@ package body SoA.Items is
                         Out_Tot.Has_Quiver := True;
                      end if;
 
-                     for D in Dmg_Index loop
-                        Tot.Dmg_Min (D) := Tot.Dmg_Min (D) +
-                          (I32 (Rec.Dmg_Min (Integer (D))) * Eth_Scale) / 100;
-                        Tot.Dmg_Max (D) := Tot.Dmg_Max (D) +
-                          (I32 (Rec.Dmg_Max (Integer (D))) * Eth_Scale) / 100;
-                     end loop;
-                     for R in Res_Index loop
-                        Tot.Res_Inv (R) := Tot.Res_Inv (R) +
-                          (I32 (Rec.Res_Inv (Integer (R))) * Eth_Scale) / 100;
-                        Tot.Res_Pct (R) := Tot.Res_Pct (R) + I32 (Rec.Res_Pct (Integer (R)));
-                     end loop;
-                     for S in Stat_Index loop
-                        Tot.Stat_Mods (S) := Tot.Stat_Mods (S) + I32 (Rec.Stat_Mods (Integer (S)));
-                     end loop;
-
-                     if It.Affix_Prefix > 0 then
-                        Apply_Affix (Tot, SoA.Affixes.Get_Prefix (It.Affix_Prefix));
-                     end if;
-                     if It.Affix_Suffix > 0 then
-                        Apply_Affix (Tot, SoA.Affixes.Get_Suffix (It.Affix_Suffix));
-                     end if;
-                     if It.Affix_Extra1 > 0 then
-                        Apply_Affix (Tot, SoA.Affixes.Get_Prefix (It.Affix_Extra1));
-                     end if;
-                     if It.Affix_Extra2 > 0 then
-                        Apply_Affix (Tot, SoA.Affixes.Get_Suffix (It.Affix_Extra2));
-                     end if;
-
-                     for K in 0 .. Integer (Get_Socket_Count (It)) - 1 loop
-                        if It.Sockets (K) > 0 then
-                           Apply_Affix
-                             (Tot,
-                              SoA.Affixes.Get_Socket_Bonus (It.Sockets (K), Slot = Slot_Weapon));
-                        end if;
-                     end loop;
-
-                     if Get_Rarity (It) = Rarity_Oathword
-                       and then Get_Oathword_Id (It) > 0
-                       and then SoA.Affixes.Match_Oathword
-                         (It.Sockets (0), It.Sockets (1), It.Sockets (2), It.Sockets (3),
-                          Get_Socket_Count (It),
-                          (if Slot = Slot_Weapon then 1
-                           elsif Slot = Slot_Shield then 4
-                           elsif Slot in Slot_Chest1 .. Slot_Chest3 then 2
-                           else 0)) = Get_Oathword_Id (It)
-                     then
-                        Oath := SoA.Affixes.Get_Oathword (Get_Oathword_Id (It));
-                        Tot.Stat_Mods (7) := Tot.Stat_Mods (7) + I32 (Oath.Attack_Rec_Delta);
-                        Tot.Stat_Mods (8) := Tot.Stat_Mods (8) + I32 (Oath.Hit_Rec_Delta);
-                        Tot.Stat_Mods (12) := Tot.Stat_Mods (12) + I32 (Oath.Recharge_Delta);
-                        Tot.Stat_Mods (5) := Tot.Stat_Mods (5) + I32 (Oath.Stealth_Delta);
-                        Tot.Stat_Mods (6) := Tot.Stat_Mods (6) - I32 (Oath.Min_Level_Restr);
-                        Tot.Crushing_Blow_Pct := Tot.Crushing_Blow_Pct + I32 (Oath.Crushing_Blow_Pct);
-                        Tot.Life_Leech_Pct := Tot.Life_Leech_Pct + I32 (Oath.Life_Leech_Pct);
-                        Tot.Mana_Leech_Pct := Tot.Mana_Leech_Pct + I32 (Oath.Mana_Leech_Pct);
-                        Tot.Spell_Ranks := Tot.Spell_Ranks + I32 (Oath.Spell_Ranks);
-                        Tot.CTC_Frost_Pct := Tot.CTC_Frost_Pct + I32 (Oath.CTC_Frost_Pct);
-                        if Oath.Grants_Shadow then
-                           Out_Tot.Grants_Shadow := True;
-                        end if;
-                        if Oath.Grants_Flame_Thorns then
-                           Out_Tot.Grants_Flame_Thorns := True;
-                        end if;
-                        for R in Res_Index loop
-                           Tot.Res_Pct (R) := Tot.Res_Pct (R) + I32 (Oath.All_Res_Pct);
-                        end loop;
-                     end if;
+                     Accumulate_Item (Tot, Out_Tot, Rec, It, Slot);
                   end if;
                end if;
             end;
@@ -775,6 +867,65 @@ package body SoA.Items is
          Out_Tot.CTC_Flame_Pct > 0 or else Out_Tot.Grants_Flame_Thorns,
          Any_Eth);
    end Compute_Gear_Totals;
+
+   procedure Compute_Single_Item_Stats
+     (Pak_Base : System.Address; Pak_Size : U64; Header : Pak_Header;
+      It : Item_Instance; Has_Slot : Boolean; Known_Slot : Equip_Slot;
+      Out_Dmg_Min, Out_Dmg_Max : out Dmg_Array;
+      Out_Def, Out_Res_Pct : out Res_Array;
+      Out_Stat_Idx : out U8; Out_Stat_Delta, Out_Mastery : out I16;
+      Ok : out Boolean)
+   is
+      Rec : Item_Record;
+      Tot : Gear_Accumulator;
+      Flags : Gear_Totals := (others => <>);
+      Slot : Equip_Slot;
+   begin
+      Out_Dmg_Min := (others => 0);
+      Out_Dmg_Max := (others => 0);
+      Out_Def := (others => 0);
+      Out_Res_Pct := (others => 0);
+      Out_Stat_Idx := 0; Out_Stat_Delta := 0; Out_Mastery := 0; Ok := False;
+      if Is_Charm (It) then
+         if It.Affix_Prefix > SoA.Affixes.Max_Charms then return; end if;
+         declare
+            CDef : constant SoA.Affixes.Charm_Def := SoA.Affixes.Get_Charm (U8 (It.Affix_Prefix));
+         begin
+            if CDef.Charm_Id = 0 then return; end if;
+            Out_Stat_Idx := U8 (CDef.Stat_Idx);
+            Out_Stat_Delta := CDef.Stat_Delta; Out_Mastery := CDef.Combat_Mastery;
+            for R in Res_Index loop Out_Res_Pct (R) := CDef.All_Res_Pct; end loop;
+            Ok := True; return;
+         end;
+      end if;
+      Read_Item_Record (Pak_Base, Pak_Size, Header, U32 (It.Base_Id), Rec, Ok);
+      if not Ok then return; end if;
+      if Has_Slot then
+         Slot := Known_Slot;
+      else
+         case Rec.Item_Type is
+            when 1 | 4 => Slot := Slot_Weapon;
+            when 6 => Slot := Slot_Shield;
+            when 2 => Slot := Slot_Chest1;
+            when others => Slot := Slot_Misc1;
+         end case;
+         for Candidate in Equip_Slot loop
+            if (Rec.Slots_Mask and Shift_Left (U32'(1), Natural (Candidate))) /= 0 then
+               Slot := Candidate;
+               exit;
+            end if;
+         end loop;
+      end if;
+      Accumulate_Item (Tot, Flags, Rec, It, Slot);
+      for D in Dmg_Index loop
+         Out_Dmg_Min (D) := Clamp_I16 (Tot.Dmg_Min (D));
+         Out_Dmg_Max (D) := Clamp_I16 (Tot.Dmg_Max (D));
+      end loop;
+      for R in Res_Index loop
+         Out_Def (R) := Clamp_I16 (Tot.Res_Inv (R));
+         Out_Res_Pct (R) := Clamp_I16 (Tot.Res_Pct (R));
+      end loop;
+   end Compute_Single_Item_Stats;
 
    procedure Reset_Level_Items is
       Base : constant System.Address := Get_Level_Addr;

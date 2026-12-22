@@ -27,12 +27,14 @@ typedef struct SoaAudioPlayCmd {
     uint8_t volume;
     int8_t pan;
     bool loop;
+    bool is_music;
 } SoaAudioPlayCmd;
 
 typedef struct SoaAudioVoice {
     const SoaPakMapping *pak;
     bool active;
     bool loop;
+    bool is_music;
     uint16_t codec;
     uint32_t asset_id;
     uint32_t data_off;
@@ -72,6 +74,8 @@ typedef struct SoaAudioStream {
     int32_t scratch_mix[SOA_AUDIO_PERIOD_FRAMES * 2u];
     _Atomic uint64_t ring_write_frames, ring_read_frames;
     _Atomic uint32_t sample_rate;
+    _Atomic uint8_t music_vol;
+    _Atomic uint8_t sfx_vol;
     uint32_t rng_state;
     bool headless;
     _Atomic bool miniaudio_active;
@@ -85,6 +89,7 @@ typedef struct SoaAudioStream {
 bool soa_audio_stream_init(SoaAudioStream *st, SoaAudioDma *dma, bool headless);
 bool soa_audio_stream_attach_pak(SoaAudioStream *st, const SoaPakMapping *pak);
 void soa_audio_stream_shutdown(SoaAudioStream *st);
+void soa_audio_set_volumes(SoaAudioStream *st, uint8_t music_pct, uint8_t sfx_pct);
 bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t asset_id, uint8_t volume, int8_t pan, bool loop);
 void soa_audio_submit_cmds(SoaAudioStream *st, const SoaPakMapping *pak, const SoaAudioCmd *cmds, uint32_t cmd_count);
 /* Manual consumer for streams without a running audio backend. */

@@ -15,22 +15,6 @@ package body Parity_Api is
    end record with Convention => C, Size => 160;
    pragma Compile_Time_Error (SoA_Item_Snap_C'Size /= 160, "SoA_Item_Snap_C must be 20B");
 
-   procedure Get_Item_Box (Ctx : SoA_Shared_Context; Base_Id : U16; Out_W, Out_H : out U16) is
-      IR : Item_Record;
-      Ok : Boolean;
-   begin
-      if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Items_Count > 0 then
-         Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Base_Id), IR, Ok);
-         if Ok then
-            Out_W := U16'Max (1, U16'Min (Backpack_W, IR.Inv_W));
-            Out_H := U16'Max (1, U16'Min (Backpack_H, IR.Inv_H));
-            return;
-         end if;
-      end if;
-      Out_W := 1;
-      Out_H := 1;
-   end Get_Item_Box;
-
    procedure Fill_Item_Snap
      (Ctx : SoA_Shared_Context; It : Item_Instance; Slot_Or_X, Grid_Y, Base_Flags : U8; Out_Snap : out SoA_Item_Snap_C)
    is
@@ -38,9 +22,36 @@ package body Parity_Api is
       Ok  : Boolean;
       R   : constant Rarity_Kind := Get_Rarity (It);
       Eth : constant Boolean := Is_Ethereal (It);
+      Charm : constant Boolean := Is_Charm (It);
    begin
-      Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (It.Base_Id), IR, Ok);
-
+      if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address then
+         Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (It.Base_Id), IR, Ok);
+      else
+         Ok := False;
+      end if;
+      if Charm then
+         declare
+            W : U16 := 1;
+            H : U16 := 1;
+         begin
+            if It.Affix_Prefix <= SoA.Affixes.Max_Charms then
+               declare
+                  Def : constant SoA.Affixes.Charm_Def := SoA.Affixes.Get_Charm (U8 (It.Affix_Prefix));
+               begin
+                  W := U16'Max (1, U16 (Def.Width));
+                  H := U16'Max (1, U16 (Def.Height));
+               end;
+            end if;
+            Out_Snap := (Base_Id => It.Base_Id, Inv_W => W, Inv_H => H,
+                         Tint_Rgb565 => SoA.Affixes.Rarity_Tint_Rgb565 (R, Eth, False, False),
+                         Inv_Pox_Asset_Id => (if Ok and then IR.Inv_Pox_Asset_Id /= Invalid_Asset_Id
+                                              then IR.Inv_Pox_Asset_Id else Small_Sack_Id),
+                         Name_Str_Id => U32 (It.Affix_Prefix),
+                         Rarity => U8 (Rarity_Kind'Pos (R)), Slot_Or_X => Slot_Or_X,
+                         Grid_Y => Grid_Y, Flags => Base_Flags or 8 or (if Eth then 2 else 0));
+            return;
+         end;
+      end if;
       if Ok then
          Out_Snap := (Base_Id          => It.Base_Id,
                       Inv_W            => U16'Max (1, U16'Min (Backpack_W, IR.Inv_W)),
@@ -65,6 +76,54 @@ package body Parity_Api is
                       Flags            => Base_Flags or (if Eth then 2 else 0));
       end if;
    end Fill_Item_Snap;
+
+   procedure Item_Box_Resolved
+     (Ctx : SoA_Shared_Context; It : Item_Instance; W, H : out U16) is
+   begin
+      if Is_Charm (It) then
+         W := 1;
+         H := 1;
+         if It.Affix_Prefix <= SoA.Affixes.Max_Charms then
+            declare
+               Def : constant SoA.Affixes.Charm_Def := SoA.Affixes.Get_Charm (U8 (It.Affix_Prefix));
+            begin
+               W := U16'Max (1, U16 (Def.Width));
+               H := U16'Max (1, U16 (Def.Height));
+            end;
+         end if;
+      else
+         Item_Box (Ctx, It.Base_Id, W, H);
+      end if;
+   end Item_Box_Resolved;
+
+   procedure Backpack_Item_Box
+     (Ctx : SoA_Shared_Context; S : Save_World_Record; Raw_Idx : Natural; W, H : out U16) is
+      Found : Boolean := False;
+      Min_X, Min_Y : Natural := Natural'Last;
+      Max_X, Max_Y : Natural := 0;
+   begin
+      if Is_Charm (S.Gear.Backpack (Raw_Idx)) then
+         for X in S.Gear.Bp_Grid'Range (1) loop
+            for Y in S.Gear.Bp_Grid'Range (2) loop
+               if S.Gear.Bp_Grid (X, Y) = U16 (Raw_Idx) then
+                  Found := True;
+                  Min_X := Natural'Min (Min_X, X);
+                  Min_Y := Natural'Min (Min_Y, Y);
+                  Max_X := Natural'Max (Max_X, X);
+                  Max_Y := Natural'Max (Max_Y, Y);
+               end if;
+            end loop;
+         end loop;
+         if Found then
+            W := U16 (Max_X - Min_X + 1);
+            H := U16 (Max_Y - Min_Y + 1);
+         else
+            Item_Box_Resolved (Ctx, S.Gear.Backpack (Raw_Idx), W, H);
+         end if;
+      else
+         Item_Box (Ctx, S.Gear.Backpack (Raw_Idx).Base_Id, W, H);
+      end if;
+   end Backpack_Item_Box;
 
    function Container_In_Range (S : Save_World_Record) return Boolean is
       Hero, Chest : Entity_Record;
@@ -137,7 +196,7 @@ package body Parity_Api is
       IR : Item_Record;
       Ok : Boolean;
    begin
-      if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Items_Count > 0 then
+      if not Is_Charm (It) and then Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Items_Count > 0 then
          for I in 0 .. 31 loop
             declare
                Candidate_Id : constant U16 := U16 ((U32 (S.Rng_Seed) + U32 (I)) mod Pak_Header_Cache.Items_Count);
@@ -145,7 +204,7 @@ package body Parity_Api is
                Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Candidate_Id), IR, Ok);
                if Ok then
                   It.Base_Id := Candidate_Id;
-                  Get_Item_Box (Ctx, It.Base_Id, Out_W, Out_H);
+                  Item_Box (Ctx, It.Base_Id, Out_W, Out_H);
                   return;
                end if;
             end;
@@ -316,6 +375,31 @@ package body Parity_Api is
             exit when Count >= Cap or else Count >= 128;
             if S.Gear.Backpack_Used (I) then
                Fill_Item_Snap (Ctx, S.Gear.Backpack (I), S.Gear.Bp_X (I), S.Gear.Bp_Y (I), 1, Dst (Natural (Count)));
+               if Is_Charm (S.Gear.Backpack (I)) then
+                  declare
+                     Found : Boolean := False;
+                     Min_X : Natural := Natural'Last;
+                     Min_Y : Natural := Natural'Last;
+                     Max_X : Natural := 0;
+                     Max_Y : Natural := 0;
+                  begin
+                     for X in S.Gear.Bp_Grid'Range (1) loop
+                        for Y in S.Gear.Bp_Grid'Range (2) loop
+                           if S.Gear.Bp_Grid (X, Y) = U16 (I) then
+                              Found := True;
+                              Min_X := Natural'Min (Min_X, X);
+                              Min_Y := Natural'Min (Min_Y, Y);
+                              Max_X := Natural'Max (Max_X, X);
+                              Max_Y := Natural'Max (Max_Y, Y);
+                           end if;
+                        end loop;
+                     end loop;
+                     if Found then
+                        Dst (Natural (Count)).Inv_W := U16 (Max_X - Min_X + 1);
+                        Dst (Natural (Count)).Inv_H := U16 (Max_Y - Min_Y + 1);
+                     end if;
+                  end;
+               end if;
                Count := Count + 1;
             end if;
          end loop;
@@ -361,6 +445,154 @@ package body Parity_Api is
       end;
       return Count;
    end Get_Ground_Items;
+
+procedure Select_Equip_Slot
+  (S : Save_World_Record; IR : Item_Record; Target_Slot : out Equip_Slot; Ok : out Boolean)
+is
+   Supported_Mask : constant U32 :=
+     Shift_Left (U32'(1), Natural (Equip_Slot'Last) + 1) - 1;
+begin
+   Ok := True;
+   if IR.Slots_Mask = 0 then
+      case IR.Item_Type is
+         when 0 | 1 => Target_Slot := Slot_Weapon;
+         when 6 => Target_Slot := Slot_Shield;
+         when 2 => Target_Slot := Slot_Chest3;
+         when others => Target_Slot := Slot_Chest1;
+      end case;
+   elsif (IR.Slots_Mask and Supported_Mask) = 0 then
+      Target_Slot := Equip_Slot'First;
+      Ok := False;
+   else
+      Target_Slot := Equip_Slot'First;
+      while (IR.Slots_Mask and Shift_Left (U32'(1), Natural (Target_Slot))) = 0 loop
+         Target_Slot := Equip_Slot'Succ (Target_Slot);
+      end loop;
+      for Slot in Equip_Slot loop
+         if (IR.Slots_Mask and Shift_Left (U32'(1), Natural (Slot))) /= 0
+           and then (if S.Gear.Using_Alt_Set and then Slot = Slot_Weapon
+                     then not S.Gear.Alt_Weapon_Present
+                     elsif S.Gear.Using_Alt_Set and then Slot = Slot_Shield
+                     then not S.Gear.Alt_Shield_Present
+                     else not S.Gear.Equip_Present (Slot))
+         then
+            Target_Slot := Slot;
+            exit;
+         end if;
+      end loop;
+   end if;
+end Select_Equip_Slot;
+
+function Get_Item_Effective_Stats
+  (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return Interfaces.C.Extensions.bool
+is
+   It : Item_Instance := (Base_Id => 0, others => <>);
+   Found : Boolean := False;
+   Has_Slot : Boolean := False;
+   Eq_Slot : Equip_Slot := Slot_Misc1;
+   Count : Natural := 0;
+   Header : Pak_Header;
+   Ok : Boolean;
+   Lo, Hi : Dmg_Array;
+   Def, Res_Pct : Res_Array;
+   Stat_Idx : U8;
+   Stat_Delta, Mastery : I16;
+   type Dmg_C is array (Dmg_Index) of I32 with Convention => C;
+   type Res_C is array (Res_Index) of I32 with Convention => C;
+begin
+   if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address
+     or else Out_Min = Null_Address or else Out_Max = Null_Address or else Out_Def = Null_Address or else Out_Res_Pct = Null_Address
+   then return Interfaces.C.Extensions.bool (False); end if;
+   declare
+      Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
+      S : Save_World_Record with Address => Save_Ptr, Import => True;
+      Min_C : Dmg_C with Address => Out_Min, Import => True;
+      Max_C : Dmg_C with Address => Out_Max, Import => True;
+      Def_C : Res_C with Address => Out_Def, Import => True;
+      Res_C_Out : Res_C with Address => Out_Res_Pct, Import => True;
+   begin
+      if Ctx.Pak_Base = Null_Address then return Interfaces.C.Extensions.bool (False); end if;
+      Read_Pak_Header (Ctx.Pak_Base, Ctx.Pak_Size, Header, Ok);
+      if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+      if Zone = 0 then
+         for I in 0 .. Max_Backpack_Items - 1 loop
+            if S.Gear.Backpack_Used (I) then
+               if Count = Natural (Idx) then It := S.Gear.Backpack (I); Found := True; exit; end if;
+               Count := Count + 1;
+            end if;
+         end loop;
+      elsif Zone = 1 and then Idx < 17 then
+         Has_Slot := True;
+         Eq_Slot := Equip_Slot (Idx);
+         declare
+            Slot : constant Equip_Slot := Eq_Slot;
+         begin
+            if Slot = Slot_Weapon and then S.Gear.Using_Alt_Set then
+               Found := S.Gear.Alt_Weapon_Present; It := S.Gear.Alt_Weapon;
+            elsif Slot = Slot_Shield and then S.Gear.Using_Alt_Set then
+               Found := S.Gear.Alt_Shield_Present; It := S.Gear.Alt_Shield;
+            else
+               Found := S.Gear.Equip_Present (Slot); It := S.Gear.Equip (Slot);
+            end if;
+         end;
+      elsif Zone = 2 then
+         declare
+            P : Entity_Record;
+            P_Ok : Boolean;
+         begin
+            Get_Entity (Player_Ent, P, P_Ok);
+            if not P_Ok then return Interfaces.C.Extensions.bool (False); end if;
+            for Slot in 0 .. Max_Entities - 1 loop
+               exit when Count >= 64;
+               if Slot_Is_Valid (U16 (Slot)) then
+                  declare
+                     Rec : Entity_Record;
+                     Rec_Ok : Boolean;
+                  begin
+                     Get_Entity (Slot_Handle (U16 (Slot)), Rec, Rec_Ok);
+                     if Rec_Ok and then Rec.Active and then Rec.Kind = Kind_Item
+                       and then Near (P.X_Px, P.Y_Px, Rec.X_Px, Rec.Y_Px, 96)
+                     then
+                        if Count = Natural (Idx) then
+                           Get_Level_Item (Rec.Equip_Items (Slot_Weapon), It, Found);
+                           exit;
+                        end if;
+                        Count := Count + 1;
+                     end if;
+                  end;
+               end if;
+            end loop;
+         end;
+      end if;
+      if not Found then return Interfaces.C.Extensions.bool (False); end if;
+      if Zone /= 1 and then not Is_Charm (It) then
+         declare
+            IR : Item_Record;
+         begin
+            Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Header, U32 (It.Base_Id), IR, Ok);
+            if Ok then
+               Select_Equip_Slot (S, IR, Eq_Slot, Has_Slot);
+            end if;
+            if not Ok or else not Has_Slot then
+               return Interfaces.C.Extensions.bool (False);
+            end if;
+         end;
+      end if;
+      Compute_Single_Item_Stats (Ctx.Pak_Base, Ctx.Pak_Size, Header, It, Has_Slot, Eq_Slot, Lo, Hi, Def, Res_Pct, Stat_Idx, Stat_Delta, Mastery, Ok);
+      if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+      for D in Dmg_Index loop Min_C (D) := I32 (Lo (D)); Max_C (D) := I32 (Hi (D)); end loop;
+      for R in Res_Index loop Def_C (R) := I32 (Def (R)); Res_C_Out (R) := I32 (Res_Pct (R)); end loop;
+      if Out_Charm /= Null_Address then
+         declare
+            type Charm_C is array (0 .. 2) of I32 with Convention => C;
+            Values : Charm_C with Address => Out_Charm, Import => True;
+         begin
+            Values := (I32 (Stat_Idx), I32 (Stat_Delta), I32 (Mastery));
+         end;
+      end if;
+      return Interfaces.C.Extensions.bool (True);
+   end;
+end Get_Item_Effective_Stats;
 
    function Is_Container_Open return U8 is
    begin
@@ -438,6 +670,8 @@ package body Parity_Api is
             Visible : Natural := 0;
             IW, IH  : U16;
             Added   : Boolean;
+            Leg_W, Leg_H : U16 := 0;
+            Match_Exact_Leg, Match_Clip_Leg, Match_Clip_Def : Boolean := False;
          begin
             if not Containers (CI).Used or else Natural (Slot_Idx) >= Count then
                return Interfaces.C.Extensions.bool (False);
@@ -454,8 +688,48 @@ package body Parity_Api is
             if Idx = Count then
                return Interfaces.C.Extensions.bool (False);
             end if;
-            Get_Item_Box (Ctx, Containers (CI).Items (Idx).Base_Id, IW, IH);
+            if Is_Charm (Containers (CI).Items (Idx)) then
+               if Containers (CI).Item_W (Idx) = 1 and then Containers (CI).Item_H (Idx) = 1 then
+                  IW := 1;
+                  IH := 1;
+               else
+                  declare
+                     Def_W, Def_H : U16;
+                     GW : constant U16 := U16 (Containers (CI).Grid_W);
+                     GH : constant U16 := U16 (Containers (CI).Grid_H);
+                  begin
+                     Item_Box_Resolved (Ctx, Containers (CI).Items (Idx), Def_W, Def_H);
+                     Match_Clip_Def := U16 (Containers (CI).Item_W (Idx)) = U16'Min (GW, Def_W)
+                       and then U16 (Containers (CI).Item_H (Idx)) = U16'Min (GH, Def_H);
+                     if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address then
+                        Item_Box (Ctx, Containers (CI).Items (Idx).Base_Id, Leg_W, Leg_H, Fallback => 0);
+                        Match_Exact_Leg := Leg_W > 0 and then Leg_H > 0
+                          and then U16 (Containers (CI).Item_W (Idx)) = Leg_W
+                          and then U16 (Containers (CI).Item_H (Idx)) = Leg_H;
+                        Match_Clip_Leg := Leg_W > 0 and then Leg_H > 0
+                          and then U16 (Containers (CI).Item_W (Idx)) = U16'Min (GW, Leg_W)
+                          and then U16 (Containers (CI).Item_H (Idx)) = U16'Min (GH, Leg_H);
+                     end if;
+                     if not Match_Clip_Def and then (Match_Exact_Leg or else Match_Clip_Leg)
+                     then
+                        IW := Leg_W;
+                        IH := Leg_H;
+                     else
+                        IW := Def_W;
+                        IH := Def_H;
+                     end if;
+                  end;
+               end if;
+            else
+               Item_Box_Resolved (Ctx, Containers (CI).Items (Idx), IW, IH);
+            end if;
             Add_To_Backpack (S.Gear, Containers (CI).Items (Idx), IW, IH, Added);
+            if not Added and then Is_Charm (Containers (CI).Items (Idx))
+              and then (Match_Exact_Leg or else Match_Clip_Leg) and then Match_Clip_Def
+              and then (IW /= Leg_W or else IH /= Leg_H)
+            then
+               Add_To_Backpack (S.Gear, Containers (CI).Items (Idx), Leg_W, Leg_H, Added);
+            end if;
             if not Added then
                Set_Status (S, "Backpack full", "Rucksack voll");
                Touch_Hud (S);
@@ -463,11 +737,152 @@ package body Parity_Api is
             end if;
             for K in Idx .. Count - 2 loop
                Containers (CI).Items (K) := Containers (CI).Items (K + 1);
+               Containers (CI).Item_X (K) := Containers (CI).Item_X (K + 1);
+               Containers (CI).Item_Y (K) := Containers (CI).Item_Y (K + 1);
+               Containers (CI).Item_W (K) := Containers (CI).Item_W (K + 1);
+               Containers (CI).Item_H (K) := Containers (CI).Item_H (K + 1);
             end loop;
             Containers (CI).Item_Count := Containers (CI).Item_Count - 1;
             Containers (CI).Modified := True;
             Containers (CI).Items (Natural (Containers (CI).Item_Count)) := (Base_Id => 0, others => <>);
-            Rebuild_Container_Grid (Ctx, CI);
+            Containers (CI).Item_X (Count - 1) := 0;
+            Containers (CI).Item_Y (Count - 1) := 0;
+            Containers (CI).Item_W (Count - 1) := 0;
+            Containers (CI).Item_H (Count - 1) := 0;
+            Containers (CI).Grid_Cells := (others => (others => 255));
+            for K in 0 .. Natural (Containers (CI).Item_Count) - 1 loop
+               if Containers (CI).Item_X (K) /= 255 then
+                  Mark_Container_Item (Containers (CI), K);
+               end if;
+            end loop;
+            for K in 0 .. Natural (Containers (CI).Item_Count) - 1 loop
+               if Containers (CI).Item_X (K) = 255 and then Containers (CI).Item_Y (K) = 255 then
+                  declare
+                     GX, GY : U8;
+                     Promoted : Boolean;
+                  begin
+                     Find_Container_Space (CI, Containers (CI).Item_W (K), Containers (CI).Item_H (K), GX, GY, Promoted);
+                     if Promoted then
+                        Containers (CI).Item_X (K) := GX;
+                        Containers (CI).Item_Y (K) := GY;
+                        Mark_Container_Item (Containers (CI), K);
+                     end if;
+                  end;
+               end if;
+            end loop;
+            declare
+               New_Count : constant Natural := Natural (Containers (CI).Item_Count);
+               Current_Placed : Natural := 0;
+               Remaining_Overflow : Natural := 0;
+            begin
+               for K in 0 .. New_Count - 1 loop
+                  if Containers (CI).Item_X (K) /= 255 then
+                     Current_Placed := Current_Placed + 1;
+                  elsif Containers (CI).Item_Y (K) = 255 then
+                     Remaining_Overflow := Remaining_Overflow + 1;
+                  end if;
+               end loop;
+               if New_Count > 0 and then Remaining_Overflow > 0 then
+                  declare
+                     GW : constant Natural := Natural (Containers (CI).Grid_W);
+                     GH : constant Natural := Natural (Containers (CI).Grid_H);
+                     Occ : Cont_Occ_Grid := (others => (others => False));
+                     Order : array (0 .. Max_Container_Items - 1) of Natural := (others => 0);
+                     New_X, New_Y : array (0 .. Max_Container_Items - 1) of U8 := (others => 255);
+                     Repack_Placed : Natural := 0;
+                     All_Old_Kept : Boolean := True;
+                  begin
+                     for K in 0 .. New_Count - 1 loop
+                        Order (K) := K;
+                     end loop;
+                     for A in 0 .. New_Count - 1 loop
+                        for B in A + 1 .. New_Count - 1 loop
+                           declare
+                              KA : constant Natural := Order (A);
+                              KB : constant Natural := Order (B);
+                              Area_A : constant Natural := Natural (Containers (CI).Item_W (KA))
+                                * Natural (Containers (CI).Item_H (KA));
+                              Area_B : constant Natural := Natural (Containers (CI).Item_W (KB))
+                                * Natural (Containers (CI).Item_H (KB));
+                           begin
+                              if (Containers (CI).Item_X (KB) /= 255
+                                  and then Containers (CI).Item_X (KA) = 255)
+                                or else ((Containers (CI).Item_X (KB) /= 255) =
+                                         (Containers (CI).Item_X (KA) /= 255)
+                                  and then (Area_B > Area_A
+                                or else (Area_B = Area_A and then
+                                  (Containers (CI).Item_H (KB) > Containers (CI).Item_H (KA)
+                                   or else (Containers (CI).Item_H (KB) = Containers (CI).Item_H (KA)
+                                            and then KB < KA)))))
+                              then
+                                 Order (A) := KB;
+                                 Order (B) := KA;
+                              end if;
+                           end;
+                        end loop;
+                     end loop;
+                     for P in 0 .. New_Count - 1 loop
+                        declare
+                           K : constant Natural := Order (P);
+                           W : constant Natural := Natural (Containers (CI).Item_W (K));
+                           H : constant Natural := Natural (Containers (CI).Item_H (K));
+                           Placed : Boolean := False;
+                        begin
+                           if W in 1 .. GW and then H in 1 .. GH then
+                              for GY in 0 .. GH - H loop
+                                 for GX in 0 .. GW - W loop
+                                    declare
+                                       Free : Boolean := True;
+                                    begin
+                                       for Y in GY .. GY + H - 1 loop
+                                          for X in GX .. GX + W - 1 loop
+                                             if Occ (X, Y) then
+                                                Free := False;
+                                                exit;
+                                             end if;
+                                          end loop;
+                                          exit when not Free;
+                                       end loop;
+                                       if Free then
+                                          for Y in GY .. GY + H - 1 loop
+                                             for X in GX .. GX + W - 1 loop
+                                                Occ (X, Y) := True;
+                                             end loop;
+                                          end loop;
+                                          New_X (K) := U8 (GX);
+                                          New_Y (K) := U8 (GY);
+                                          Repack_Placed := Repack_Placed + 1;
+                                          Placed := True;
+                                          exit;
+                                       end if;
+                                    end;
+                                 end loop;
+                                 exit when Placed;
+                              end loop;
+                           end if;
+                        end;
+                     end loop;
+                     for K in 0 .. New_Count - 1 loop
+                        if Containers (CI).Item_X (K) /= 255 and then New_X (K) = 255 then
+                           All_Old_Kept := False;
+                           exit;
+                        end if;
+                     end loop;
+                     if All_Old_Kept and then Repack_Placed > Current_Placed then
+                        for K in 0 .. New_Count - 1 loop
+                           Containers (CI).Item_X (K) := New_X (K);
+                           Containers (CI).Item_Y (K) := New_Y (K);
+                        end loop;
+                        Containers (CI).Grid_Cells := (others => (others => 255));
+                        for K in 0 .. New_Count - 1 loop
+                           if Containers (CI).Item_W (K) > 0 and then Containers (CI).Item_X (K) /= 255 then
+                              Mark_Container_Item (Containers (CI), K);
+                           end if;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
             Set_Status (S, "Item taken", "Gegenstand genommen");
             Touch_Hud (S);
             return Interfaces.C.Extensions.bool (True);
@@ -578,7 +993,7 @@ package body Parity_Api is
             if not Found_Bp then
                return Interfaces.C.Extensions.bool (False);
             end if;
-            Get_Item_Box (Ctx, S.Gear.Backpack (Raw_Idx).Base_Id, IW, IH);
+            Backpack_Item_Box (Ctx, S, Raw_Idx, IW, IH);
             if IW > U16 (Containers (CI).Grid_W) or else IH > U16 (Containers (CI).Grid_H) then
                Set_Status (S, "No room in container", "Kein Platz im Behälter");
                Touch_Hud (S);
@@ -590,11 +1005,19 @@ package body Parity_Api is
                Touch_Hud (S);
                return Interfaces.C.Extensions.bool (False);
             end if;
-            Containers (CI).Items (Natural (Containers (CI).Item_Count)) := S.Gear.Backpack (Raw_Idx);
-            Containers (CI).Item_Count := Containers (CI).Item_Count + 1;
-            Containers (CI).Modified := True;
-            Remove_From_Backpack (S.Gear, Raw_Idx);
-            Rebuild_Container_Grid (Ctx, CI);
+            declare
+               New_Idx : constant Natural := Natural (Containers (CI).Item_Count);
+            begin
+               Containers (CI).Items (New_Idx) := S.Gear.Backpack (Raw_Idx);
+               Containers (CI).Item_X (New_Idx) := GX;
+               Containers (CI).Item_Y (New_Idx) := GY;
+               Containers (CI).Item_W (New_Idx) := U8 (IW);
+               Containers (CI).Item_H (New_Idx) := U8 (IH);
+               Containers (CI).Item_Count := Containers (CI).Item_Count + 1;
+               Containers (CI).Modified := True;
+               Mark_Container_Item (Containers (CI), New_Idx);
+               Remove_From_Backpack (S.Gear, Raw_Idx);
+            end;
             Set_Status (S, "Item stored", "Gegenstand verstaut");
             Touch_Hud (S);
             return Interfaces.C.Extensions.bool (True);
@@ -664,44 +1087,13 @@ package body Parity_Api is
             IR          : Item_Record;
             IR_Ok       : Boolean := False;
             Target_Slot : Equip_Slot;
-            Supported_Mask : constant U32 :=
-              Shift_Left (U32'(1), Natural (Equip_Slot'Last) + 1) - 1;
          begin
             if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Items_Count > 0 then
                Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (It.Base_Id), IR, IR_Ok);
             end if;
             if not IR_Ok then return Interfaces.C.Extensions.bool (False); end if;
-            if IR.Slots_Mask = 0 then
-               if IR.Item_Type = 0 or else IR.Item_Type = 1 then
-                  Target_Slot := Slot_Weapon;
-               elsif IR.Item_Type = 6 then
-                  Target_Slot := Slot_Shield;
-               elsif IR.Item_Type = 2 then
-                  Target_Slot := Slot_Chest3;
-               else
-                  Target_Slot := Slot_Chest1;
-               end if;
-            else
-               if (IR.Slots_Mask and Supported_Mask) = 0 then
-                  return Interfaces.C.Extensions.bool (False);
-               end if;
-               Target_Slot := Equip_Slot'First;
-               while (IR.Slots_Mask and Shift_Left (U32'(1), Natural (Target_Slot))) = 0 loop
-                  Target_Slot := Equip_Slot'Succ (Target_Slot);
-               end loop;
-               for Slot in Equip_Slot loop
-                  if (IR.Slots_Mask and Shift_Left (U32'(1), Natural (Slot))) /= 0
-                    and then (if S.Gear.Using_Alt_Set and then Slot = Slot_Weapon
-                              then not S.Gear.Alt_Weapon_Present
-                              elsif S.Gear.Using_Alt_Set and then Slot = Slot_Shield
-                              then not S.Gear.Alt_Shield_Present
-                              else not S.Gear.Equip_Present (Slot))
-                  then
-                     Target_Slot := Slot;
-                     exit;
-                  end if;
-               end loop;
-            end if;
+            Select_Equip_Slot (S, IR, Target_Slot, IR_Ok);
+            if not IR_Ok then return Interfaces.C.Extensions.bool (False); end if;
             declare
                Old_Pres : Boolean;
                Old_It : Item_Instance;
@@ -722,10 +1114,10 @@ package body Parity_Api is
 
                Remove_From_Backpack (S.Gear, Raw_Idx);
                if Old_Pres then
-                  Get_Item_Box (Ctx, Old_It.Base_Id, OW, OH);
+                  Item_Box_Resolved (Ctx, Old_It, OW, OH);
                   Add_To_Backpack (S.Gear, Old_It, OW, OH, Readd_Ok);
                   if not Readd_Ok then
-                     Get_Item_Box (Ctx, It.Base_Id, NW, NH);
+                     Item_Box_Resolved (Ctx, It, NW, NH);
                      Add_To_Backpack (S.Gear, It, NW, NH, Dummy);
                      Set_Status (S, "No space to swap item", "Kein Platz zum Tauschen");
                      Touch_Hud (S);
@@ -781,7 +1173,7 @@ package body Parity_Api is
             It   := S.Gear.Equip (Slot);
          end if;
          if not Pres then return Interfaces.C.Extensions.bool (False); end if;
-         Get_Item_Box (Ctx, It.Base_Id, IW, IH);
+         Item_Box_Resolved (Ctx, It, IW, IH);
          Add_To_Backpack (S.Gear, It, IW, IH, Added);
          if not Added then
             Set_Status (S, "Backpack full", "Rucksack voll");
@@ -884,7 +1276,7 @@ package body Parity_Api is
          if not Found then
             return Interfaces.C.Extensions.bool (False);
          end if;
-         Get_Item_Box (Ctx, S.Gear.Backpack (Raw_Idx).Base_Id, IW, IH);
+         Backpack_Item_Box (Ctx, S, Raw_Idx, IW, IH);
          Move_Backpack_Item (S.Gear, Bp_Idx, U16 (GX), U16 (GY), IW, IH, Moved);
          if Moved then
             Touch_Hud (S);

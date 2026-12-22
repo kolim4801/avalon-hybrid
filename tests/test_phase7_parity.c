@@ -16,7 +16,6 @@
 
 #define SOA_SLAB_BYTES (16u * 1024u * 1024u)
 #define SOA_STATIC_CAP (2u * 1024u * 1024u)
-#define SOA_SAVE_CAP (512u * 1024u)
 #define SOA_LEVEL_CAP (12u * 1024u * 1024u)
 
 #define CHECK(cond) do { \

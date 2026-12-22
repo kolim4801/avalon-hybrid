@@ -3,10 +3,25 @@
 #include "lvl_render.h"
 #include "platform_sdl.h"
 #include "../abi/soa_abi.h"
+#include "../abi/soa_core_api.h"
+#include <stdalign.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 enum { SOA_MAX_CNV_CHOICES = 6 };
+
+enum { SAVE_MAGIC = 0x31564153u, SAVE_MAGIC_V2 = 0x32564153u, VAULT_MAGIC = 0x314C5653u };
+
+static alignas(16) uint8_t g_legacy_seed[32768];
+static char g_legacy_seed_dir[256];
+static bool g_legacy_seed_known;
+static bool g_legacy_seed_present;
 
 static int32_t menu_ox(const SoaUiState *ui) {
     return ui->fb_w >= 800 ? (ui->fb_w - 800) / 2 : 0;
@@ -72,11 +87,14 @@ void soa_ui_post_action(uint32_t action) {
     SDL_PushEvent(&event);
 }
 
+static void refresh_slot_status(SoaUiState *ui);
+
 void soa_ui_set_panel(SoaUiState *ui, SoaPanelId panel) {
     if (ui->active_panel == panel) return;
     if (ui->active_panel == SOA_PANEL_CONTAINER) soa_core_close_container();
     if (ui->active_panel == SOA_PANEL_MERCHANT) soa_core_close_merchant();
     if (panel == SOA_PANEL_ESCAPE) {
+        refresh_slot_status(ui);
         if (!soa_core_is_paused()) {
             soa_core_set_paused(true);
             ui->escape_auto_paused = true;
@@ -107,16 +125,24 @@ static void display_row(SoaUiState *ui, int row, int step) {
             ui->disp_fullscreen = !ui->disp_fullscreen;
             ui->fs_dirty = true;
             break;
-        case 5: ui->disp_touch_bar = (uint8_t)((ui->disp_touch_bar + 3 + step) % 3); break;
-        case 6:
+        case 5:
             ui->disp_minimap = !ui->disp_minimap;
             ui->minimap_dirty = true;
             break;
-        case 7:
+        case 6:
             ui->disp_auto_pickup = !ui->disp_auto_pickup;
             ui->autopickup_dirty = true;
             break;
-        case 8: if (step > 0) soa_ui_set_panel(ui, SOA_PANEL_NONE); return;
+        case 7: ui->disp_touch_bar = (uint8_t)((ui->disp_touch_bar + 3 + step) % 3); break;
+        case 8: case 9: {
+            uint8_t *v = row == 8 ? &ui->disp_music_vol : &ui->disp_sfx_vol;
+            if (*v > 100) *v = 100;
+            if (step > 0) *v = (uint8_t)(*v >= 100 ? 0 : (*v + 10 > 100 ? 100 : *v + 10));
+            else if (step < 0) *v = (uint8_t)(*v == 0 ? 100 : (*v < 10 ? 0 : *v - 10));
+            break;
+        }
+        case 10: ui->disp_rumble = !ui->disp_rumble; break;
+        case 11: if (step > 0) soa_ui_set_panel(ui, SOA_PANEL_NONE); return;
         default: return;
     }
     ui->disp_dirty = true;
@@ -231,10 +257,6 @@ static int32_t parchment_wrapped(const SoaPakMapping *pak, uint8_t lang,
     return bottom ? bottom : parchment_fallback(text, x0, x1, y0, y1, fb, w, h);
 }
 
-static void soa_ui_get_path(const SoaUiState *ui, char *buf, size_t cap, const char *fname) {
-    snprintf(buf, cap, "%s/%s", ui->save_dir, fname);
-}
-
 static uint32_t fnv1a32_update(uint32_t h, const uint8_t *buf, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         h ^= (uint32_t)buf[i];
@@ -243,48 +265,273 @@ static uint32_t fnv1a32_update(uint32_t h, const uint8_t *buf, size_t n) {
     return h;
 }
 
-static bool write_verified_blob(const char *path, uint32_t magic, const void *ptr, uint32_t bytes) {
-    char tmp_path[304];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-    if (n < 0 || (size_t)n >= sizeof(tmp_path)) return false;
-    FILE *f = fopen(tmp_path, "wb");
-    if (!f) return false;
-    uint32_t fnv = fnv1a32_update(2166136261u, (const uint8_t *)ptr, (size_t)bytes);
-    uint32_t hdr[3] = { magic, bytes, fnv };
-    bool ok = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
-    if (fwrite(ptr, 1, bytes, f) != bytes) ok = false;
-    if (fflush(f) != 0) ok = false;
-    if (ferror(f)) ok = false;
-    if (fclose(f) != 0) ok = false;
-    if (ok && rename(tmp_path, path) != 0) ok = false;
-    if (!ok) (void)remove(tmp_path);
+static bool write_all_fd(int fd, const void *src, size_t len) {
+    const uint8_t *buf = src;
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        buf += (size_t)n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static int open_dir_locked(const char *dir, bool exclusive) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    unsigned attempts = 0;
+    for (;;) {
+        if (flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) return fd;
+        if (errno == EINTR) continue;
+        if (errno != EWOULDBLOCK && errno != EAGAIN) break;
+        if (++attempts >= 25) break;
+        struct timespec delay = { .tv_sec = 0, .tv_nsec = 4000000 };
+        while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
+    }
+    int lock_errno = errno;
+    (void)close(fd);
+    errno = lock_errno;
+    return -1;
+}
+
+static bool write_unique_synced_file(int dir_fd, const char *prefix, char *out_name, size_t out_cap,
+                                     const void *h_ptr, size_t h_len, const void *b1_ptr, size_t b1_len,
+                                     const void *b2_ptr, size_t b2_len) {
+    static uint32_t g_tmp_seq;
+    struct timespec ts = {0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    char name[64];
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+        uint32_t seq = ++g_tmp_seq + (uint32_t)ts.tv_sec + (uint32_t)ts.tv_nsec;
+        int n = snprintf(name, sizeof(name), ".%.24s.%lu.%u.tmp", prefix,
+                         (unsigned long)getpid(), seq);
+        if (n < 0 || (size_t)n >= sizeof(name) || (size_t)n >= out_cap) return false;
+        int fd = openat(dir_fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            return false;
+        }
+        bool ok = write_all_fd(fd, h_ptr, h_len) && write_all_fd(fd, b1_ptr, b1_len) &&
+                  (!b2_ptr || b2_len == 0 || write_all_fd(fd, b2_ptr, b2_len)) &&
+                  fsync(fd) == 0;
+        if (close(fd) != 0) ok = false;
+        if (!ok) {
+            (void)unlinkat(dir_fd, name, 0);
+            return false;
+        }
+        memcpy(out_name, name, (size_t)n + 1);
+        return true;
+    }
+    return false;
+}
+
+static bool write_verified_blob2_at_ex(int dir_fd, const char *base, uint32_t magic,
+                                       const void *b1, uint32_t len1, const void *b2, uint32_t len2,
+                                       bool *out_renamed) {
+    *out_renamed = false;
+    if (len1 > UINT32_MAX - len2 || (!b1 && len1) || (!b2 && len2)) return false;
+    uint32_t fnv = fnv1a32_update(2166136261u, b1, len1);
+    fnv = fnv1a32_update(fnv, b2, len2);
+    const uint32_t hdr[3] = {magic, len1 + len2, fnv};
+    char tmp_name[64];
+    if (!write_unique_synced_file(dir_fd, base, tmp_name, sizeof(tmp_name),
+                                  hdr, sizeof(hdr), b1, len1, b2, len2)) return false;
+    if (renameat(dir_fd, tmp_name, dir_fd, base) != 0) {
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        return false;
+    }
+    *out_renamed = true;
+    return fsync(dir_fd) == 0;
+}
+
+static bool read_all_fd_ex(int fd, uint8_t *dst, size_t want, bool *out_io_err) {
+    *out_io_err = false;
+    size_t off = 0;
+    while (off < want) {
+        ssize_t n = read(fd, dst + off, want - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            *out_io_err = true;
+            return false;
+        }
+        if (n == 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static bool read_all_fd(int fd, uint8_t *dst, size_t want) {
+    bool io_err;
+    return read_all_fd_ex(fd, dst, want, &io_err);
+}
+
+static bool read_verified_at(int dir_fd, const char *name, uint32_t magic, void *ptr, uint32_t bytes,
+                             bool *out_io_err) {
+    static alignas(16) uint8_t vault_staging[32768];
+    if (out_io_err) *out_io_err = false;
+    if (magic != VAULT_MAGIC || bytes == 0u || bytes > sizeof(vault_staging)) return false;
+    int fd = openat(dir_fd, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (out_io_err && errno != ENOENT && errno != ELOOP) *out_io_err = true;
+        return false;
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0) {
+        if (out_io_err) *out_io_err = true;
+        (void)close(fd);
+        return false;
+    }
+    if (!S_ISREG(sb.st_mode)) {
+        (void)close(fd);
+        return false;
+    }
+    uint32_t hdr[3];
+    uint8_t extra;
+    bool rd_err;
+    bool ok = read_all_fd_ex(fd, (uint8_t *)hdr, sizeof(hdr), &rd_err);
+    if (!ok && rd_err && out_io_err) *out_io_err = true;
+    if (ok) ok = hdr[0] == magic && hdr[1] == bytes &&
+                 (uint64_t)sb.st_size == sizeof(hdr) + (uint64_t)hdr[1];
+    if (ok) {
+        ok = read_all_fd_ex(fd, vault_staging, bytes, &rd_err);
+        if (!ok && rd_err && out_io_err) *out_io_err = true;
+    }
+    if (ok) {
+        ssize_t r;
+        do { r = read(fd, &extra, 1); } while (r < 0 && errno == EINTR);
+        if (r < 0 && out_io_err) *out_io_err = true;
+        ok = r == 0 && fnv1a32_update(2166136261u, vault_staging, bytes) == hdr[2];
+    }
+    if (close(fd) != 0) {
+        if (out_io_err) *out_io_err = true;
+        ok = false;
+    }
+    if (ok) ok = soa_core_validate_vault_buffer(vault_staging, bytes);
+    if (ok && ptr) memcpy(ptr, vault_staging, bytes);
     return ok;
 }
 
-static bool read_verified_blob(const char *path, uint32_t magic, void *ptr, uint32_t bytes,
-                               uint32_t legacy_bytes) {
-    static uint8_t staging[524288];
-    if (!ptr || bytes > sizeof(staging)) return false;
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
+static bool read_save_verified_at(int dir_fd, const char *name, void *save_dst, uint32_t save_bytes,
+                                  void *vault_dst, uint32_t vault_bytes, uint32_t legacy_bytes,
+                                  bool *out_has_vault, struct timespec *out_mtim) {
+    static alignas(16) uint8_t save_staging[SOA_SAVE_CAP];
+    static alignas(16) uint8_t vault_staging[32768];
+    *out_has_vault = false;
+    if (out_mtim) *out_mtim = (struct timespec){0};
+    if (save_bytes == 0u || save_bytes > sizeof(save_staging)) return false;
+    int flags = O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
+    int fd = dir_fd >= 0 ? openat(dir_fd, name, flags) : open(name, flags);
+    if (fd < 0) return false;
+    struct stat sb;
     uint32_t hdr[3];
-    bool ok = fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
-              hdr[0] == magic &&
-              (hdr[1] == bytes || (legacy_bytes > 0u && legacy_bytes <= bytes && hdr[1] == legacy_bytes)) &&
-              fread(staging, 1, hdr[1], f) == hdr[1] &&
-              fgetc(f) == EOF && !ferror(f) &&
-              fnv1a32_update(2166136261u, staging, hdr[1]) == hdr[2];
-    if (fclose(f) != 0) ok = false;
+    uint8_t extra;
+    bool ok = fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) &&
+              read_all_fd(fd, (uint8_t *)hdr, sizeof(hdr)) &&
+              (uint64_t)sb.st_size == sizeof(hdr) + (uint64_t)hdr[1];
+    bool bundled = ok && hdr[0] == SAVE_MAGIC_V2;
+    if (ok && bundled) {
+        ok = vault_bytes > 0u && vault_bytes <= sizeof(vault_staging) &&
+             (uint64_t)hdr[1] == (uint64_t)save_bytes + (uint64_t)vault_bytes &&
+             read_all_fd(fd, save_staging, save_bytes) && read_all_fd(fd, vault_staging, vault_bytes);
+    } else if (ok) {
+        ok = hdr[0] == SAVE_MAGIC &&
+             (hdr[1] == save_bytes || (legacy_bytes > 0u && legacy_bytes <= save_bytes && hdr[1] == legacy_bytes)) &&
+             read_all_fd(fd, save_staging, hdr[1]);
+    }
     if (ok) {
-        memcpy(ptr, staging, hdr[1]);
-        if (hdr[1] < bytes) memset((uint8_t *)ptr + hdr[1], 0, bytes - hdr[1]);
+        ssize_t r;
+        do { r = read(fd, &extra, 1); } while (r < 0 && errno == EINTR);
+        uint32_t fnv = fnv1a32_update(2166136261u, save_staging, bundled ? save_bytes : hdr[1]);
+        if (bundled) fnv = fnv1a32_update(fnv, vault_staging, vault_bytes);
+        ok = r == 0 && fnv == hdr[2];
+    }
+    if (close(fd) != 0) ok = false;
+    if (ok && !bundled && hdr[1] < save_bytes) memset(save_staging + hdr[1], 0, save_bytes - hdr[1]);
+    if (ok) ok = soa_core_validate_save_buffer(save_staging, save_bytes) &&
+                 (!bundled || soa_core_validate_vault_buffer(vault_staging, vault_bytes));
+    if (ok) {
+        if (save_dst) memcpy(save_dst, save_staging, save_bytes);
+        if (bundled && vault_dst) memcpy(vault_dst, vault_staging, vault_bytes);
+        *out_has_vault = bundled;
+        if (out_mtim) *out_mtim = sb.st_mtim;
     }
     return ok;
+}
+
+static const char vault_name[] = "avalon_vault.bin";
+static const char *const save_names[4] = {
+    "avalon_save.bin", "avalon_save_2.bin", "avalon_save_3.bin", "avalon_autosave.bin"
+};
+static bool load_vault_stage_locked(int dir_fd, uint8_t *dst, uint32_t bytes, bool *out_present,
+                                    bool *out_io_err) {
+    struct stat sb;
+    *out_present = false;
+    if (out_io_err) *out_io_err = false;
+    if (fstatat(dir_fd, vault_name, &sb, AT_SYMLINK_NOFOLLOW) < 0) {
+        if (errno == ENOENT) return true;
+        if (out_io_err) *out_io_err = true;
+        return false;
+    }
+    if (!S_ISREG(sb.st_mode) || bytes == 0u ||
+        !read_verified_at(dir_fd, vault_name, VAULT_MAGIC, dst, bytes, out_io_err))
+        return false;
+    *out_present = true;
+    return true;
+}
+
+static bool read_slot_with_vault_locked(int dir_fd, uint8_t slot, void *save_dst, uint32_t save_bytes,
+                                        void *vault_dst, uint32_t vault_bytes, bool *out_embedded,
+                                        bool *out_has_vault, bool *out_vault_ok, struct timespec *out_mtim) {
+    bool vault_io_err = false;
+    *out_has_vault = false;
+    *out_vault_ok = true;
+    bool save_ok = read_save_verified_at(dir_fd, save_names[slot], save_dst, save_bytes,
+                                         vault_dst, vault_bytes, soa_core_get_legacy_save_bytes(),
+                                         out_embedded, out_mtim);
+    if (save_ok && !*out_embedded) {
+        *out_vault_ok = load_vault_stage_locked(dir_fd, vault_dst, vault_bytes, out_has_vault, &vault_io_err);
+        if (!*out_vault_ok && vault_io_err) {
+            save_ok = false;
+            if (out_mtim) *out_mtim = (struct timespec){0};
+        } else if ((!*out_vault_ok || !*out_has_vault) && vault_dst != NULL) {
+            memset(vault_dst, 0, vault_bytes);
+            *out_has_vault = false;
+        }
+    }
+    return save_ok;
 }
 
 static void ui_set_notice(SoaUiState *ui, const char *text) {
     snprintf(ui->ui_notice, sizeof(ui->ui_notice), "%s", text);
     ui->ui_notice_ticks = 125;
+}
+
+static bool stage_legacy_vault(const SoaUiState *ui, uint8_t *stage, uint32_t vault_bytes,
+                               bool *out_present, bool *out_dir_err, bool *out_busy) {
+    *out_present = false;
+    *out_dir_err = false;
+    *out_busy = false;
+    int dir_fd = open_dir_locked(ui->save_dir, false);
+    if (dir_fd >= 0) {
+        bool io_err = false;
+        bool ok = vault_bytes <= 32768u && load_vault_stage_locked(dir_fd, stage, vault_bytes, out_present, &io_err);
+        if (!ok && io_err) *out_dir_err = true;
+        (void)close(dir_fd);
+        return ok;
+    }
+    if (errno == ENOENT) return true;
+    *out_dir_err = true;
+    *out_busy = errno == EWOULDBLOCK || errno == EAGAIN;
+    return false;
+}
+
+static void record_legacy_seed(const SoaUiState *ui, const uint8_t *stage, uint32_t vault_bytes,
+                               bool ok, bool present) {
+    g_legacy_seed_known = true;
+    g_legacy_seed_present = ok && present && vault_bytes > 0u && vault_bytes <= sizeof(g_legacy_seed);
+    snprintf(g_legacy_seed_dir, sizeof(g_legacy_seed_dir), "%s", ui->save_dir);
+    if (g_legacy_seed_present) memcpy(g_legacy_seed, stage, vault_bytes);
 }
 
 static void sync_appearance(const SoaUiState *ui) {
@@ -303,64 +550,204 @@ static void load_appearance(SoaUiState *ui) {
 }
 
 void soa_ui_init(SoaUiState *ui, const char *save_dir) {
+    g_legacy_seed_known = false;
+    g_legacy_seed_present = false;
+    g_legacy_seed_dir[0] = '\0';
     memset(ui, 0, sizeof(SoaUiState));
     ui->fb_w = 800;
     ui->fb_h = 600;
     ui->disp_auto_pickup = true;
+    ui->disp_music_vol = ui->disp_sfx_vol = 100;
+    ui->disp_rumble = true;
+    ui->save_slot = 0;
+    ui->load_slot = 0;
+    ui->load_slot_explicit = false;
+    ui->save_slot_unassigned = false;
+    ui->skip_next_autosave = false;
     ui->held_bp_idx = -1;
     ui->create_tp = 10;
     ui->preview_dir = 5;
     ui->char_col = 2;
     ui->char_row[1] = 2;
     sync_appearance(ui);
+    ui->vault_loaded = 0;
     snprintf(ui->save_dir, sizeof(ui->save_dir), "%s", save_dir ? save_dir : ".");
-    char path[300];
-    soa_ui_get_path(ui, path, sizeof(path), "avalon_vault.bin");
-    void *ptr; uint32_t bytes;
-    soa_core_get_vault_span(&ptr, &bytes);
-    if (read_verified_blob(path, 0x314C5653u, ptr, bytes, 0u)) {
+    ui->slot_last_screen = SOA_SCREEN_MAIN_MENU;
+    refresh_slot_status(ui);
+    static alignas(16) uint8_t stage[32768];
+    void *vault_ptr; uint32_t vault_bytes;
+    soa_core_get_vault_span(&vault_ptr, &vault_bytes);
+    bool present, dir_err, busy;
+    bool ok = stage_legacy_vault(ui, stage, vault_bytes, &present, &dir_err, &busy);
+    if (!dir_err) record_legacy_seed(ui, stage, vault_bytes, ok, present);
+    if (ok && present && vault_ptr && vault_bytes > 0u) {
+        memcpy(vault_ptr, stage, vault_bytes);
         ui->vault_loaded = 1;
+    } else if (!ok) {
+        ui_set_notice(ui, busy ? "Speicherort belegt / Save dir busy" :
+                                "Truhe beschädigt / Vault corrupt");
     }
 }
 
-bool soa_ui_save_vault(const SoaUiState *ui) {
-    char path[300];
-    soa_ui_get_path(ui, path, sizeof(path), "avalon_vault.bin");
-    void *ptr; uint32_t bytes;
-    soa_core_get_vault_span(&ptr, &bytes);
-    return write_verified_blob(path, 0x314C5653u, ptr, bytes);
-}
-
-bool soa_ui_save_game(SoaUiState *ui, uint8_t lang) {
-    soa_core_set_hero_appearance(ui->shirt_color, ui->pants_color, ui->hair_color,
-                                 ui->hair_style, ui->beard, ui->hero_name);
-    char path[300];
-    soa_ui_get_path(ui, path, sizeof(path), "avalon_save.bin");
+static bool probe_save_slot(const SoaUiState *ui, uint8_t slot, struct timespec *out_mtim) {
+    if (!ui || slot >= 4) return false;
     void *ptr; uint32_t bytes;
     soa_core_get_save_span(&ptr, &bytes);
-    bool paused_by_escape = ui->escape_auto_paused;
-    if (paused_by_escape) soa_core_set_paused(false);
-    bool ok = write_verified_blob(path, 0x31564153u, ptr, bytes);
-    if (paused_by_escape) soa_core_set_paused(true);
-    if (!ok) {
+    void *vault_ptr; uint32_t vault_bytes;
+    soa_core_get_vault_span(&vault_ptr, &vault_bytes);
+    if (!ptr || bytes == 0u || !vault_ptr || vault_bytes == 0u) return false;
+    int dir_fd = open_dir_locked(ui->save_dir, false);
+    if (dir_fd < 0) return false;
+    bool has_embedded, has_vault, vault_ok;
+    bool ok = read_slot_with_vault_locked(dir_fd, slot, NULL, bytes, NULL, vault_bytes,
+                                          &has_embedded, &has_vault, &vault_ok, out_mtim);
+    (void)close(dir_fd);
+    return ok;
+}
+
+bool soa_ui_slot_exists(const SoaUiState *ui, uint8_t slot) {
+    return probe_save_slot(ui, slot, NULL);
+}
+
+static bool save_slot_file_ex(SoaUiState *ui, uint8_t slot, bool clear_all_pause,
+                              bool pick_empty_unassigned, uint8_t *out_slot,
+                              bool *out_no_empty, bool *out_renamed) {
+    *out_renamed = false;
+    if (out_no_empty) *out_no_empty = false;
+    soa_core_set_hero_appearance(ui->shirt_color, ui->pants_color, ui->hair_color,
+                                 ui->hair_style, ui->beard, ui->hero_name);
+    SoaCoreState pst;
+    soa_core_get_state(&pst);
+    bool restore_pause = clear_all_pause ? (pst.paused != 0)
+                                         : (pst.paused != 0 && ui->escape_auto_paused);
+    if (restore_pause) soa_core_set_paused(false);
+    void *save_ptr, *vault_ptr;
+    uint32_t save_bytes, vault_bytes;
+    soa_core_get_save_span(&save_ptr, &save_bytes);
+    soa_core_get_vault_span(&vault_ptr, &vault_bytes);
+    bool save_ok = false;
+    bool valid = save_ptr && save_bytes && vault_ptr && vault_bytes &&
+                 soa_core_validate_save_buffer(save_ptr, save_bytes) &&
+                 soa_core_validate_vault_buffer(vault_ptr, vault_bytes);
+    if (valid) {
+        int dir_fd = open_dir_locked(ui->save_dir, true);
+        if (dir_fd >= 0) {
+            uint8_t target_slot = slot;
+            if (pick_empty_unassigned) {
+                target_slot = 3;
+                for (uint8_t s = 0; s < 3; ++s) {
+                    struct stat sb;
+                    if (fstatat(dir_fd, save_names[s], &sb, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT) {
+                        target_slot = s;
+                        break;
+                    }
+                }
+                if (target_slot == 3) {
+                    *out_no_empty = true;
+                    (void)close(dir_fd);
+                    if (restore_pause) soa_core_set_paused(true);
+                    return false;
+                }
+                *out_slot = target_slot;
+            }
+            save_ok = write_verified_blob2_at_ex(dir_fd, save_names[target_slot], SAVE_MAGIC_V2,
+                                                 save_ptr, save_bytes, vault_ptr, vault_bytes, out_renamed);
+            (void)close(dir_fd);
+        }
+    }
+    if (restore_pause) soa_core_set_paused(true);
+    return save_ok;
+}
+
+static bool save_slot_file(SoaUiState *ui, uint8_t slot, bool clear_all_pause,
+                           bool *out_renamed) {
+    return save_slot_file_ex(ui, slot, clear_all_pause, false, NULL, NULL, out_renamed);
+}
+
+static bool save_slot(SoaUiState *ui, uint8_t slot, uint8_t lang) {
+    bool renamed = false;
+    bool synced = save_slot_file(ui, slot, false, &renamed);
+    refresh_slot_status(ui);
+    if (renamed) {
+        ui->load_slot = slot;
+        ui->load_slot_explicit = true;
+        if (slot < 3) {
+            ui->save_slot = slot;
+            ui->save_slot_unassigned = false;
+        }
+    }
+    if (!renamed) {
         ui_set_notice(ui, lang ? "Speichern fehlgeschlagen" : "Save failed");
         return false;
     }
-    if (!soa_ui_save_vault(ui)) {
-        ui_set_notice(ui, lang ? "Spiel gespeichert / Truhe fehlgeschlagen" : "Game saved / Vault save failed");
+    if (!synced) {
+        ui_set_notice(ui, lang ? "Spiel gespeichert (Sync-Warnung)" : "Saved (Sync warning)");
         return false;
     }
     ui_set_notice(ui, lang ? "Spiel & Truhe gespeichert" : "Saved / Vault OK");
     return true;
 }
 
-bool soa_ui_load_game(SoaUiState *ui, uint8_t lang) {
-    char path[300];
-    soa_ui_get_path(ui, path, sizeof(path), "avalon_save.bin");
-    void *ptr; uint32_t bytes;
-    soa_core_get_save_span(&ptr, &bytes);
-    bool ok = read_verified_blob(path, 0x31564153u, ptr, bytes, soa_core_get_legacy_save_bytes());
-    if (ok) {
+static bool save_unassigned_atomic(SoaUiState *ui, uint8_t lang, bool open_escape_on_prompt) {
+    uint8_t chosen = 0;
+    bool no_empty = false, renamed = false;
+    bool synced = save_slot_file_ex(ui, 0, false, true, &chosen, &no_empty, &renamed);
+    refresh_slot_status(ui);
+    if (no_empty) {
+        ui_set_notice(ui, lang ? "Speicherplatz [1-3] wählen" : "Choose save slot [1-3]");
+        if (open_escape_on_prompt) soa_ui_set_panel(ui, SOA_PANEL_ESCAPE);
+        return false;
+    }
+    if (renamed && chosen < 3) {
+        ui->save_slot = chosen;
+        ui->save_slot_unassigned = false;
+        ui->load_slot = chosen;
+        ui->load_slot_explicit = true;
+    }
+    if (!renamed) ui_set_notice(ui, lang ? "Speichern fehlgeschlagen" : "Save failed");
+    else if (!synced) ui_set_notice(ui, lang ? "Spiel gespeichert (Sync-Warnung)" : "Saved (Sync warning)");
+    else ui_set_notice(ui, lang ? "Spiel & Truhe gespeichert" : "Saved / Vault OK");
+    return renamed && synced;
+}
+
+static bool load_slot(SoaUiState *ui, uint8_t slot, uint8_t lang) {
+    refresh_slot_status(ui);
+    /* Each save slot owns an atomic character+vault snapshot; legacy v1 saves optionally import avalon_vault.bin. */
+    static alignas(16) uint8_t next_save[SOA_SAVE_CAP];
+    static alignas(16) uint8_t next_vault[32768];
+    void *save_ptr, *vault_ptr;
+    uint32_t save_bytes, vault_bytes;
+    soa_core_get_save_span(&save_ptr, &save_bytes);
+    soa_core_get_vault_span(&vault_ptr, &vault_bytes);
+    if (!save_ptr || save_bytes == 0u || !vault_ptr || vault_bytes == 0u ||
+        save_bytes > sizeof(next_save) || vault_bytes > sizeof(next_vault)) {
+        ui_set_notice(ui, lang ? "Laden fehlgeschlagen" : "Load failed");
+        return false;
+    }
+    int dir_fd = open_dir_locked(ui->save_dir, false);
+    if (dir_fd < 0) {
+        ui_set_notice(ui, lang ? "Laden fehlgeschlagen" : "Load failed");
+        return false;
+    }
+    bool has_vault = false, has_embedded_vault = false;
+    bool vault_ok;
+    bool save_ok = read_slot_with_vault_locked(dir_fd, slot, next_save, save_bytes, next_vault,
+                                               vault_bytes, &has_embedded_vault, &has_vault, &vault_ok, NULL);
+    (void)close(dir_fd);
+    if (save_ok) {
+        memcpy(save_ptr, next_save, save_bytes);
+        memcpy(vault_ptr, next_vault, vault_bytes);
+        ui->vault_loaded = (has_embedded_vault || has_vault) ? 1 : 0;
+        ui->load_slot = slot;
+        ui->load_slot_explicit = true;
+        if (slot < 3) {
+            ui->save_slot = slot;
+            ui->save_slot_unassigned = false;
+        } else {
+            ui->save_slot = 0;
+            ui->save_slot_unassigned = true;
+        }
+        ui->skip_next_autosave = true;
         soa_core_post_load_refresh();
         soa_core_set_screen(SOA_SCREEN_IN_GAME);
         ui->cnv_focus = 0;
@@ -372,16 +759,53 @@ bool soa_ui_load_game(SoaUiState *ui, uint8_t lang) {
         ui->has_active_game = true;
         load_appearance(ui);
         memset(ui->stats_spent, 0, sizeof(ui->stats_spent));
-        ui_set_notice(ui, lang ? "Geladen" : "Loaded");
-    } else ui_set_notice(ui, lang ? "Laden fehlgeschlagen" : "Load failed");
-    return ok;
+        ui_set_notice(ui, vault_ok ? (lang ? "Geladen" : "Loaded") :
+                      (lang ? "Geladen (Alte Truhe beschädigt/leer)" : "Loaded (Legacy vault corrupt/empty)"));
+    } else {
+        ui_set_notice(ui, lang ? "Laden fehlgeschlagen" : "Load failed");
+    }
+    return save_ok;
 }
 
-static int click_row(int32_t my, int32_t y0, int32_t stride, int32_t count) {
+bool soa_ui_save_slot(SoaUiState *ui, uint8_t slot) {
+    if (!ui) return false;
+    SoaCoreState st; if (slot >= 3) return false;
+    soa_core_get_state(&st); return save_slot(ui, slot, st.lang);
+}
+bool soa_ui_auto_save(SoaUiState *ui) {
+    if (!ui) return false;
+    bool renamed = false;
+    bool synced = save_slot_file(ui, 3, true, &renamed);
+    refresh_slot_status(ui);
+    if (!renamed || !synced) {
+        SoaCoreState st;
+        soa_core_get_state(&st);
+        if (!renamed) ui_set_notice(ui, st.lang ? "Auto-Speichern fehlgeschlagen" : "Auto-save failed");
+        else ui_set_notice(ui, st.lang ? "Auto-Speichern (Sync-Warnung)" : "Auto-save (Sync warning)");
+    }
+    return synced;
+}
+bool soa_ui_load_slot(SoaUiState *ui, uint8_t slot) {
+    if (!ui) return false;
+    SoaCoreState st; if (slot >= 4) return false;
+    soa_core_get_state(&st); return load_slot(ui, slot, st.lang);
+}
+bool soa_ui_save_game(SoaUiState *ui, uint8_t lang) {
+    if (!ui) return false;
+    if (ui->save_slot_unassigned) return save_unassigned_atomic(ui, lang, true);
+    uint8_t slot = ui->save_slot < 3 ? ui->save_slot : 0;
+    return save_slot(ui, slot, lang);
+}
+static bool load_main_menu_slot(SoaUiState *ui, uint8_t lang);
+bool soa_ui_load_game(SoaUiState *ui, uint8_t lang) {
+    return ui ? load_main_menu_slot(ui, lang) : false;
+}
+
+static int click_row(int32_t my, int32_t y0, int32_t stride, int32_t row_h, int32_t count) {
     int64_t dy = (int64_t)my - y0;
-    if (dy < 0 || stride <= 0 || count <= 0) return -1;
+    if (dy < 0 || stride <= 0 || row_h <= 0 || row_h > stride || count <= 0) return -1;
     int64_t r = dy / stride;
-    return (r < count && (dy % stride) < (stride - 4)) ? (int)r : -1;
+    return (r < count && (dy % stride) < row_h) ? (int)r : -1;
 }
 
 static SoaPanelId panel_from_edge(uint32_t edge) {
@@ -500,15 +924,46 @@ static void create_name(SoaUiState *ui, int step) {
 }
 
 static void start_created_game(SoaUiState *ui, uint8_t lang) {
+    static alignas(16) uint8_t stage[32768];
+    void *vault_ptr; uint32_t vault_bytes;
+    soa_core_get_vault_span(&vault_ptr, &vault_bytes);
+    bool present, dir_err, busy;
+    bool ok = stage_legacy_vault(ui, stage, vault_bytes, &present, &dir_err, &busy);
     soa_core_set_hero_appearance(ui->shirt_color, ui->pants_color, ui->hair_color,
                                  ui->hair_style, ui->beard, ui->hero_name);
     sync_appearance(ui);
     soa_core_start_new_game(ui->sel_class, ui->sel_ruleset, ui->sel_diff, lang);
+    if (!dir_err) {
+        record_legacy_seed(ui, stage, vault_bytes, ok, present);
+        if (ok && present && vault_ptr && vault_bytes > 0u) {
+            memcpy(vault_ptr, stage, vault_bytes);
+            ui->vault_loaded = 1;
+        } else {
+            if (vault_ptr && vault_bytes > 0u) memset(vault_ptr, 0, vault_bytes);
+            ui->vault_loaded = 0;
+            if (!ok) ui_set_notice(ui, "Truhe beschädigt / Vault corrupt");
+        }
+    } else if (g_legacy_seed_known && g_legacy_seed_present &&
+               strcmp(g_legacy_seed_dir, ui->save_dir) == 0 && vault_ptr &&
+               vault_bytes > 0u && vault_bytes <= sizeof(g_legacy_seed)) {
+        memcpy(vault_ptr, g_legacy_seed, vault_bytes);
+        ui->vault_loaded = 1;
+    } else {
+        if (vault_ptr && vault_bytes > 0u) memset(vault_ptr, 0, vault_bytes);
+        ui->vault_loaded = 0;
+        ui_set_notice(ui, busy ? (lang ? "Neues Spiel (Speicherort belegt)" : "New game (save dir busy)") :
+                                 (lang ? "Neues Spiel ohne alten Tresor" : "New game (no legacy vault)"));
+    }
+
+    ui->load_slot_explicit = false;
+    ui->save_slot = 0;
+    ui->save_slot_unassigned = true;
     ui->cnv_focus = 0;
     ui->cnv_vis_count = 0;
     for (uint8_t r = 0; r < 8; ++r)
         for (uint8_t k = 0; k < ui->create_bonus[r]; ++k) soa_core_spend_tp(r);
     ui->has_active_game = true;
+    ui->skip_next_autosave = true;
     ui->char_name_editing = false;
     ui->escape_auto_paused = false;
     soa_ui_set_panel(ui, SOA_PANEL_NONE);
@@ -659,8 +1114,7 @@ static void activate_panel_row(SoaUiState *ui, const SoaCoreState *st, int row, 
     } else if (ui->active_panel == SOA_PANEL_VAULT) {
         bool changed = (row == 0 && soa_core_vault_deposit_first()) ||
                        (row == 1 && soa_core_vault_withdraw_last());
-        if (changed && !soa_ui_save_vault(ui))
-            ui_set_notice(ui, st->lang ? "Truhe speichern fehlgeschlagen" : "Vault save failed");
+        if (changed) ui_set_notice(ui, st->lang ? "Truhe aktualisiert (Speichern sichert)" : "Vault updated (Save to persist)");
     } else if (ui->active_panel == SOA_PANEL_GAMBLE) {
         if (row == 0) soa_core_gamble_once(&ui->last_gamble_base_id, &ui->last_gamble_rarity, &ui->last_gamble_tint);
     } else if (ui->active_panel == SOA_PANEL_MODS) {
@@ -670,6 +1124,9 @@ static void activate_panel_row(SoaUiState *ui, const SoaCoreState *st, int row, 
         if (mutates) {
             if (!ui->has_active_game) {
                 soa_core_start_new_game(0, 1, 0, st->lang);
+                ui->load_slot_explicit = false;
+                ui->save_slot = 0;
+                ui->save_slot_unassigned = true;
                 ui->has_active_game = true;
                 memset(ui->stats_spent, 0, sizeof(ui->stats_spent));
                 soa_core_get_state(&cur);
@@ -703,8 +1160,11 @@ static void activate_panel_row(SoaUiState *ui, const SoaCoreState *st, int row, 
         else if (row == 5) soa_core_trigger_campaign_action(10, 0);
     } else if (ui->active_panel == SOA_PANEL_ESCAPE) {
         if (row == 0) soa_ui_set_panel(ui, SOA_PANEL_NONE);
-        else if (row == 1) soa_ui_save_game(ui, st->lang);
-        else if (row == 2) soa_ui_load_game(ui, st->lang);
+        else if (row == 1) {
+            if (ui->save_slot_unassigned) (void)save_unassigned_atomic(ui, st->lang, false);
+            else soa_ui_save_slot(ui, ui->save_slot < 3 ? ui->save_slot : 0);
+        }
+        else if (row == 2) soa_ui_load_slot(ui, ui->load_slot < 4 ? ui->load_slot : 0);
         else if (row == 3) soa_ui_set_panel(ui, SOA_PANEL_DISPLAY);
         else if (row == 4) soa_core_set_lang(st->lang ? 0 : 1);
         else if (row == 5) {
@@ -733,7 +1193,50 @@ static void clamp_inv_focus(SoaUiState *ui) {
     else if (ui->inv_focus >= new_c) ui->inv_focus = (uint8_t)(new_c - 1);
 }
 
+static bool mtim_is_newer(struct timespec a, uint8_t sa, struct timespec b, uint8_t sb) {
+    if (a.tv_sec != b.tv_sec) return a.tv_sec > b.tv_sec;
+    if (a.tv_nsec != b.tv_nsec) return a.tv_nsec > b.tv_nsec;
+    if (sa == 3 || sb == 3) return sa == 3;
+    return sa > sb;
+}
+
+static void refresh_slot_status(SoaUiState *ui) {
+    uint8_t mask = 0, best = 4;
+    struct timespec best_mt = {0};
+    for (uint8_t s = 0; s < 4; ++s) {
+        struct timespec mt;
+        if (probe_save_slot(ui, s, &mt)) {
+            mask |= (uint8_t)(1u << s);
+            if (best == 4 || mtim_is_newer(mt, s, best_mt, best)) {
+                best = s;
+                best_mt = mt;
+            }
+        }
+    }
+    ui->slot_valid_mask = mask;
+    ui->slot_best_load = best < 4 ? best : (ui->load_slot < 4 ? ui->load_slot : 0);
+    ui->slots_probed = true;
+}
+
+static uint8_t cached_main_load_slot(const SoaUiState *ui) {
+    if (ui->load_slot_explicit) return ui->load_slot < 4 ? ui->load_slot : 0;
+    return ui->slot_best_load < 4 ? ui->slot_best_load : 0;
+}
+
+static bool load_main_menu_slot(SoaUiState *ui, uint8_t lang) {
+    if (!ui->load_slot_explicit && !ui->slots_probed)
+        refresh_slot_status(ui);
+    return load_slot(ui, cached_main_load_slot(ui), lang);
+}
+
 bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int32_t mx, int32_t my, const SoaCoreState *st, bool *out_want_quit) {
+    if (st->screen_mode == SOA_SCREEN_MAIN_MENU) {
+        if (!ui->slots_probed || ui->slot_last_screen != SOA_SCREEN_MAIN_MENU)
+            refresh_slot_status(ui);
+        ui->slot_last_screen = SOA_SCREEN_MAIN_MENU;
+    } else {
+        ui->slot_last_screen = st->screen_mode;
+    }
     if (st->screen_mode != SOA_SCREEN_IN_GAME) ui->cnv_focus = 0;
     uint32_t nav = ui->nav_edges;
     uint8_t typed_count = ui->typed_count;
@@ -757,10 +1260,11 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
     if (ui->active_panel == SOA_PANEL_DISPLAY) {
         if ((edge & SOA_IN_ESCAPE) || (nav & SOA_NAV_BACK)) soa_ui_set_panel(ui, SOA_PANEL_NONE);
         else {
-            ui->panel_focus = move_focus(ui->panel_focus, 9, nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN));
+            ui->panel_focus = move_focus(ui->panel_focus, 12, nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN));
             int h = hotkey_row(edge);
             if (h >= 0) display_row(ui, h, 1);
-            if (click && mx >= 40 && mx < vp_w - 40) display_row(ui, click_row(my, 136, 28, 9), 1);
+            int cr = (click && mx >= 40 && mx < vp_w - 40) ? click_row(my, 114, 26, 22, 12) : -1; /* 22px rows, 4px gap */
+            if (cr >= 0) display_row(ui, cr, 1);
             if (nav & (SOA_NAV_LEFT | SOA_NAV_RIGHT | SOA_NAV_CONFIRM))
                 display_row(ui, ui->panel_focus, (nav & SOA_NAV_LEFT) ? -1 : 1);
             if (!click && (edge & SOA_IN_CONFIRM) && !(nav & SOA_NAV_CONFIRM)) display_row(ui, ui->panel_focus, 1);
@@ -800,7 +1304,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             int count = ui->mods_page ? 8 : 6;
             ui->panel_focus = move_focus(ui->panel_focus, (uint32_t)count, nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN));
             int row = hotkey_row(edge);
-            if (click && mx >= 40 && mx < vp_w - 40) row = click_row(my, 140, 30, count);
+            if (click && mx >= 40 && mx < vp_w - 40) row = click_row(my, 140, 30, 24, count);
             else if (nav & SOA_NAV_CONFIRM) row = ui->panel_focus;
             else if (!click && (edge & SOA_IN_CONFIRM) && !(nav & SOA_NAV_CONFIRM)) row = ui->panel_focus;
             if (row >= 0 && row < count) activate_panel_row(ui, st, row, out_want_quit);
@@ -808,17 +1312,75 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
         return true;
     }
     if (st->screen_mode == SOA_SCREEN_MAIN_MENU) {
-        mx -= menu_ox(ui);
+        int32_t local_mx = mx - menu_ox(ui);
+        int ptr_row = (local_mx >= 106 && local_mx < 688 && my >= 41 && my < 457) ? (my - 41) / 52 : -1;
         int r = -1;
+        if (click && my >= 504 && my < 534) {
+            int32_t load_x_end = 700;
+            int32_t load_mid = 400;
+            if (ui->has_active_game) {
+                load_x_end = 390;
+                load_mid = 245;
+            }
+            if (local_mx >= 100 && local_mx < load_x_end) {
+                int step = (local_mx < load_mid) ? -1 : 1;
+                uint8_t cur = cached_main_load_slot(ui);
+                ui->load_slot = (uint8_t)((cur + 4 + step) % 4);
+                ui->load_slot_explicit = true;
+                return true;
+            }
+            if (ui->has_active_game && local_mx >= 410 && local_mx < 700) {
+                int step = (local_mx < 555) ? -1 : 1;
+                ui->save_slot = (uint8_t)((ui->save_slot + 3 + step) % 3);
+                ui->save_slot_unassigned = false;
+                return true;
+            }
+        }
+        if (click && (ptr_row == 1 || (ptr_row == 2 && ui->has_active_game)) &&
+            local_mx >= 590 && local_mx < 688 &&
+            my >= 41 + ptr_row * 52 + 14 && my < 41 + ptr_row * 52 + 38) {
+            int step = local_mx < 639 ? -1 : 1;
+            if (ptr_row == 1) {
+                uint8_t cur = cached_main_load_slot(ui);
+                ui->load_slot = (uint8_t)((cur + 4 + step) % 4);
+                ui->load_slot_explicit = true;
+            } else {
+                ui->save_slot = (uint8_t)((ui->save_slot + 3 + step) % 3);
+                ui->save_slot_unassigned = false;
+            }
+            return true;
+        }
         if (click && my >= 556 && my < 588) {
-            if (mx >= 200 && mx < 320) soa_core_set_lang(st->lang ? 0 : 1);
-            else if (mx >= 320 && mx < 470) soa_ui_set_panel(ui, SOA_PANEL_DISPLAY);
-            else if (mx >= 470 && mx <= 600) soa_ui_set_panel(ui, SOA_PANEL_MODS);
+            if (local_mx >= 200 && local_mx < 320) soa_core_set_lang(st->lang ? 0 : 1);
+            else if (local_mx >= 320 && local_mx < 470) soa_ui_set_panel(ui, SOA_PANEL_DISPLAY);
+            else if (local_mx >= 470 && local_mx <= 600) soa_ui_set_panel(ui, SOA_PANEL_MODS);
             return true;
         }
         if (nav & (SOA_NAV_UP | SOA_NAV_DOWN)) {
             ui->menu_focus = move_focus(ui->menu_focus, 8, nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN));
             ui->menu_keyboard_focus = true;
+        }
+        int step = nav_step(nav, SOA_NAV_LEFT, SOA_NAV_RIGHT);
+        if (step && ui->menu_focus == 1) {
+            uint8_t cur = cached_main_load_slot(ui);
+            ui->load_slot = (uint8_t)((cur % 4 + 4 + step) % 4);
+            ui->load_slot_explicit = true;
+        } else if (step && ui->menu_focus == 2 && ui->has_active_game) {
+            ui->save_slot = (uint8_t)((ui->save_slot % 3 + 3 + step) % 3);
+            ui->save_slot_unassigned = false;
+        }
+        if (rclick && ptr_row >= 0) {
+            if (ptr_row == 1) {
+                uint8_t cur = cached_main_load_slot(ui);
+                ui->load_slot = (uint8_t)((cur + 1) % 4);
+                ui->load_slot_explicit = true;
+                return true;
+            }
+            if (ptr_row == 2 && ui->has_active_game) {
+                ui->save_slot = (uint8_t)((ui->save_slot + 1) % 3);
+                ui->save_slot_unassigned = false;
+                return true;
+            }
         }
         if (nav & SOA_NAV_X) { soa_ui_set_panel(ui, SOA_PANEL_DISPLAY); return true; }
         if ((nav & SOA_NAV_Y) || (edge & SOA_IN_CHOICE_4)) { soa_core_set_lang(st->lang ? 0 : 1); return true; }
@@ -828,7 +1390,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
         }
         if ((edge & SOA_IN_ESCAPE)) { if (out_want_quit) *out_want_quit = true; return true; }
         if (nav & SOA_NAV_BACK) { if (ui->has_active_game) soa_core_set_screen(SOA_SCREEN_IN_GAME); return true; }
-        if (click && mx >= 106 && mx < 688 && my >= 41 && my < 457) r = (my - 41) / 52;
+        if (click && ptr_row >= 0) r = ptr_row;
         else if (nav & (SOA_NAV_CONFIRM | SOA_NAV_START)) r = ui->menu_focus;
         else if (!click && (edge & SOA_IN_CONFIRM)) r = ui->menu_keyboard_focus ? ui->menu_focus : 0;
         else if (!click && (edge & SOA_IN_CHOICE_1)) r = 0;
@@ -836,13 +1398,17 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
         if (r == 0) {
             reset_creation_tp(ui); ui->char_col = 0; ui->char_row[0] = 0; ui->char_row[1] = 2; ui->char_row[2] = 0;
             ui->preview_dir = 5; sync_appearance(ui); soa_core_set_screen(SOA_SCREEN_CHAR_CREATE);
-        } else if (r == 1) soa_ui_load_game(ui, st->lang);
-        else if (r == 2) { if (ui->has_active_game) soa_ui_save_game(ui, st->lang); else ui_set_notice(ui, st->lang ? "Kein aktives Spiel" : "No active game"); }
+        } else if (r == 1) load_main_menu_slot(ui, st->lang);
+        else if (r == 2) {
+            if (!ui->has_active_game) ui_set_notice(ui, st->lang ? "Kein aktives Spiel" : "No active game");
+            else if (ui->save_slot_unassigned) (void)save_unassigned_atomic(ui, st->lang, false);
+            else soa_ui_save_slot(ui, ui->save_slot < 3 ? ui->save_slot : 0);
+        }
         else if (r == 3) soa_ui_set_panel(ui, SOA_PANEL_DISPLAY);
         else if (r == 4) soa_ui_set_panel(ui, SOA_PANEL_HISTORY);
         else if (r == 5) soa_ui_set_panel(ui, SOA_PANEL_CREDITS);
         else if (r == 6) { if (out_want_quit) *out_want_quit = true; }
-        else if (r == 7) { if (ui->has_active_game) soa_core_set_screen(SOA_SCREEN_IN_GAME); else soa_ui_load_game(ui, st->lang); }
+        else if (r == 7) { if (ui->has_active_game) soa_core_set_screen(SOA_SCREEN_IN_GAME); else { ui->load_slot_explicit = false; load_main_menu_slot(ui, st->lang); } }
         return true;
     }
     if (st->screen_mode == SOA_SCREEN_CHAR_CREATE) {
@@ -914,7 +1480,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             else if (edge & SOA_IN_CHOICE_2) row = 1;
             else if (edge & SOA_IN_CHOICE_3) row = 2;
             else if (edge & SOA_IN_CHOICE_4) row = 3;
-            else if (click && mx >= 100 + pan_x && mx < 620 + pan_x) row = click_row(my, 140, 30, 4);
+            else if (click && mx >= 100 + pan_x && mx < 620 + pan_x) row = click_row(my, 138, 30, 26, 4);
             if (row >= 0) soa_core_buy_merchant_item((uint8_t)row);
             return true;
         }
@@ -1140,6 +1706,28 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                         ui->active_panel == SOA_PANEL_ESCAPE ? 7 : 0;
             if (count) {
                 ui->panel_focus = move_focus(ui->panel_focus, (uint32_t)count, nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN));
+                if (ui->active_panel == SOA_PANEL_ESCAPE && (ui->panel_focus == 1 || ui->panel_focus == 2)) {
+                    int step = nav_step(nav, SOA_NAV_LEFT, SOA_NAV_RIGHT);
+                    if (step && ui->panel_focus == 1) {
+                        ui->save_slot = (uint8_t)((ui->save_slot % 3 + 3 + step) % 3);
+                        ui->save_slot_unassigned = false;
+                    }
+                    else if (step && ui->panel_focus == 2) {
+                        ui->load_slot = (uint8_t)((ui->load_slot % 4 + 4 + step) % 4);
+                        ui->load_slot_explicit = true;
+                    }
+                }
+                if (ui->active_panel == SOA_PANEL_ESCAPE && rclick && mx >= 40 && mx < vp_w - 40) {
+                    int rrow = click_row(my, 140, 30, 24, count);
+                    if (rrow == 1) {
+                        ui->save_slot = (uint8_t)((ui->save_slot + 1) % 3);
+                        ui->save_slot_unassigned = false;
+                    }
+                    else if (rrow == 2) {
+                        ui->load_slot = (uint8_t)((ui->load_slot + 1) % 4);
+                        ui->load_slot_explicit = true;
+                    }
+                }
                 if (nav & SOA_NAV_CONFIRM) { activate_panel_row(ui, st, ui->panel_focus, out_want_quit); return true; }
             }
             int row = -1;
@@ -1152,7 +1740,19 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             else if (!click && (edge & SOA_IN_SKILL_3)) row = 6;
             else if (!click && (edge & SOA_IN_SKILL_4)) row = 7;
             else if (click && mx >= 40 && mx < vp_w - 40) {
-                row = click_row(my, 140, 30, count);
+                row = click_row(my, 140, 30, 24, count);
+                if (ui->active_panel == SOA_PANEL_ESCAPE && (row == 1 || row == 2) && mx >= vp_w - 116) {
+                    int step = mx < vp_w - 78 ? -1 : 1;
+                    if (row == 1) {
+                        ui->save_slot = (uint8_t)((ui->save_slot + 3 + step) % 3);
+                        ui->save_slot_unassigned = false;
+                    }
+                    else {
+                        ui->load_slot = (uint8_t)((ui->load_slot + 4 + step) % 4);
+                        ui->load_slot_explicit = true;
+                    }
+                    return true;
+                }
             } else if (!click && (edge & SOA_IN_CONFIRM) && !(nav & SOA_NAV_CONFIRM)) row = ui->panel_focus;
 
             if (row >= 0 && row < count) activate_panel_row(ui, st, row, out_want_quit);
@@ -1408,6 +2008,39 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
                                      0, r * 52, 582, 52, ox + 106, y,
                                      fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h, false, 0xF81F);
             }
+        }
+        static const char *const slot_tags[4] = {"1", "2", "3", "Auto"};
+        uint8_t ls = cached_main_load_slot(ui);
+        uint8_t ss = ui->save_slot < 3 ? ui->save_slot : 0;
+        char slot_line[64];
+        for (int i = 0; i < (ui->has_active_game ? 2 : 1); ++i) {
+            int32_t x = ox + 590, y = 41 + (i + 1) * 52 + 14;
+            bool hover = ui_hover(ui, x, y, 98, 24);
+            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, y, 98, 24, hover ? 0xE6D3u : 0x5A26u, 0xFEA0u);
+            snprintf(slot_line, sizeof(slot_line), "[< %s >]", i && ui->save_slot_unassigned ? "?" : slot_tags[i ? ss : ls]);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, x, x + 98, y + 6, slot_line, 0xFFFF, fb_rgb565, fb_w, fb_h, x, y, x + 98, y + 24);
+        }
+        for (int i = 0; i < (ui->has_active_game ? 2 : 1); ++i) {
+            int32_t x, width;
+            uint8_t slot;
+            const char *label;
+            if (i == 0) {
+                x = ox + 100;
+                width = 600;
+                if (ui->has_active_game) width = 290;
+                slot = ls;
+                label = de ? "Laden" : "Load";
+            } else {
+                x = ox + 410;
+                width = 290;
+                slot = ss;
+                label = de ? "Speichern" : "Save";
+            }
+            bool hover = ui_hover(ui, x, 504, width, 30);
+            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, 504, width, 30, hover ? 0x8C6Bu : 0x4184u, 0xFEA0u);
+            bool unassigned = i != 0 && ui->save_slot_unassigned;
+            snprintf(slot_line, sizeof(slot_line), "<  %s [%s]%s  >", label, unassigned ? "?" : slot_tags[slot], !unassigned && (ui->slot_valid_mask & (1u << slot)) != 0 ? "*" : "");
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, x, x + width, 512, slot_line, 0xFFFF, fb_rgb565, fb_w, fb_h, x, 504, x + width, 534);
         }
         soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 200, ox + 600, 564,
                                   de ? "L: DE/EN    F10: Anzeige    M: Mods" : "L: DE/EN    F10: Display    M: Mods", 0xFFFF,

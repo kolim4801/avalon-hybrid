@@ -75,6 +75,13 @@ typedef struct SoaUiState {
     int32_t cam_x, cam_y;
     bool has_cam_override;
     uint8_t disp_visual, disp_aspect, disp_touch_bar;
+    uint8_t disp_music_vol, disp_sfx_vol, save_slot, load_slot;
+    bool load_slot_explicit, skip_next_autosave;
+    bool save_slot_unassigned;
+    uint8_t slot_valid_mask, slot_best_load;
+    bool slots_probed;
+    uint8_t slot_last_screen;
+    bool disp_rumble;
     bool disp_borders_43, disp_stretch, disp_fullscreen, disp_minimap, disp_auto_pickup;
     bool disp_dirty, fs_dirty, minimap_dirty, autopickup_dirty;
     bool border_active;
@@ -114,7 +121,10 @@ void soa_ui_post_action(uint32_t action);
 void soa_ui_set_panel(SoaUiState *ui, SoaPanelId panel);
 bool soa_ui_save_game(SoaUiState *ui, uint8_t lang);
 bool soa_ui_load_game(SoaUiState *ui, uint8_t lang);
-bool soa_ui_save_vault(const SoaUiState *ui);
+bool soa_ui_slot_exists(const SoaUiState *ui, uint8_t slot);
+bool soa_ui_save_slot(SoaUiState *ui, uint8_t slot);
+bool soa_ui_load_slot(SoaUiState *ui, uint8_t slot);
+bool soa_ui_auto_save(SoaUiState *ui);
 bool soa_ui_handle_input(SoaUiState *ui, uint32_t new_edge_mask, bool mouse_clicked, int32_t mx, int32_t my, const SoaCoreState *st, bool *out_want_quit);
 void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, const SoaEntitySnap *entities, uint32_t entity_count, void *scratch_mem, size_t scratch_bytes, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h);
 

@@ -18,6 +18,7 @@
 #include "ui_borders.h"
 #include <SDL2/SDL.h>
 #include <sys/mman.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,7 +37,6 @@ static SoaAudioStream g_audio;
 
 #define SOA_SLAB_BYTES (16u * 1024u * 1024u)
 #define SOA_STATIC_CAP (2u * 1024u * 1024u)
-#define SOA_SAVE_CAP (512u * 1024u)
 #define SOA_LEVEL_CAP (12u * 1024u * 1024u)
 #define TICK_NS 40000000ULL
 
@@ -95,6 +95,9 @@ static void sync_ui_display(SoaUiState *ui, const SoaDisplayConfig *disp,
     ui->disp_touch_bar = disp->touch_overlay;
     ui->disp_minimap = disp->show_minimap;
     ui->disp_auto_pickup = disp->auto_pickup;
+    ui->disp_music_vol = disp->music_vol;
+    ui->disp_sfx_vol = disp->sfx_vol;
+    ui->disp_rumble = disp->rumble;
 }
 
 /* All aspect/filter textures belong to the platform's renderer. Prepare them
@@ -183,6 +186,9 @@ static void sync_display_changes(SoaUiState *ui, SoaSdlPlatform *sdl,
         disp->touch_overlay = ui->disp_touch_bar;
         disp->show_minimap = ui->disp_minimap;
         disp->auto_pickup = ui->disp_auto_pickup;
+        disp->music_vol = ui->disp_music_vol;
+        disp->sfx_vol = ui->disp_sfx_vol;
+        disp->rumble = ui->disp_rumble;
         ui->disp_dirty = ui->fs_dirty = ui->minimap_dirty = ui->autopickup_dirty = false;
         changed = true;
     }
@@ -203,6 +209,8 @@ static void sync_display_changes(SoaUiState *ui, SoaSdlPlatform *sdl,
     }
     *fb_w = new_w;
     sync_ui_display(ui, disp, *fb_w, fb_h, false);
+    if (previous.music_vol != disp->music_vol || previous.sfx_vol != disp->sfx_vol)
+        soa_audio_set_volumes(&g_audio, disp->music_vol, disp->sfx_vol);
     if (old_pickup != disp->auto_pickup) soa_core_set_auto_pickup(disp->auto_pickup);
     (void)soa_display_cfg_save(save_dir, disp);
 }
@@ -649,11 +657,15 @@ int main(int argc, char **argv)
     } else if (!headless && !soa_audio_stream_attach_pak(&g_audio, &pak)) {
         fprintf(stderr, "[avalon] audio playback backend unavailable; audio disabled\n");
     }
+    soa_audio_set_volumes(&g_audio, sdl.disp.music_vol, sdl.disp.sfx_vol);
     SoaGpuRle gpu;
     memset(&gpu, 0, sizeof(gpu));
     bool gpu_ok = false;
     if (use_gpu) {
         gpu_ok = soa_gpu_rle_init(&gpu, &pak, fb_w, fb_h, "build/shaders/pox_rle.vert.spv", "build/shaders/pox_rle.frag.spv");
+    }
+    if ((!headless && !dump_ppm) || getenv("SOA_RENDER_THREADS") != NULL) {
+        soa_lvl_render_pool_init(0);
     }
 
     uint32_t sword_id = soa_pak_find_asset_by_name(&pak, "artlib/resources/engine/layeredimages/humanmalelayers/bastardsword.pox");
@@ -708,7 +720,9 @@ int main(int argc, char **argv)
         float cam_fy = (float)st.player_y - (float)cam_h / 2.0f;
         cam_fx = clamp_camera(cam_fx, (int32_t)st.map_width * 64 - cam_w);
         cam_fy = clamp_camera(cam_fy, (int32_t)st.map_height * 32 - cam_h);
-        uint32_t last_map_idx = st.cur_map_idx;
+        uint32_t last_map_idx = st.cur_map_idx, last_lvl_idx = st.lvl_asset_id;
+        uint32_t last_map_id = UINT32_MAX, last_lvl_id = SOA_INVALID_ASSET_ID;
+        bool pending_autosave = false; uint32_t autosave_retry_ms = 0u;
         struct timespec last_ts;
         (void)clock_gettime(CLOCK_MONOTONIC, &last_ts);
         SoaFloatingText fx_ring[32];
@@ -794,6 +808,25 @@ int main(int argc, char **argv)
             int32_t game_my = input.mouse_y;
             uint32_t ui_edges = in_border ? (input.pressed_edge_mask & ~(SOA_IN_MOUSE_L | SOA_IN_MOUSE_R))
                                           : input.pressed_edge_mask;
+            bool can_qh_pre = st.screen_mode == SOA_SCREEN_IN_GAME && !st.paused &&
+                ui.active_panel == SOA_PANEL_NONE && !st.cnv_active &&
+                soa_core_is_merchant_open() == 0 && soa_core_is_container_open() == 0;
+            if (!can_qh_pre) {
+                sdl.quick_heal_key_edge = false;
+                if (sdl.quick_heal_pad_edge) {
+                    sdl.quick_heal_pad_edge = false;
+                    sdl.ui_nav_edges |= SOA_NAV_Y;
+                    if (sdl.lb_pending_nav && sdl.lb_chord_qh_only) {
+                        sdl.lb_chord_used = false;
+                        sdl.lb_chord_qh_only = false;
+                    }
+                }
+                if (sdl.lb_suppressed_by_qh) {
+                    sdl.lb_suppressed_by_qh = false;
+                    sdl.ui_nav_edges |= SOA_NAV_LB;
+                    sdl.pad_cursor_active = false;
+                }
+            }
             ui.nav_edges = sdl.ui_nav_edges;
             ui.typed_count = sdl.typed_count <= sizeof(ui.typed_chars) ? sdl.typed_count : (uint8_t)sizeof(ui.typed_chars);
             if (ui.typed_count) memcpy(ui.typed_chars, sdl.typed_chars, ui.typed_count);
@@ -813,6 +846,60 @@ int main(int argc, char **argv)
                 (input.mouse_x < border_w || input.mouse_x >= border_w + game_w);
             /* UI actions may have moved, loaded, paused or changed screens. */
             soa_core_get_state(&st);
+            bool can_qh_post = st.screen_mode == SOA_SCREEN_IN_GAME && !st.paused &&
+                ui.active_panel == SOA_PANEL_NONE && !st.cnv_active &&
+                soa_core_is_merchant_open() == 0 && soa_core_is_container_open() == 0;
+            if (can_qh_pre && can_qh_post) {
+                if (sdl.quick_heal_key_edge || sdl.quick_heal_pad_edge) {
+                    if (sdl.quick_heal_pad_edge) {
+                        sdl.lb_chord_qh_only = false;
+                    }
+                    if (soa_core_quick_heal()) {
+                        ctx.world_idle_can_sleep = false;
+                        soa_core_get_state(&st);
+                    }
+                    sdl.quick_heal_key_edge = false;
+                    sdl.quick_heal_pad_edge = false;
+                }
+            } else if (can_qh_pre && !can_qh_post) {
+                sdl.quick_heal_key_edge = false;
+                if (sdl.quick_heal_pad_edge || sdl.lb_suppressed_by_qh) {
+                    uint32_t late_nav = 0u;
+                    if (sdl.quick_heal_pad_edge) {
+                        sdl.quick_heal_pad_edge = false;
+                        late_nav |= SOA_NAV_Y;
+                        if (sdl.lb_pending_nav && sdl.lb_chord_qh_only) {
+                            sdl.lb_chord_used = false;
+                            sdl.lb_chord_qh_only = false;
+                        }
+                    }
+                    if (sdl.lb_suppressed_by_qh) {
+                        sdl.lb_suppressed_by_qh = false;
+                        late_nav |= SOA_NAV_LB;
+                        sdl.pad_cursor_active = false;
+                    }
+                    ui.nav_edges = late_nav;
+                    ui.typed_count = 0;
+                    ui_consumed |= soa_ui_handle_input(&ui, 0u, false, game_mx, game_my, &st, &want_quit);
+                    if (want_quit) break;
+                    sync_display_changes(&ui, &sdl, &kms, &disp, &display_textures, save_dir, &fb_w, fb_h);
+                    border_w = ui.border_active ? SOA_43_BORDER_W : 0;
+                    game_w = ui.border_active ? SOA_43_GAME_W : fb_w;
+                    vp_w = game_w >= 800 ? game_w - 117 : game_w;
+                    cam_w = game_w >= 800 ? game_w - 97 : game_w;
+                    game_mx = input.mouse_x - border_w;
+                    in_border = ui.border_active &&
+                        (input.mouse_x < border_w || input.mouse_x >= border_w + game_w);
+                    soa_core_get_state(&st);
+                }
+            }
+            bool loaded_or_new = ui.skip_next_autosave;
+            if (ui.skip_next_autosave) {
+                last_map_id = st.screen_mode == SOA_SCREEN_IN_GAME ? st.cur_map_idx : UINT32_MAX;
+                last_lvl_id = st.screen_mode == SOA_SCREEN_IN_GAME ? st.lvl_asset_id : SOA_INVALID_ASSET_ID;
+                pending_autosave = false; autosave_retry_ms = 0u;
+                ui.skip_next_autosave = false;
+            }
             soa_sdl_set_text_input(&sdl, st.screen_mode == SOA_SCREEN_CHAR_CREATE && ui.char_name_editing);
             if (st.cur_map_idx != last_map_idx) {
                 pending_edges = 0u;
@@ -898,6 +985,9 @@ int main(int argc, char **argv)
                 ui_consumed || border_interacted || ui.touch_stick_latched || sdl.ui_nav_edges != 0u || (input.buttons_mask & SOA_IN_MOUSE_L) != 0u;
             if (active) accum_ns += idle ? TICK_NS : dt_ns;
             unsigned ticks = 0;
+            uint16_t r_low = 0, r_high = 0;
+            uint8_t r_ms = 0;
+            if (st.cur_map_idx != last_map_idx || st.lvl_asset_id != last_lvl_idx || loaded_or_new) accum_ns = 0;
             while (accum_ns >= TICK_NS && ticks < 4u) {
                 soa_core_get_state(&prev_st);
                 prev_ecnt = soa_core_get_entities_with_ids(prev_ent_buf, prev_ent_ids, 128u);
@@ -917,11 +1007,6 @@ int main(int argc, char **argv)
                 }
                 soa_core_tick(&ctx, &core_in);
                 soa_core_get_state(&st);
-                if (st.cur_map_idx != last_map_idx) {
-                    pending_edges = 0u;
-                    click_head = click_count = 0u;
-                    break;
-                }
                 core_in.pressed_edge_mask = 0u;
                 accum_ns -= TICK_NS;
                 ++ticks;
@@ -948,23 +1033,88 @@ int main(int argc, char **argv)
                             .flash_rgb565 = fx[i].kind == 2u ? 0xF800u : 0xFFFFu };
                         flash_next = (flash_next + 1u) % 16u;
                     }
+                    static const uint16_t rumble_low[] = {9000, 18000, 24000, 4000, 3000};
+                    static const uint16_t rumble_high[] = {5000, 16000, 12000, 7000, 5000};
+                    static const uint8_t rumble_ms[] = {45, 80, 110, 50, 35};
+                    if (fx[i].kind < 5u) {
+                        uint8_t k = fx[i].kind;
+                        if (rumble_low[k] > r_low) r_low = rumble_low[k];
+                        if (rumble_high[k] > r_high) r_high = rumble_high[k];
+                        if (rumble_ms[k] > r_ms) r_ms = rumble_ms[k];
+                    }
                     if (fx[i].kind == 1u) shake_until_ms = now_ms + 90u;
                 }
+                if (st.cur_map_idx != last_map_idx || st.lvl_asset_id != last_lvl_idx) {
+                    pending_edges = 0u;
+                    click_head = click_count = 0u;
+                    break;
+                }
             }
+            if (r_ms > 0u) soa_sdl_rumble(&sdl, r_low, r_high, r_ms);
             uint32_t afr = (uint32_t)((dt_ns * 48ULL) / 1000000ULL);
             if (afr < 256u) afr = 256u;
             if (afr > 4096u) afr = 4096u;
             soa_audio_tick(&g_audio, &pak, afr);
             soa_core_get_state(&st);
+            if (!ui.has_active_game) {
+                last_map_id = UINT32_MAX;
+                last_lvl_id = SOA_INVALID_ASSET_ID;
+                pending_autosave = false;
+                autosave_retry_ms = 0u;
+            } else if (st.screen_mode != SOA_SCREEN_IN_GAME) {
+                autosave_retry_ms = 0u;
+            } else if (last_map_id == UINT32_MAX || loaded_or_new) {
+                last_map_id = st.cur_map_idx;
+                last_lvl_id = st.lvl_asset_id;
+                pending_autosave = false;
+                autosave_retry_ms = 0u;
+            } else {
+                if (st.cur_map_idx != last_map_id || st.lvl_asset_id != last_lvl_id) {
+                    last_map_id = st.cur_map_idx;
+                    last_lvl_id = st.lvl_asset_id;
+                    pending_autosave = st.hp > 0;
+                    autosave_retry_ms = 0u;
+                }
+                if (st.hp <= 0) {
+                    pending_autosave = false;
+                    autosave_retry_ms = 0u;
+                } else if (pending_autosave &&
+                    (autosave_retry_ms == 0u || (int32_t)(now_ms - autosave_retry_ms) >= 0)) {
+                    bool was_retry = autosave_retry_ms != 0u;
+                    if (soa_ui_auto_save(&ui)) {
+                        pending_autosave = false;
+                        autosave_retry_ms = 0u;
+                        if (was_retry) {
+                            if (strcmp(ui.ui_notice, "Auto-save failed") == 0 ||
+                                strcmp(ui.ui_notice, "Auto-Speichern fehlgeschlagen") == 0 ||
+                                strcmp(ui.ui_notice, "Auto-save (Sync warning)") == 0 ||
+                                strcmp(ui.ui_notice, "Auto-Speichern (Sync-Warnung)") == 0) {
+                                ui.ui_notice[0] = '\0';
+                                ui.ui_notice_ticks = 0;
+                            }
+                            soa_sdl_set_toast(&sdl, st.lang ? "Auto-gespeichert" : "Auto-saved", 1500u);
+                        }
+                    } else {
+                        soa_sdl_set_toast(&sdl, st.lang ? "Auto-Speichern fehlgeschlagen" : "Auto-save failed", 2000u);
+                        sdl.needs_redraw = true;
+                        autosave_retry_ms = now_ms + 2000u;
+                    }
+                }
+            }
             ecnt = soa_core_get_entities_with_ids(ent_buf, ent_ids, 128u);
-            bool map_changed = st.cur_map_idx != last_map_idx;
-            if (ui.touch_cam_recenter || move_requested || map_changed || st.player_x != prev_st.player_x || st.player_y != prev_st.player_y) {
+            bool map_changed = st.cur_map_idx != last_map_idx || st.lvl_asset_id != last_lvl_idx;
+            int64_t hdx = (int64_t)st.player_x - prev_st.player_x, hdy = (int64_t)st.player_y - prev_st.player_y;
+            bool jump = hdx > 320 || hdx < -320 || hdy > 320 || hdy < -320;
+            bool reset_snap = map_changed || loaded_or_new || st.cur_map_idx != prev_st.cur_map_idx ||
+                st.lvl_asset_id != prev_st.lvl_asset_id ||
+                (st.screen_mode == SOA_SCREEN_IN_GAME && prev_st.screen_mode != SOA_SCREEN_IN_GAME);
+            if (ui.touch_cam_recenter || move_requested || reset_snap || st.player_x != prev_st.player_x || st.player_y != prev_st.player_y) {
                 pan_off_x = 0;
                 pan_off_y = 0;
                 scout_rem_x = 0;
                 scout_rem_y = 0;
                 ui.touch_cam_recenter = false;
-                if (move_requested || map_changed) {
+                if (move_requested || reset_snap) {
                     ui.touch_scout_mode = false;
                 }
             } else if (ui.touch_stick_active && ui.touch_scout_mode &&
@@ -1000,29 +1150,40 @@ int main(int argc, char **argv)
             if (pan_off_y < min_y) { pan_off_y = min_y; scout_rem_y = 0; }
             if (pan_off_y > max_y) { pan_off_y = max_y; scout_rem_y = 0; }
             sdl.touch.pending_pan_dx = sdl.touch.pending_pan_dy = 0;
-            float target_x = clamp_camera((float)st.player_x - (float)cam_w / 2.0f + (float)pan_off_x,
-                                          (int32_t)st.map_width * 64 - cam_w);
-            float target_y = clamp_camera((float)st.player_y - (float)cam_h / 2.0f + (float)pan_off_y,
-                                          (int32_t)st.map_height * 32 - cam_h);
-            if (map_changed) {
-                cam_fx = target_x;
-                cam_fy = target_y;
+            if (reset_snap || jump) {
                 last_map_idx = st.cur_map_idx;
-                fade_start_ms = now_ms;
-                fading = true;
-                shake_until_ms = 0;
-                memset(fx_ring, 0, sizeof(fx_ring));
-                memset(flashes, 0, sizeof(flashes));
+                last_lvl_idx = st.lvl_asset_id;
                 prev_st = st;
                 prev_ecnt = ecnt;
                 memcpy(prev_ent_buf, ent_buf, (size_t)ecnt * sizeof(*ent_buf));
                 memcpy(prev_ent_ids, ent_ids, (size_t)ecnt * sizeof(*ent_ids));
                 accum_ns = 0;
+            }
+            if (map_changed || loaded_or_new) {
+                fade_start_ms = now_ms;
+                fading = true;
+                shake_until_ms = 0;
+                memset(fx_ring, 0, sizeof(fx_ring));
+                memset(flashes, 0, sizeof(flashes));
                 pending_edges = 0u;
                 click_head = click_count = 0u;
             }
-            float alpha_cam = dt_s * 12.0f;
-            if (alpha_cam > 1.0f) alpha_cam = 1.0f;
+            float interp_alpha = (float)accum_ns / 40000000.0f;
+            if (interp_alpha < 0.0f) interp_alpha = 0.0f;
+            if (interp_alpha > 1.0f) interp_alpha = 1.0f;
+            interpolating = st.player_x != prev_st.player_x || st.player_y != prev_st.player_y ||
+                ecnt != prev_ecnt || memcmp(ent_buf, prev_ent_buf, (size_t)ecnt * sizeof(*ent_buf)) != 0 ||
+                memcmp(ent_ids, prev_ent_ids, (size_t)ecnt * sizeof(*ent_ids)) != 0;
+            float render_alpha = (interpolating && !st.paused && !reset_snap && !jump) ? interp_alpha : 1.0f;
+            bool hero_interp = (render_alpha < 1.0f) && hdx > -64 && hdx < 64 && hdy > -64 && hdy < 64;
+            float hero_x = hero_interp ? ((float)prev_st.player_x + (float)hdx * render_alpha) : (float)st.player_x;
+            float hero_y = hero_interp ? ((float)prev_st.player_y + (float)hdy * render_alpha) : (float)st.player_y;
+            float target_x = clamp_camera(hero_x - (float)cam_w / 2.0f + (float)pan_off_x,
+                                          (int32_t)st.map_width * 64 - cam_w);
+            float target_y = clamp_camera(hero_y - (float)cam_h / 2.0f + (float)pan_off_y,
+                                          (int32_t)st.map_height * 32 - cam_h);
+            if (reset_snap || jump) { cam_fx = target_x; cam_fy = target_y; }
+            float alpha_cam = 1.0f - expf(-14.0f * fminf(fmaxf(dt_s, 0.0f), 0.1f));
             cam_fx += (target_x - cam_fx) * alpha_cam;
             cam_fy += (target_y - cam_fy) * alpha_cam;
             float cam_dx = target_x - cam_fx, cam_dy = target_y - cam_fy;
@@ -1030,9 +1191,6 @@ int main(int argc, char **argv)
             if (!camera_settling) { cam_fx = target_x; cam_fy = target_y; }
             cam_fx = clamp_camera(cam_fx, (int32_t)st.map_width * 64 - cam_w);
             cam_fy = clamp_camera(cam_fy, (int32_t)st.map_height * 32 - cam_h);
-            interpolating = st.player_x != prev_st.player_x || st.player_y != prev_st.player_y ||
-                ecnt != prev_ecnt || memcmp(ent_buf, prev_ent_buf, (size_t)ecnt * sizeof(*ent_buf)) != 0 ||
-                memcmp(ent_ids, prev_ent_ids, (size_t)ecnt * sizeof(*ent_ids)) != 0;
             bool effects_were_active = fx_active || fading;
             fx_active = false;
             for (uint32_t i = 0; i < 32u; ++i) {
@@ -1049,22 +1207,20 @@ int main(int argc, char **argv)
             bool shaking = shake_until_ms != 0u && (int32_t)(shake_until_ms - now_ms) > 0;
             int32_t shake_x = shaking ? ((now_ms / 16u) % 2u == 0u ? 1 : -1) : 0;
             int32_t shake_y = shaking ? ((now_ms / 24u) % 2u == 0u ? 1 : -1) : 0;
-            ui.cam_x = (int32_t)clamp_camera(cam_fx + (float)shake_x, (int32_t)st.map_width * 64 - cam_w);
-            ui.cam_y = (int32_t)clamp_camera(cam_fy + (float)shake_y, (int32_t)st.map_height * 32 - cam_h);
-            float interp_alpha = (float)accum_ns / 40000000.0f;
-            if (interp_alpha > 1.0f) interp_alpha = 1.0f;
-            if (interp_alpha < 0.0f) interp_alpha = 0.0f;
+            ui.cam_x = (int32_t)lroundf(clamp_camera(cam_fx + (float)shake_x, (int32_t)st.map_width * 64 - cam_w));
+            ui.cam_y = (int32_t)lroundf(clamp_camera(cam_fy + (float)shake_y, (int32_t)st.map_height * 32 - cam_h));
             view = (SoaRenderView){
                 .cam_x = ui.cam_x, .cam_y = ui.cam_y, .has_cam_override = true,
-                .interp_alpha = (interpolating && !st.paused && !map_changed) ?
-                    interp_alpha : 1.0f,
+                .interp_alpha = render_alpha,
                 .prev_entities = prev_ent_buf, .prev_entity_count = prev_ecnt,
                 .entity_ids = ent_ids, .entity_id_count = ecnt,
                 .prev_entity_ids = prev_ent_ids, .prev_entity_id_count = prev_ecnt,
                 .prev_player_x = prev_st.player_x, .prev_player_y = prev_st.player_y,
                 .hover_world_x = ui.cam_x + game_mx,
                 .hover_world_y = ui.cam_y + game_my,
+                .input_source = (uint8_t)sdl.input_source, .pad_cursor_active = sdl.pad_cursor_active,
                 .show_hover = can_steer && in_world, .show_loot_labels = sdl.alt_held || ui.touch_loot_labels,
+                .show_interact_prompt = can_steer && !sdl.lt_held,
                 .show_minimap = disp.show_minimap, .now_ms = now_ms,
                 .click_world_x = ui.last_click_wx, .click_world_y = ui.last_click_wy,
                 .click_ms = ui.last_click_ms, .fx_items = fx_ring, .fx_count = 32u,
@@ -1105,6 +1261,7 @@ int main(int argc, char **argv)
     soa_sdl_shutdown(&sdl);
     soa_kms_shutdown(&kms);
     soa_final();
+    soa_lvl_render_pool_shutdown();
     soa_pak_close(&pak);
     munmap(slab, SOA_SLAB_BYTES);
     return ret;

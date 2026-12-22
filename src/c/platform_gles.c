@@ -56,7 +56,7 @@ struct SoaGlesContext {
     SDL_GLContext gl_ctx;
     GLuint prog;
     GLuint vbo;
-    GLuint tex;
+    GLuint tex[2];
     GLuint toast_tex;
     GLint u_dst;
     GLint u_src;
@@ -64,8 +64,9 @@ struct SoaGlesContext {
     GLint u_crt;
     int log_w;
     int log_h;
-    int tex_w;
-    int tex_h;
+    uint8_t tex_idx;
+    bool single_tex;
+    int tex_w[2], tex_h[2];
     int toast_tw;
     int toast_th;
     bool linear;
@@ -178,6 +179,53 @@ static void apply_tex_params(bool linear) {
     g_gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
     g_gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     g_gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+static bool upload_fb_slot(SoaGlesContext *ctx, uint8_t idx, const uint16_t *fb_rgb565, int fb_w, int fb_h) {
+    GLuint cur_tex = ctx->tex[idx];
+    int *cur_tw = &ctx->tex_w[idx];
+    int *cur_th = &ctx->tex_h[idx];
+    bool recreate = !cur_tex || fb_w != *cur_tw || fb_h != *cur_th;
+    if (!cur_tex) {
+        g_gl.glGenTextures(1, &cur_tex);
+        if (!cur_tex || g_gl.glGetError() != GL_NO_ERROR) {
+            if (cur_tex && g_gl.glDeleteTextures) g_gl.glDeleteTextures(1, &cur_tex);
+            while (g_gl.glGetError() != GL_NO_ERROR) {}
+            return false;
+        }
+        ctx->tex[idx] = cur_tex;
+    }
+    g_gl.glBindTexture(GL_TEXTURE_2D, cur_tex);
+    g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+    if (recreate) apply_tex_params(ctx->linear);
+    if (g_gl.glGetError() != GL_NO_ERROR) {
+        if (recreate) *cur_tw = *cur_th = 0;
+        return false;
+    }
+    if (recreate) {
+        g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, fb_w, fb_h, 0,
+                          GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fb_rgb565);
+        if (g_gl.glGetError() != GL_NO_ERROR) {
+            *cur_tw = *cur_th = 0;
+            return false;
+        }
+        *cur_tw = fb_w;
+        *cur_th = fb_h;
+        return true;
+    }
+    g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fb_w, fb_h,
+                         GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fb_rgb565);
+    if (g_gl.glGetError() != GL_NO_ERROR) {
+        *cur_tw = *cur_th = 0;
+        apply_tex_params(ctx->linear);
+        if (g_gl.glGetError() != GL_NO_ERROR) return false;
+        g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, fb_w, fb_h, 0,
+                          GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fb_rgb565);
+        if (g_gl.glGetError() != GL_NO_ERROR) return false;
+        *cur_tw = fb_w;
+        *cur_th = fb_h;
+    }
+    return true;
 }
 
 SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
@@ -318,8 +366,8 @@ void soa_gles_shutdown(SoaGlesContext *ctx) {
     }
     if (ctx->gl_ctx) {
         if (g_gl.glDeleteTextures) {
-            if (ctx->tex) {
-                g_gl.glDeleteTextures(1, &ctx->tex);
+            for (int i = 0; i < 2; ++i) {
+                if (ctx->tex[i]) g_gl.glDeleteTextures(1, &ctx->tex[i]);
             }
             if (ctx->toast_tex) {
                 g_gl.glDeleteTextures(1, &ctx->toast_tex);
@@ -348,9 +396,13 @@ void soa_gles_set_visual(SoaGlesContext *ctx, int log_w, int log_h,
     ctx->integer_scale = integer_scale;
     ctx->stretch = stretch;
     ctx->crt = crt;
-    if (filter_changed && ctx->tex) {
-        g_gl.glBindTexture(GL_TEXTURE_2D, ctx->tex);
-        apply_tex_params(ctx->linear);
+    if (filter_changed) {
+        for (int i = 0; i < 2; ++i) {
+            if (ctx->tex[i]) {
+                g_gl.glBindTexture(GL_TEXTURE_2D, ctx->tex[i]);
+                apply_tex_params(ctx->linear);
+            }
+        }
     }
 }
 
@@ -488,38 +540,27 @@ bool soa_gles_present(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w, 
                          ctx->integer_scale, ctx->stretch, &vx, &vy, &vw, &vh);
 
     g_gl.glActiveTexture(GL_TEXTURE0);
-    g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-    if (g_gl.glGetError() != GL_NO_ERROR) return false;
-    if (!ctx->tex || fb_w != ctx->tex_w || fb_h != ctx->tex_h) {
-        if (!ctx->tex) {
-            g_gl.glGenTextures(1, &ctx->tex);
-        }
-        g_gl.glBindTexture(GL_TEXTURE_2D, ctx->tex);
-        apply_tex_params(ctx->linear);
-        if (!ctx->tex || g_gl.glGetError() != GL_NO_ERROR) {
-            ctx->tex_w = ctx->tex_h = 0;
-            return false;
-        }
-        g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, fb_w, fb_h, 0,
-                          GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fb_rgb565);
-        if (g_gl.glGetError() != GL_NO_ERROR) {
-            ctx->tex_w = ctx->tex_h = 0;
-            return false;
-        }
-        ctx->tex_w = fb_w;
-        ctx->tex_h = fb_h;
+    uint8_t prev_idx = ctx->tex_idx;
+    if (ctx->single_tex && ctx->tex[prev_idx] &&
+        ctx->tex_w[prev_idx] == fb_w && ctx->tex_h[prev_idx] == fb_h) {
+        if (!upload_fb_slot(ctx, prev_idx, fb_rgb565, fb_w, fb_h)) return false;
     } else {
-        g_gl.glBindTexture(GL_TEXTURE_2D, ctx->tex);
-        g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fb_w, fb_h,
-                             GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fb_rgb565);
-        if (g_gl.glGetError() != GL_NO_ERROR) {
-            ctx->tex_w = ctx->tex_h = 0;
-            apply_tex_params(ctx->linear);
-            g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, fb_w, fb_h, 0,
-                              GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fb_rgb565);
-            if (g_gl.glGetError() != GL_NO_ERROR) return false;
-            ctx->tex_w = fb_w;
-            ctx->tex_h = fb_h;
+        ctx->single_tex = false;
+        uint8_t next_idx = prev_idx ^ 1u;
+        if (upload_fb_slot(ctx, next_idx, fb_rgb565, fb_w, fb_h)) {
+            ctx->tex_idx = next_idx;
+        } else if (ctx->tex[prev_idx]) {
+            if (ctx->tex[next_idx] && g_gl.glDeleteTextures) {
+                g_gl.glDeleteTextures(1, &ctx->tex[next_idx]);
+                ctx->tex[next_idx] = 0;
+                ctx->tex_w[next_idx] = ctx->tex_h[next_idx] = 0;
+            }
+            while (g_gl.glGetError() != GL_NO_ERROR) {}
+            if (!upload_fb_slot(ctx, prev_idx, fb_rgb565, fb_w, fb_h)) return false;
+            ctx->tex_idx = prev_idx;
+            ctx->single_tex = true;
+        } else {
+            return false;
         }
     }
 
@@ -569,49 +610,62 @@ bool soa_gles_present(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w, 
         g_gl.glDisable(GL_SCISSOR_TEST);
     }
 
+    if (g_gl.glGetError() != GL_NO_ERROR) return false;
+
     if (toast_rgba && toast_tex_w > 0 && toast_tex_h > 0 && toast_draw_w > 0 &&
         ctx->log_w > 0 && ctx->log_h > 0) {
-        if (g_gl.glGetError() != GL_NO_ERROR) return false;
-        g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        if (!ctx->toast_tex || toast_tex_w != ctx->toast_tw || toast_tex_h != ctx->toast_th) {
-            if (!ctx->toast_tex) {
-                g_gl.glGenTextures(1, &ctx->toast_tex);
-            }
-            g_gl.glBindTexture(GL_TEXTURE_2D, ctx->toast_tex);
+        bool recreate_toast = !ctx->toast_tex || toast_tex_w != ctx->toast_tw || toast_tex_h != ctx->toast_th;
+        if (!ctx->toast_tex) {
+            g_gl.glGenTextures(1, &ctx->toast_tex);
+            if (!ctx->toast_tex) return false;
+        }
+        g_gl.glBindTexture(GL_TEXTURE_2D, ctx->toast_tex);
+        if (recreate_toast) {
             apply_tex_params(false);
-            if (!ctx->toast_tex || g_gl.glGetError() != GL_NO_ERROR) {
+            g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            if (g_gl.glGetError() != GL_NO_ERROR) {
+                g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
                 ctx->toast_tw = ctx->toast_th = 0;
                 return false;
             }
             g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, toast_tex_w, toast_tex_h, 0,
                               GL_RGBA, GL_UNSIGNED_BYTE, toast_rgba);
-            if (g_gl.glGetError() != GL_NO_ERROR) {
+            GLenum err = g_gl.glGetError();
+            g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+            if (err != GL_NO_ERROR) {
                 ctx->toast_tw = ctx->toast_th = 0;
                 return false;
             }
             ctx->toast_tw = toast_tex_w;
             ctx->toast_th = toast_tex_h;
-        } else {
-            g_gl.glBindTexture(GL_TEXTURE_2D, ctx->toast_tex);
-            if (toast_dirty) {
-                g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, toast_tex_w, toast_tex_h,
-                                     GL_RGBA, GL_UNSIGNED_BYTE, toast_rgba);
-                if (g_gl.glGetError() != GL_NO_ERROR) {
-                    ctx->toast_tw = ctx->toast_th = 0;
-                    apply_tex_params(false);
-                    g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, toast_tex_w, toast_tex_h, 0,
-                                      GL_RGBA, GL_UNSIGNED_BYTE, toast_rgba);
-                    if (g_gl.glGetError() != GL_NO_ERROR) return false;
-                    ctx->toast_tw = toast_tex_w;
-                    ctx->toast_th = toast_tex_h;
-                }
+        } else if (toast_dirty) {
+            g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            if (g_gl.glGetError() != GL_NO_ERROR) {
+                g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+                return false;
             }
-        }
-        if (g_gl.glGetError() != GL_NO_ERROR) {
-            ctx->toast_tw = ctx->toast_th = 0;
+            g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, toast_tex_w, toast_tex_h,
+                                 GL_RGBA, GL_UNSIGNED_BYTE, toast_rgba);
+            if (g_gl.glGetError() != GL_NO_ERROR) {
+                ctx->toast_tw = ctx->toast_th = 0;
+                apply_tex_params(false);
+                if (g_gl.glGetError() != GL_NO_ERROR) {
+                    g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+                    return false;
+                }
+                g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, toast_tex_w, toast_tex_h, 0,
+                                  GL_RGBA, GL_UNSIGNED_BYTE, toast_rgba);
+                if (g_gl.glGetError() != GL_NO_ERROR) {
+                    g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+                    return false;
+                }
+                ctx->toast_tw = toast_tex_w;
+                ctx->toast_th = toast_tex_h;
+            }
+            g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+        } else if (g_gl.glGetError() != GL_NO_ERROR) {
             return false;
         }
-        g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
 
         float dx = -1.0f + 2.0f * (float)toast_x / (float)ctx->log_w;
         float dy = 1.0f - 2.0f * ((float)toast_y + (float)toast_tex_h) / (float)ctx->log_h;

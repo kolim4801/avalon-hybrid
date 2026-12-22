@@ -10,6 +10,17 @@ static uint32_t clamp_idx(uint32_t idx, uint32_t count) {
     return idx < count ? idx : count - 1u;
 }
 
+static const char *charm_display_name(uint32_t charm_id, uint16_t inv_h, bool de) {
+    if (charm_id >= 1u && charm_id <= 12u) {
+        return charm_id <= 4u ? (de ? "Siegelring (1x1)" : "Signet (1x1)") :
+               (charm_id <= 8u ? (de ? "Reliquie (1x2)" : "Relic (1x2)") :
+                                 (de ? "Kriegsstandarte (1x3)" : "War-Standard (1x3)"));
+    }
+    return inv_h <= 1u ? (de ? "Siegelring (1x1)" : "Signet (1x1)") :
+           (inv_h == 2u ? (de ? "Reliquie (1x2)" : "Relic (1x2)") :
+                          (de ? "Kriegsstandarte (1x3)" : "War-Standard (1x3)"));
+}
+
 static void blit_bmp_alpha(
     const SoaPakMapping *pak, const char *path, int32_t x, int32_t y,
     uint8_t alpha, uint16_t ckey, uint16_t *fb,
@@ -252,6 +263,27 @@ static void ptxt(uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t y, const
     soa_sdl_draw_utf8(fb, w, h, x, y, s, fg, bg);
 }
 
+static void ptxt_fit(uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t y, int32_t max_w, const char *s, uint16_t fg, uint16_t bg) {
+    char clipped[96];
+    size_t n = 0;
+    int32_t glyphs = 0;
+    while (*s && (glyphs + 1) * 8 <= max_w) {
+        unsigned char c = (unsigned char)*s;
+        if ((c & 0xC0u) == 0x80u) { ++s; continue; }
+        size_t csz = c < 0x80u ? 1u : (c & 0xE0u) == 0xC0u ? 2u :
+                     (c & 0xF0u) == 0xE0u ? 3u : (c & 0xF8u) == 0xF0u ? 4u : 0u;
+        if (!csz) { ++s; continue; }
+        size_t i = 1;
+        while (i < csz && s[i] && ((unsigned char)s[i] & 0xC0u) == 0x80u) ++i;
+        if (i != csz) { ++s; continue; }
+        if (n + csz >= sizeof(clipped)) break;
+        memcpy(clipped + n, s, csz);
+        n += csz; s += csz; ++glyphs;
+    }
+    clipped[n] = '\0';
+    soa_sdl_draw_utf8(fb, w, h, x, y, clipped, fg, bg);
+}
+
 static void draw_parchment_panel(const SoaPakMapping *pak, const SoaCoreState *st, uint16_t *fb, int32_t fb_w, int32_t fb_h, int32_t vp_w, int32_t vp_h, const char *title_en, const char *title_de) {
     (void)pak;
     soa_draw_box_border_rgb565(fb, fb_w, fb_h, 24, 24, vp_w - 48, vp_h - 48, 0xDED4u, 0x4184u);
@@ -447,6 +479,8 @@ void soa_ui_render_panel_overlay(
             uint32_t bp_c = soa_core_get_backpack_items(bp, 120);
             uint32_t gr_c = soa_core_get_ground_items(gr, 6);
             const SoaItemSnap *hover_snap = NULL;
+            bool hover_is_equipped = false;
+            uint8_t hover_zone = 0, hover_idx = 0;
             const int32_t bx0 = pan_x + 21, by0 = 57, bx1 = pan_x + 237, by1 = 421;
 
             for (uint32_t i = 0; i < 17u; ++i) if (eq[i].flags & 1u) {
@@ -454,7 +488,8 @@ void soa_ui_render_panel_overlay(
                 blit_pox_id_centered(pak, eq[i].inv_pox_asset_id, sx, sy, eq[i].tint_rgb565, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
                 int64_t dx = (int64_t)ui->mouse_x - sx, dy = (int64_t)ui->mouse_y - sy;
                 if (ui->held_bp_idx < 0 && dx >= -20 && dx <= 20 && dy >= -22 && dy <= 22) {
-                    hover_snap = &eq[i];
+                    hover_snap = &eq[i]; hover_zone = 1; hover_idx = (uint8_t)i;
+                    hover_is_equipped = true;
                 }
             }
             for (uint32_t i = 0; i < bp_c; ++i) {
@@ -462,18 +497,19 @@ void soa_ui_render_panel_overlay(
                 int32_t bx = bx0 + (int32_t)bp[i].slot_or_x * 18, by = by0 + (int32_t)bp[i].grid_y * 26;
                 int32_t bw = (int32_t)(bp[i].inv_w ? bp[i].inv_w : 1u) * 18, bh = (int32_t)(bp[i].inv_h ? bp[i].inv_h : 1u) * 26;
                 blit_inv_pox_grid(pak, bp[i].inv_pox_asset_id, bx, by, bw, bh, bp[i].tint_rgb565, fb_rgb565, fb_w, fb_h, bx0, by0, bx1, by1);
-                if (ui->held_bp_idx < 0 && ui->mouse_x >= bx && ui->mouse_x < bx + bw && ui->mouse_y >= by && ui->mouse_y < by + bh) hover_snap = &bp[i];
+                if (ui->held_bp_idx < 0 && ui->mouse_x >= bx && ui->mouse_x < bx + bw && ui->mouse_y >= by && ui->mouse_y < by + bh) { hover_snap = &bp[i]; hover_zone = 0; hover_idx = (uint8_t)i; hover_is_equipped = false; }
             }
             if (gr_c > 0) {
                 uint32_t gi = clamp_idx(ui->ground_scroll_idx, gr_c);
                 blit_inv_pox_grid(pak, gr[gi].inv_pox_asset_id, pan_x + 276, 390, 64, 26, gr[gi].tint_rgb565,
                                   fb_rgb565, fb_w, fb_h, pan_x + 276, 390, pan_x + 340, 416);
-                if (ui->held_bp_idx < 0 && ui->mouse_x >= pan_x + 276 && ui->mouse_x < pan_x + 340 && ui->mouse_y >= 390 && ui->mouse_y < 416) hover_snap = &gr[gi];
+                if (ui->held_bp_idx < 0 && ui->mouse_x >= pan_x + 276 && ui->mouse_x < pan_x + 340 && ui->mouse_y >= 390 && ui->mouse_y < 416) { hover_snap = &gr[gi]; hover_zone = 2; hover_idx = (uint8_t)gi; hover_is_equipped = false; }
             }
             if ((ui->input_source == 1 || ui->panel_keyboard_focus) && ui->held_bp_idx < 0) {
                 if (ui->inv_zone == 0 && bp_c) {
                     uint32_t i = ui->inv_focus < bp_c ? ui->inv_focus : bp_c - 1;
-                    hover_snap = &bp[i];
+                    hover_snap = &bp[i]; hover_zone = 0; hover_idx = (uint8_t)i;
+                    hover_is_equipped = false;
                     focus_outline(fb_rgb565, fb_w, fb_h, bx0 + bp[i].slot_or_x * 18, by0 + bp[i].grid_y * 26,
                                   (bp[i].inv_w ? bp[i].inv_w : 1) * 18, (bp[i].inv_h ? bp[i].inv_h : 1) * 26);
                 } else if (ui->inv_zone == 1) {
@@ -482,11 +518,14 @@ void soa_ui_render_panel_overlay(
                     if (count) {
                         uint32_t target = clamp_idx(ui->inv_focus, count);
                         for (uint32_t s = 0; s < 17; ++s) if (eq[s].flags & 1u) {
-                            if (target-- == 0) { hover_snap = &eq[s]; focus_outline(fb_rgb565, fb_w, fb_h, pan_x + slot_xy[s][0] - 20, slot_xy[s][1] - 22, 40, 44); break; }
+                            if (target-- == 0) { hover_snap = &eq[s]; hover_zone = 1; hover_idx = (uint8_t)s; hover_is_equipped = true; focus_outline(fb_rgb565, fb_w, fb_h, pan_x + slot_xy[s][0] - 20, slot_xy[s][1] - 22, 40, 44); break; }
                         }
                     }
                 } else if (ui->inv_zone == 2 && gr_c) {
-                    hover_snap = &gr[clamp_idx(ui->ground_scroll_idx, gr_c)];
+                    hover_idx = (uint8_t)clamp_idx(ui->ground_scroll_idx, gr_c);
+                    hover_zone = 2;
+                    hover_snap = &gr[hover_idx];
+                    hover_is_equipped = false;
                     focus_outline(fb_rgb565, fb_w, fb_h, pan_x + 276, 390, 64, 26);
                 }
             }
@@ -514,11 +553,209 @@ void soa_ui_render_panel_overlay(
                 }
                 blit_pox_id_centered(pak, hs->inv_pox_asset_id, ui->mouse_x, ui->mouse_y, hs->tint_rgb565, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
             } else if (hover_snap) {
-                uint32_t nlen = 0;
-                const char *name = soa_pak_string_ptr(pak, hover_snap->name_str_id, de ? SOA_LANG_DE : SOA_LANG_EN, &nlen);
-                char nbuf[36]; copy_item_name(nbuf, sizeof(nbuf), name, nlen);
-                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, pan_x + (st->ruleset != 0 ? 240 : 226), 428, 220, 42, 0xDED4u, 0x2923u);
-                ptxt(fb_rgb565, fb_w, fb_h, pan_x + (st->ruleset != 0 ? 246 : 232), 437, nbuf, 0x2923u, 0xDED4u);
+                bool is_charm = (hover_snap->flags & 8u) != 0u;
+                const SoaItemRecord *rec = is_charm ? NULL : soa_pak_get_item_record(pak, hover_snap->base_id);
+                char nbuf[36];
+                if (is_charm) {
+                    snprintf(nbuf, sizeof(nbuf), "%s", charm_display_name(hover_snap->name_str_id, hover_snap->inv_h, de));
+                } else {
+                    uint32_t name_id = hover_snap->name_str_id ? hover_snap->name_str_id : (rec ? rec->name_str_id : 0u);
+                    uint32_t nlen = 0;
+                    const char *name = name_id ? soa_pak_string_ptr(pak, name_id, de ? SOA_LANG_DE : SOA_LANG_EN, &nlen) : NULL;
+                    if ((!name || !nlen) && rec && rec->name_str_id && rec->name_str_id != name_id) {
+                        name = soa_pak_string_ptr(pak, rec->name_str_id, de ? SOA_LANG_DE : SOA_LANG_EN, &nlen);
+                    }
+                    copy_item_name(nbuf, sizeof(nbuf), name, nlen);
+                }
+                uint16_t raw_t = hover_snap->tint_rgb565;
+                uint16_t ink = (!raw_t || raw_t == 0xFFFFu) ? 0x2923u : (uint16_t)((raw_t >> 1) & 0x7BEFu);
+                if (rec || is_charm) {
+                    char def_buf[128], dmg_buf[72];
+                    uint16_t dmg_ink = 0x2923u, def_ink = 0x2923u;
+                    int32_t cur_lo[11] = {0}, cur_hi[11] = {0}, cur_def[10] = {0}, cur_res[10] = {0}, cur_charm[3] = {0};
+                    if (is_charm) {
+                        static const char *const stats[17] = {
+                            "STR", "COO", "CON", "MYS", "COM", "STL", "RESTR", "IAS", "FHR",
+                            "PER", "CHARM", "HEAL", "RECHARGE", "HP", "MANA", "ATTACK", "DEFENSE"
+                        };
+                        if (!nbuf[0]) snprintf(nbuf, sizeof(nbuf), "%s", de ? "Relikt / Zauber" : "Relic / Charm");
+                        (void)soa_core_get_item_effective_stats(hover_zone, hover_idx, cur_lo, cur_hi, cur_def, cur_res, cur_charm);
+                        dmg_buf[0] = 0;
+                        if (cur_charm[1] != 0) {
+                            const char *stat = cur_charm[0] >= 0 && cur_charm[0] < 17 ? stats[cur_charm[0]] : "STAT";
+                            snprintf(dmg_buf, sizeof(dmg_buf), "%s %+d", stat, cur_charm[1]);
+                        }
+                        if (cur_charm[2] != 0) {
+                            size_t used = strlen(dmg_buf);
+                            snprintf(dmg_buf + used, sizeof(dmg_buf) - used, "%sCMB +%d", used ? " " : "", cur_charm[2]);
+                        }
+                        if (cur_res[0] != 0) snprintf(def_buf, sizeof(def_buf), "ALL %+d%%", cur_res[0]);
+                        else snprintf(def_buf, sizeof(def_buf), "%s", de ? "6x4 Reliquiar" : "6x4 Reliquary");
+                    } else {
+                        int dmg_lo = 0, dmg_hi = 0, def = 0;
+                    int dm_pos_lo = 0, dm_neg_lo = 0, dm_pos_hi = 0, dm_neg_hi = 0;
+                    int d_pos = 0, d_neg = 0; bool r_pos = false, r_neg = false;
+                    int res_values[10] = {0};
+                    bool equipped = false;
+                    if (!soa_core_get_item_effective_stats(hover_zone, hover_idx, cur_lo, cur_hi, cur_def, cur_res, NULL)) {
+                        for (int i = 0; i < 11; ++i) {
+                            cur_lo[i] = rec->dmg_min[i]; cur_hi[i] = rec->dmg_max[i];
+                            if (i < 10) { cur_def[i] = rec->res_inv[i]; cur_res[i] = rec->res_pct[i]; }
+                        }
+                    }
+                        for (int i = 0; i < 11; ++i) {
+                            dmg_lo += cur_lo[i];
+                            dmg_hi += cur_hi[i];
+                            if (i < 10) { def += cur_def[i]; res_values[i] = cur_res[i]; }
+                        }
+                        if (!hover_is_equipped) {
+                            int target_slot = -1;
+                            if (rec->slots_mask == 0u) {
+                                target_slot = (rec->item_type == 0u || rec->item_type == 1u) ? 15
+                                            : (rec->item_type == 6u ? 16 : (rec->item_type == 2u ? 2 : 0));
+                            } else {
+                                uint32_t mask = rec->slots_mask & 0x1FFFFu;
+                                if (mask != 0u) {
+                                    for (int s = 0; s < 17; ++s) {
+                                        if (mask & (1u << s)) { target_slot = s; break; }
+                                    }
+                                    for (int s = 0; s < 17; ++s) {
+                                        if ((mask & (1u << s)) && !(eq[s].flags & 1u)) { target_slot = s; break; }
+                                    }
+                                }
+                            }
+                            if (target_slot >= 0 && (eq[target_slot].flags & 1u)) {
+                                const SoaItemRecord *other = soa_pak_get_item_record(pak, eq[target_slot].base_id);
+                                if (other) {
+                                    int32_t eq_lo[11], eq_hi[11], eq_def[10], eq_res[10];
+                                    if (!soa_core_get_item_effective_stats(1u, (uint8_t)target_slot, eq_lo, eq_hi, eq_def, eq_res, NULL)) {
+                                        for (int i = 0; i < 11; ++i) {
+                                            eq_lo[i] = other->dmg_min[i]; eq_hi[i] = other->dmg_max[i];
+                                            if (i < 10) { eq_def[i] = other->res_inv[i]; eq_res[i] = other->res_pct[i]; }
+                                        }
+                                    }
+                                    equipped = true;
+                                    for (int i = 0; i < 11; ++i) {
+                                        int dl = cur_lo[i] - eq_lo[i];
+                                        int dh = cur_hi[i] - eq_hi[i];
+                                        if (dl > 0) dm_pos_lo += dl; else dm_neg_lo += dl;
+                                        if (dh > 0) dm_pos_hi += dh; else dm_neg_hi += dh;
+                                    }
+                                    for (int i = 0; i < 10; ++i) {
+                                        int d = cur_def[i] - eq_def[i];
+                                        res_values[i] = cur_res[i] - eq_res[i];
+                                        if (d > 0) d_pos += d;
+                                        else if (d < 0) d_neg += d;
+                                    }
+                                }
+                            }
+                        }
+                    if (!equipped) {
+                        if (dmg_lo == dmg_hi) snprintf(dmg_buf, sizeof(dmg_buf), "DMG %d", dmg_lo);
+                        else snprintf(dmg_buf, sizeof(dmg_buf), "DMG %d-%d", dmg_lo, dmg_hi);
+                        snprintf(def_buf, sizeof(def_buf), "DEF %d", def);
+                    } else {
+                        if (d_pos > 0 && d_neg < 0) snprintf(def_buf, sizeof(def_buf), "DEF %+d/%+d", d_pos, d_neg);
+                        else snprintf(def_buf, sizeof(def_buf), "DEF %+d", d_pos + d_neg);
+                        if ((dm_pos_lo > 0 || dm_pos_hi > 0) && (dm_neg_lo < 0 || dm_neg_hi < 0)) {
+                            int p_min = dm_pos_lo < dm_pos_hi ? dm_pos_lo : dm_pos_hi;
+                            int p_max = dm_pos_lo < dm_pos_hi ? dm_pos_hi : dm_pos_lo;
+                            int n_lo = -dm_neg_lo, n_hi = -dm_neg_hi;
+                            int n_min = n_lo < n_hi ? n_lo : n_hi;
+                            int n_max = n_lo < n_hi ? n_hi : n_lo;
+                            char gain[32], loss[32];
+                            if (p_min == p_max) snprintf(gain, sizeof(gain), "+%d", p_min);
+                            else snprintf(gain, sizeof(gain), "+%d..+%d", p_min, p_max);
+                            if (n_min == n_max) snprintf(loss, sizeof(loss), "-%d", n_min);
+                            else snprintf(loss, sizeof(loss), "-%d..-%d", n_min, n_max);
+                            snprintf(dmg_buf, sizeof(dmg_buf), "DMG %s/%s", gain, loss);
+                        } else {
+                            int d_lo = dm_pos_lo + dm_neg_lo, d_hi = dm_pos_hi + dm_neg_hi;
+                            if (d_lo == d_hi) snprintf(dmg_buf, sizeof(dmg_buf), "DMG %+d", d_lo);
+                            else snprintf(dmg_buf, sizeof(dmg_buf), "DMG %+d/%+d", d_lo, d_hi);
+                        }
+                        int dmg_cmp = (dm_pos_lo > 0 || dm_pos_hi > 0) && dm_neg_lo == 0 && dm_neg_hi == 0 ? 1 :
+                                      (dm_neg_lo < 0 || dm_neg_hi < 0) && dm_pos_lo == 0 && dm_pos_hi == 0 ? -1 : 0;
+                        dmg_ink = dmg_cmp > 0 ? 0x0380u : dmg_cmp < 0 ? 0xA000u : 0x2923u;
+                    }
+                    static const char *const res_tags[10] = {
+                        "PRC", "CRS", "CUT", "FIR", "CLD", "ELC", "PSN", "MAG", "MNT", "STN"
+                    };
+                    for (int i = 0; i < 10; ++i) {
+                        if (res_values[i] > 0) r_pos = true;
+                        else if (res_values[i] < 0) r_neg = true;
+                    }
+                    if (r_pos || r_neg) {
+                        bool all = res_values[0] != 0;
+                        for (int i = 1; i < 10; ++i) if (res_values[i] != res_values[0]) all = false;
+                        size_t used = strlen(def_buf);
+                        if (all) {
+                            snprintf(def_buf + used, sizeof(def_buf) - used, " ALL %+d%%", res_values[0]);
+                        } else {
+                            for (int i = 0; i < 10; ++i) {
+                                if (res_values[i] == 0) continue;
+                                used = strlen(def_buf);
+                                if (used + 1u >= sizeof(def_buf)) break;
+                                snprintf(def_buf + used, sizeof(def_buf) - used, " %s %+d%%", res_tags[i], res_values[i]);
+                            }
+                        }
+                    }
+                    if (equipped) {
+                        int dc = d_pos > 0 && d_neg < 0 ? 2 : d_pos > 0 ? 1 : d_neg < 0 ? -1 : 0;
+                        int rc = r_pos && r_neg ? 2 : r_pos ? 1 : r_neg ? -1 : 0;
+                        if (dc != 2 && rc != 2 && dc >= 0 && rc >= 0 && (dc > 0 || rc > 0)) def_ink = 0x0380u;
+                        else if (dc != 2 && rc != 2 && dc <= 0 && rc <= 0 && (dc < 0 || rc < 0)) def_ink = 0xA000u;
+                    }
+                    }
+                int32_t tx = pan_x + 240;
+                int32_t max_w = (pan_x + 592 < vp_w ? pan_x + 592 : vp_w) - tx;
+                int32_t fit_w = max_w > 12 ? max_w - 12 : 0;
+                int32_t max_chars = fit_w / 8 >= 1 ? fit_w / 8 : 1;
+                if (max_chars > 63) max_chars = 63;
+                char def_lines[4][64] = {{0}};
+                int def_line_cnt = 0;
+                const char *src = def_buf;
+                while (*src && def_line_cnt < 4) {
+                    while (*src == ' ') ++src;
+                    if (!*src) break;
+                    size_t len = strlen(src);
+                    if (len > (size_t)max_chars) {
+                        len = (size_t)max_chars;
+                        if (src[len] != ' ') {
+                            size_t split = len;
+                            while (split > 0 && src[split] != ' ') --split;
+                            if (split > 0) len = split;
+                        }
+                    }
+                    memcpy(def_lines[def_line_cnt], src, len);
+                    def_lines[def_line_cnt++][len] = '\0';
+                    src += len;
+                }
+                if (def_line_cnt == 0) def_line_cnt = 1;
+                int32_t max_g = 0;
+                const char *tip_lines[] = {nbuf, dmg_buf, def_lines[0], def_lines[1], def_lines[2], def_lines[3]};
+                for (int i = 0; i < 2 + def_line_cnt; ++i) {
+                    int32_t glyphs = 0;
+                    for (const unsigned char *p = (const unsigned char *)tip_lines[i]; *p; ++p) if ((*p & 0xC0u) != 0x80u) ++glyphs;
+                    if (glyphs > max_g) max_g = glyphs;
+                }
+                int32_t tip_w = def_line_cnt > 1 ? max_w : 220;
+                if (max_g * 8 + 14 > tip_w) tip_w = max_g * 8 + 14;
+                if (tip_w > max_w) tip_w = max_w;
+                fit_w = tip_w > 12 ? tip_w - 12 : 0;
+                int32_t tip_h = 33 + def_line_cnt * 14;
+                int32_t tip_y = 468 - tip_h;
+                if (tip_y < 40) tip_y = 40;
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, tx, tip_y, tip_w, tip_h, 0xDED4u, 0x2923u);
+                ptxt_fit(fb_rgb565, fb_w, fb_h, tx + 6, tip_y + 1, fit_w, nbuf, ink, 0xDED4u);
+                ptxt_fit(fb_rgb565, fb_w, fb_h, tx + 6, tip_y + 15, fit_w, dmg_buf, dmg_ink, 0xDED4u);
+                for (int li = 0; li < def_line_cnt; ++li)
+                    ptxt_fit(fb_rgb565, fb_w, fb_h, tx + 6, tip_y + 29 + li * 14, fit_w, def_lines[li], def_ink, 0xDED4u);
+                } else {
+                    int32_t tx = pan_x + 240;
+                    soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, tx, 436, 220, 24, 0xDED4u, 0x2923u);
+                    ptxt_fit(fb_rgb565, fb_w, fb_h, tx + 6, 440, 208, nbuf, ink, 0xDED4u);
+                }
             }
             if (st->ruleset != 0) {
                 snprintf(line, sizeof(line), "[W] IAS %d | FHR %d", st->atk_rec, st->hit_rec);
@@ -527,7 +764,7 @@ void soa_ui_render_panel_overlay(
             }
             if (ui->mouse_x >= pan_x + 530 && ui->mouse_x <= pan_x + 665 && ui->mouse_y >= 415 && ui->mouse_y <= 475)
                 soa_ui_draw_bmp_bilingual(pak, st->lang, "invbacktogame.bmp", pan_x + 595, 416, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-            if (ui->input_source == 1) ptxt(fb_rgb565, fb_w, fb_h, pan_x + 24, 456, "[LB/RB] Zone [A] Equip [X] Drop [Y] Swap [B] Close", 0xFEA0u, 0x2923u);
+            if (ui->input_source == 1) ptxt(fb_rgb565, fb_w, fb_h, pan_x + 24, 469, "[LB/RB] Zone [A] Equip [X] Drop [Y] Swap [B] Close", 0xFEA0u, 0x2923u);
             break;
         }
 
@@ -602,9 +839,15 @@ void soa_ui_render_panel_overlay(
             if (ui->mouse_x >= pan_x + 295 && ui->mouse_x <= pan_x + 368 && ui->mouse_y >= 221 && ui->mouse_y <= 251)
                 soa_ui_draw_bmp_bilingual(pak, st->lang, "obinvleftall.bmp", pan_x + 300, 225, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
             if (hover_snap) {
-                uint32_t nlen = 0;
-                const char *name = soa_pak_string_ptr(pak, hover_snap->name_str_id, de ? SOA_LANG_DE : SOA_LANG_EN, &nlen);
-                char nbuf[36]; copy_item_name(nbuf, sizeof(nbuf), name, nlen);
+                bool is_charm = (hover_snap->flags & 8u) != 0u;
+                char nbuf[36];
+                if (is_charm) {
+                    snprintf(nbuf, sizeof(nbuf), "%s", charm_display_name(hover_snap->name_str_id, hover_snap->inv_h, de));
+                } else {
+                    uint32_t nlen = 0;
+                    const char *name = hover_snap->name_str_id ? soa_pak_string_ptr(pak, hover_snap->name_str_id, de ? SOA_LANG_DE : SOA_LANG_EN, &nlen) : NULL;
+                    copy_item_name(nbuf, sizeof(nbuf), name, nlen);
+                }
                 soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, pan_x + 388, 424, 190, 24, 0xDED4u, 0x2923u);
                 ptxt(fb_rgb565, fb_w, fb_h, pan_x + 394, 428, nbuf, 0x2923u, 0xDED4u);
             }
@@ -776,10 +1019,10 @@ void soa_ui_render_panel_overlay(
 
         case SOA_PANEL_VAULT: {
             draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h,
-                                 "1,000-Slot Shared Citadel Vault", "1.000-Platz Zitadellen-Truhe");
+                                 "1,000-Slot Citadel Vault", "1.000-Platz Zitadellen-Truhe");
             snprintf(line, sizeof(line),
-                de ? "Belegt: %u / 1000 Plätze | Rucksack: %u | avalon_vault.bin persistent"
-                   : "Used: %u / 1000 Slots | Backpack: %u | avalon_vault.bin persistent",
+                de ? "Belegt: %u / 1000 Plätze | Rucksack: %u | Im Spielstand gesichert"
+                   : "Used: %u / 1000 Slots | Backpack: %u | Saved with slot",
                 (unsigned)st->vault_used_count, (unsigned)st->backpack_count);
             ptxt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0x2923u, 0xDED4u);
             static const char *const rows_en[2] = {
@@ -944,7 +1187,22 @@ void soa_ui_render_panel_overlay(
                 "[6] Hauptmenü / Main Menu",
                 "[7] Beenden / Quit"
             };
-            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 7);
+            char save[80], load[80];
+            const char *tags[4] = {"1", "2", "3", "Auto"};
+            uint8_t s = ui->save_slot < 3 ? ui->save_slot : 0, l = ui->load_slot < 4 ? ui->load_slot : 0;
+            snprintf(save, sizeof(save), "%s [%s]%s", (de ? rows_de : rows_en)[1], ui->save_slot_unassigned ? "?" : tags[s], (!ui->save_slot_unassigned && (ui->slot_valid_mask & (1u << s)) != 0) ? "*" : "");
+            snprintf(load, sizeof(load), "%s [%s]%s", (de ? rows_de : rows_en)[2], tags[l], ((ui->slot_valid_mask & (1u << l)) != 0) ? "*" : "");
+            const char *rows[7];
+            for (int i = 0; i < 7; ++i) rows[i] = (de ? rows_de : rows_en)[i];
+            rows[1] = save; rows[2] = load;
+            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows, rows, 7);
+            for (int i = 1; i <= 2; ++i) {
+                int32_t x = vp_w - 116, y = 140 + i * 30;
+                bool hover = ui->mouse_x >= x && ui->mouse_x < x + 76 && ui->mouse_y >= y && ui->mouse_y < y + 24;
+                uint16_t fill = hover ? 0xE6D3u : 0xCE31u;
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, y, 76, 24, fill, hover ? 0xFEA0u : 0x5A26u);
+                ptxt(fb_rgb565, fb_w, fb_h, x + 18, y + 4, "[< >]", 0x2923u, fill);
+            }
             break;
         }
 
@@ -953,15 +1211,13 @@ void soa_ui_render_panel_overlay(
                                  "Display & Controls", "Anzeige & Steuerung");
             ptxt(fb_rgb565, fb_w, fb_h, 40, 72,
                 de ? "Shift+F11: Filter | Alt+F11: Format" : "Shift+F11: Filter | Alt+F11: Aspect", 0x5A26u, 0xDED4u);
-            ptxt(fb_rgb565, fb_w, fb_h, 40, 96,
-                de ? "Ctrl+F11: Skalierung | F11: Vollbild" : "Ctrl+F11: Scaling | F11: Fullscreen", 0x5A26u, 0xDED4u);
-            static const char *const labels_en[9] = {
+            static const char *const labels_en[12] = {
                 "Visual Filter", "Aspect Ratio", "4:3 Borders", "Scaling Fit", "Fullscreen",
-                "Touch Controls", "Minimap (N)", "Auto-Pickup", "Close [Esc]"
+                "Minimap (N)", "Auto-Pickup", "Touch Controls", "Music", "SFX", "Rumble", "Close"
             };
-            static const char *const labels_de[9] = {
+            static const char *const labels_de[12] = {
                 "Bildfilter", "Seitenverhältnis", "4:3-Rahmen", "Skalierung", "Vollbild",
-                "Touch-Steuerung", "Minikarte (N)", "Auto-Aufheben", "Zurück [Esc]"
+                "Minikarte (N)", "Auto-Aufheben", "Touch-Steuerung", "Musik", "SFX", "Vibration", "Zurück"
             };
             static const char *const visual_en[4] = {"Linear", "Sharp", "Integer", "CRT"};
             static const char *const visual_de[4] = {"Linear", "Scharf", "Ganzzahlig", "CRT"};
@@ -973,25 +1229,32 @@ void soa_ui_render_panel_overlay(
             const char *b_val = (ui->disp_aspect == 0 && !ui->disp_stretch)
                 ? (ui->disp_borders_43 ? on : off)
                 : (de ? "nur 4:3" : "4:3 only");
-            const char *values[9] = {
+            char music[8], sfx[8];
+            snprintf(music, sizeof(music), "%u%%", (unsigned)ui->disp_music_vol);
+            snprintf(sfx, sizeof(sfx), "%u%%", (unsigned)ui->disp_sfx_vol);
+            const char *values[12] = {
                 (de ? visual_de : visual_en)[ui->disp_visual < 4 ? ui->disp_visual : 0],
                 aspects[ui->disp_aspect < 3 ? ui->disp_aspect : 0],
                 b_val,
                 ui->disp_stretch ? (de ? "Strecken" : "Stretch") : (de ? "Einpassen" : "Fit"),
                 ui->disp_fullscreen ? on : off,
+                ui->disp_minimap ? on : off, ui->disp_auto_pickup ? on : off,
                 (de ? touch_de : touch_en)[ui->disp_touch_bar < 3 ? ui->disp_touch_bar : 0],
-                ui->disp_minimap ? on : off, ui->disp_auto_pickup ? on : off, ""
+                music, sfx, ui->disp_rumble ? on : off, ""
             };
-            for (int32_t i = 0; i < 9; ++i) {
-                int32_t y = 136 + i * 28;
+            for (int32_t i = 0; i < 12; ++i) {
+                int32_t y = 114 + i * 26;
                 bool hover = ui->mouse_x >= 40 && ui->mouse_x < vp_w - 40 &&
-                             ui->mouse_y >= y && ui->mouse_y < y + 24;
+                             ui->mouse_y >= y && ui->mouse_y < y + 22;
                 bool selected = hover || ((ui->input_source == 1 || ui->panel_keyboard_focus) && ui->panel_focus == i);
                 uint16_t fill = selected ? 0xE6D3u : 0xCE31u;
-                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 40, y, vp_w - 80, 24,
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, 40, y, vp_w - 80, 22,
                                            fill, selected ? 0xFEA0u : 0x5A26u);
                 if (i < 8) {
                     snprintf(line, sizeof(line), "[%d] %s: %s", i + 1,
+                             (de ? labels_de : labels_en)[i], values[i]);
+                } else if (i < 11) {
+                    snprintf(line, sizeof(line), "%s: %s",
                              (de ? labels_de : labels_en)[i], values[i]);
                 } else {
                     snprintf(line, sizeof(line), "[Esc] %s", (de ? labels_de : labels_en)[i]);

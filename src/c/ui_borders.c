@@ -316,7 +316,7 @@ static bool update_stick_from_point(SoaUiState *ui, float px, float py, bool all
     return true;
 }
 
-static bool dispatch_touch_game_click(SoaUiState *ui, int32_t mx, int32_t my) {
+static bool dispatch_touch_game_click(SoaUiState *ui, const SoaCoreState *st, int32_t mx, int32_t my) {
     /* Left bezel: tactical functions absent from original 800x600 HUD */
     if (pt_in_rect(mx, my, 12, 16, 108, 52)) {
         soa_ui_post_action(SOA_IN_PAUSE);
@@ -375,6 +375,17 @@ static bool dispatch_touch_game_click(SoaUiState *ui, int32_t mx, int32_t my) {
     }
     if (pt_in_rect(mx, my, 944, 332, 108, 66)) {
         soa_ui_post_action(SOA_IN_INTERACT);
+        return true;
+    }
+    if (pt_in_rect(mx, my, 944, 414, 108, 44)) {
+        if (st && st->screen_mode == SOA_SCREEN_IN_GAME &&
+            ui->active_panel == SOA_PANEL_NONE &&
+            !st->cnv_active &&
+            !st->paused &&
+            soa_core_is_container_open() == 0 &&
+            soa_core_is_merchant_open() == 0) {
+            (void)soa_core_quick_heal();
+        }
         return true;
     }
     if (pt_in_rect(mx, my, 944, 516, 108, 44)) {
@@ -451,7 +462,7 @@ static bool dispatch_border_click(SoaUiState *ui, const SoaCoreState *st, int32_
         }
         return false;
     }
-    return dispatch_touch_game_click(ui, mx, my);
+    return dispatch_touch_game_click(ui, st, mx, my);
 }
 
 bool soa_ui_handle_border_input(
@@ -567,7 +578,7 @@ static void render_folio_borders(
         draw_menu_plaque(pak, lang, fb, w, h, 14, 20, 104, 48,
                          de ? "Belagerung" : "Siege of", de ? "von Avalon" : "Avalon", false);
         draw_menu_plaque(pak, lang, fb, w, h, 946, 20, 104, 48,
-                         de ? "Zitadelle" : "Citadel", "v1.0.5", false);
+                         de ? "Zitadelle" : "Citadel", "v1.0.6", false);
         const char *source = ui->input_source == 1 ? "Pad" : (ui->input_source == 2 ? "Touch" : (de ? "Maus" : "Mouse"));
         const char *hint = ui->input_source == 1 ? (de ? "A: Auswahl" : "A: Select") :
                            (ui->input_source == 2 ? (de ? "Tippen" : "Tap") : (de ? "Klicken" : "Click"));
@@ -586,7 +597,7 @@ static void render_folio_borders(
                           de ? "Avalon" : "Siege of", de ? "Zitadelle" : "Avalon",
                           false, false, false);
     draw_parchment_plaque(pak, lang, fb, w, h, 946, 20, 104, 44,
-                          de ? "Chronik" : "Citadel", "v1.0.5",
+                          de ? "Chronik" : "Citadel", "v1.0.6",
                           false, false, false);
 
     static const char *const src_en[3] = {"Mouse", "Pad", "Touch"};
@@ -626,12 +637,12 @@ static void render_folio_borders(
                               false, true, false);
     }
 
-    static const char *const keys_en[5] = {"Space: Pause", "W: Swap", "Q: Cast", "Alt: Loot", "F5 / F9"};
-    static const char *const keys_de[5] = {"Leer: Pause", "W: Waffe", "Q: Zaub.", "Alt: Beute", "F5 / F9"};
+    static const char *const keys_en[6] = {"Space: Pause", "W: Swap", "Q: Cast", "Alt: Loot", "F5 / F9", "H: Heal"};
+    static const char *const keys_de[6] = {"Leer: Pause", "W: Waffe", "Q: Zaub.", "Alt: Beute", "F5 / F9", "H: Heilung"};
     const char *const *keys = de ? keys_de : keys_en;
-    for (int32_t i = 0; i < 5; ++i) {
+    for (int32_t i = 0; i < 6; ++i) {
         soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 944, 1052, 110 + i * 24,
-                                   keys[i], 0x39A4u, fb, w, h, 944, 100, 1052, 260);
+                                   keys[i], 0x39A4u, fb, w, h, 944, 100, 1052, 270);
     }
     soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_13, 944, 1052, 530,
                                "Avalon 4:3", 0xFFFFu, fb, w, h, 944, 510, 1052, 570);
@@ -722,16 +733,19 @@ static void render_touch_game_borders(
                           de ? "Aktion" : "Action", de ? "Beute / Reden" : "Loot / Talk",
                           pt_in_rect(mx, my, 944, 332, 108, 66), false, true);
 
-    shade_rect_rgb565(fb, w, h, 948, 414, 100, 82, 232u, 224u, 206u);
+    draw_parchment_plaque(pak, lang, fb, w, h, 944, 414, 108, 44,
+                          de ? "Heilung" : "Quick-Heal", "[H]",
+                          pt_in_rect(mx, my, 944, 414, 108, 44), false, false);
+    shade_rect_rgb565(fb, w, h, 948, 464, 100, 44, 232u, 224u, 206u);
     soa_bmp_font_set_alpha(195);
     snprintf(mini, sizeof(mini), "%s %d/%d/%d", de ? "Takt" : "Ticks", atk, hit, cast);
-    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 948, 1048, 426, mini, 0x39A4u,
-                               fb, w, h, 948, 414, 1048, 456);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 948, 1048, 468, mini, 0x39A4u,
+                               fb, w, h, 948, 464, 1048, 508);
     const char *st_line = st->shadow_active ? (de ? "Schatten AN" : "Shadow ON")
         : (ui->touch_rmb_mode ? (de ? "Modus: RMB" : "Mode: RMB")
                               : (de ? "Citadel Touch" : "Citadel Touch"));
-    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 948, 1048, 456, st_line, 0x5288u,
-                               fb, w, h, 948, 446, 1048, 494);
+    soa_bmp_font_draw_centered(pak, lang, SOA_BFNT_MEGA_TINY, 948, 1048, 488, st_line, 0x5288u,
+                               fb, w, h, 948, 464, 1048, 508);
     soa_bmp_font_set_alpha(255);
 
     draw_parchment_plaque(pak, lang, fb, w, h, 944, 516, 108, 44,

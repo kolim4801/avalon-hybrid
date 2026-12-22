@@ -89,6 +89,9 @@ package SoA.World is
       Cap     : U32) return U32
      with Export => True, Convention => C, External_Name => "soa_core_get_entities_with_ids";
 
+   function C_Get_Entity_Name_Id (Entity_Id : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_entity_name_id";
+
    function C_Get_Cnv_Texts
      (Lang        : U8;
       Say_Buf     : System.Address;
@@ -157,6 +160,9 @@ package SoA.World is
 
    function C_Attack_Nearest return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_attack_nearest";
+
+   function C_Quick_Heal return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_quick_heal";
 
    function C_Cnv_Choose (Idx : U8) return Interfaces.C.Extensions.bool
      with Export => True, Convention => C, External_Name => "soa_core_cnv_choose";
@@ -236,6 +242,10 @@ package SoA.World is
    function C_Get_Ground_Items (Out_Arr : System.Address; Cap : U32) return U32
      with Export => True, Convention => C, External_Name => "soa_core_get_ground_items";
 
+   function C_Get_Item_Effective_Stats
+     (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_get_item_effective_stats";
+
    function C_Is_Container_Open return U8
      with Export => True, Convention => C, External_Name => "soa_core_is_container_open";
 
@@ -283,6 +293,12 @@ package SoA.World is
 
    procedure C_Get_Save_Span (Out_Ptr : System.Address; Out_Bytes : System.Address)
      with Export => True, Convention => C, External_Name => "soa_core_get_save_span";
+
+   function C_Validate_Save_Buffer (Buf : System.Address; Byte_Len : U32) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_validate_save_buffer";
+
+   function C_Validate_Vault_Buffer (Buf : System.Address; Byte_Len : U32) return Interfaces.C.Extensions.bool
+     with Export => True, Convention => C, External_Name => "soa_core_validate_vault_buffer";
 
    function C_Get_Legacy_Save_Bytes return U32
      with Export => True, Convention => C, External_Name => "soa_core_get_legacy_save_bytes";

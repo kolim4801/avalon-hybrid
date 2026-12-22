@@ -47,6 +47,8 @@ typedef struct SoaDisplayConfig {
     bool show_minimap;
     bool auto_pickup;
     uint8_t lang_hint;
+    uint8_t music_vol, sfx_vol;
+    bool rumble;
 } SoaDisplayConfig;
 
 typedef struct SoaSdlPlatform {
@@ -78,8 +80,12 @@ typedef struct SoaSdlPlatform {
     uint32_t nav_repeat_next_ms;
     uint8_t nav_dir_held;
     bool pad_cursor_active;
+    bool quick_heal_key_edge;
+    bool quick_heal_pad_edge;
     bool lb_pending_nav;
     bool lb_chord_used;
+    bool lb_chord_qh_only;
+    bool lb_suppressed_by_qh;
     bool text_input_wanted;
     char typed_chars[32];
     uint8_t typed_count;
@@ -116,6 +122,9 @@ void soa_sdl_set_text_input(SoaSdlPlatform *p, bool enabled);
 bool soa_sdl_poll_wait(SoaSdlPlatform *p, int timeout_ms, SoaInputState *out_in, bool *quit);
 void soa_sdl_controller_button(SoaSdlPlatform *p, const SDL_ControllerButtonEvent *event,
                                uint32_t *pressed_edge_mask, SDL_Point *press);
+void soa_sdl_controller_axis(SoaSdlPlatform *p, const SDL_ControllerAxisEvent *event,
+                             uint32_t *pressed_edge_mask);
+void soa_sdl_rumble(SoaSdlPlatform *p, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms);
 bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565);
 void soa_sdl_shutdown(SoaSdlPlatform *p);
 

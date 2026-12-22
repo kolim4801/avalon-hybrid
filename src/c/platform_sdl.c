@@ -240,14 +240,15 @@ int32_t soa_display_canvas_width(const SoaDisplayConfig *cfg) {
 void soa_display_cfg_defaults(SoaDisplayConfig *cfg) {
     if (cfg) *cfg = (SoaDisplayConfig){
         .visual_mode = SOA_VISUAL_LINEAR, .aspect_mode = SOA_ASPECT_4_3,
-        .borders_43 = true, .show_minimap = false, .auto_pickup = true
+        .borders_43 = true, .show_minimap = false, .auto_pickup = true,
+        .music_vol = 100, .sfx_vol = 100, .rumble = true
     };
 }
 
 static bool soa_cfg_valid(const SoaDisplayConfig *cfg) {
     return cfg && cfg->visual_mode <= SOA_VISUAL_CRT &&
            cfg->aspect_mode <= SOA_ASPECT_16_9 && cfg->touch_overlay <= 2 &&
-           cfg->lang_hint <= 1;
+           cfg->lang_hint <= 1 && cfg->music_vol <= 100 && cfg->sfx_vol <= 100;
 }
 
 static bool soa_cfg_path(char *path, size_t size, const char *dir, const char *suffix) {
@@ -276,7 +277,10 @@ static const struct {
     {"touch_overlay", offsetof(SoaDisplayConfig, touch_overlay), 2, false},
     {"show_minimap", offsetof(SoaDisplayConfig, show_minimap), 1, true},
     {"auto_pickup", offsetof(SoaDisplayConfig, auto_pickup), 1, true},
-    {"lang_hint", offsetof(SoaDisplayConfig, lang_hint), 1, false}
+    {"lang_hint", offsetof(SoaDisplayConfig, lang_hint), 1, false},
+    {"music_vol", offsetof(SoaDisplayConfig, music_vol), 100, false},
+    {"sfx_vol", offsetof(SoaDisplayConfig, sfx_vol), 100, false},
+    {"rumble", offsetof(SoaDisplayConfig, rumble), 1, true}
 };
 
 bool soa_display_cfg_load(const char *save_dir, SoaDisplayConfig *cfg) {
@@ -345,10 +349,11 @@ bool soa_display_cfg_save(const char *save_dir, const SoaDisplayConfig *cfg) {
     if (!soa_cfg_valid(cfg) || !soa_cfg_path(path, sizeof(path), save_dir, "")) return false;
     int n = snprintf(data, sizeof(data),
         "visual_mode=%u\naspect_mode=%u\nborders_43=%u\nstretch=%u\nfullscreen=%u\n"
-        "touch_overlay=%u\nshow_minimap=%u\nauto_pickup=%u\nlang_hint=%u\n",
+        "touch_overlay=%u\nshow_minimap=%u\nauto_pickup=%u\nlang_hint=%u\nmusic_vol=%u\nsfx_vol=%u\nrumble=%u\n",
         (unsigned)cfg->visual_mode, (unsigned)cfg->aspect_mode, (unsigned)cfg->borders_43,
         (unsigned)cfg->stretch, (unsigned)cfg->fullscreen, (unsigned)cfg->touch_overlay,
-        (unsigned)cfg->show_minimap, (unsigned)cfg->auto_pickup, (unsigned)cfg->lang_hint);
+        (unsigned)cfg->show_minimap, (unsigned)cfg->auto_pickup, (unsigned)cfg->lang_hint,
+        (unsigned)cfg->music_vol, (unsigned)cfg->sfx_vol, (unsigned)cfg->rumble);
     if (n < 0 || (size_t)n >= sizeof(data)) return false;
     static _Atomic uint32_t seq = 0;
     int fd = -1;
@@ -697,8 +702,8 @@ static void soa_integrate_pad_cursor(SoaSdlPlatform *p, uint32_t now) {
         (p->rstick_dx == 0.0f && p->rstick_dy == 0.0f)) return;
     int32_t old_x = p->last_mouse_x, old_y = p->last_mouse_y;
     float seconds = (float)dt / 1000.0f;
-    soa_pointer(p, p->cur_fx + p->rstick_dx * 600.0f * seconds,
-                   p->cur_fy + p->rstick_dy * 600.0f * seconds);
+    soa_pointer(p, p->cur_fx + p->rstick_dx * 740.0f * seconds,
+                   p->cur_fy + p->rstick_dy * 740.0f * seconds);
     if (old_x != p->last_mouse_x || old_y != p->last_mouse_y) p->needs_redraw = true;
 }
 
@@ -772,7 +777,7 @@ static void soa_pad_axes(SoaSdlPlatform *p) {
     soa_radial(p->pad_axes[0], p->pad_axes[1], true, &x, &y);
     p->stick_dx = (int8_t)lroundf(x * 127.0f);
     p->stick_dy = (int8_t)lroundf(y * 127.0f);
-    soa_radial(p->pad_axes[2], p->pad_axes[3], false, &p->rstick_dx, &p->rstick_dy);
+    soa_radial(p->pad_axes[2], p->pad_axes[3], true, &p->rstick_dx, &p->rstick_dy);
 }
 
 static void soa_update_nav_dirs(SoaSdlPlatform *p, uint32_t now) {
@@ -944,6 +949,8 @@ void soa_sdl_controller_button(SoaSdlPlatform *p, const SDL_ControllerButtonEven
     bool dpad = b >= SDL_CONTROLLER_BUTTON_DPAD_UP && b <= SDL_CONTROLLER_BUTTON_DPAD_RIGHT;
     uint32_t bit = 0;
     if (down) {
+        bool lb_phys = (p->pad_physical_held & (1u << SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) != 0u;
+        bool lb_chord_ready = p->lb_pending_nav && lb_phys;
         uint32_t nav = 0;
         if (b == SDL_CONTROLLER_BUTTON_A) {
             if (p->lt_held) bit = SOA_IN_SKILL_1;
@@ -962,28 +969,36 @@ void soa_sdl_controller_button(SoaSdlPlatform *p, const SDL_ControllerButtonEven
             else nav = SOA_NAV_X;
         } else if (b == SDL_CONTROLLER_BUTTON_Y) {
             if (p->lt_held) bit = SOA_IN_SKILL_4;
-            else nav = SOA_NAV_Y;
+            else if (lb_chord_ready) {
+                p->quick_heal_pad_edge = true;
+                if (!p->lb_chord_used) p->lb_chord_qh_only = true;
+                p->lb_chord_used = true;
+            } else nav = SOA_NAV_Y;
         } else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) {
             if (p->lt_held) {
                 bit = SOA_IN_DOCTRINE;
                 p->lb_pending_nav = p->lb_chord_used = false;
+                p->lb_chord_qh_only = false;
             } else {
                 p->lb_pending_nav = true;
                 p->lb_chord_used = false;
+                p->lb_chord_qh_only = false;
             }
         } else if (b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
             if (p->lt_held) bit = SOA_IN_STEALTH_SYNC;
             else nav = SOA_NAV_RB;
         } else if (b == SDL_CONTROLLER_BUTTON_START) {
-            if (p->pad_physical_held & (1u << SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) {
+            if (lb_phys) {
                 p->display_panel_edge = true;
                 p->needs_redraw = true;
                 p->lb_chord_used = true;
+                p->lb_chord_qh_only = false;
             } else nav = SOA_NAV_START;
         } else if (b == SDL_CONTROLLER_BUTTON_BACK) {
-            if (p->pad_physical_held & (1u << SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) {
+            if (lb_phys) {
                 bit = SOA_IN_MODS_MENU;
                 p->lb_chord_used = true;
+                p->lb_chord_qh_only = false;
             } else if (p->lt_held) bit = SOA_IN_JOURNAL;
             else nav = SOA_NAV_BACK_BTN;
         } else if (b == SDL_CONTROLLER_BUTTON_RIGHTSTICK) {
@@ -1010,11 +1025,42 @@ void soa_sdl_controller_button(SoaSdlPlatform *p, const SDL_ControllerButtonEven
                 p->ui_nav_edges |= SOA_NAV_LB;
                 p->pad_cursor_active = false;
             }
+            if (p->lb_pending_nav && p->lb_chord_used && p->lb_chord_qh_only)
+                p->lb_suppressed_by_qh = true;
             p->lb_pending_nav = p->lb_chord_used = false;
+            p->lb_chord_qh_only = false;
         }
     }
     if (dpad) soa_update_nav_dirs(p, SDL_GetTicks());
     soa_pad_buttons(p);
+}
+
+void soa_sdl_controller_axis(SoaSdlPlatform *p, const SDL_ControllerAxisEvent *event,
+                             uint32_t *pressed_edge_mask) {
+    int value = event->value;
+    unsigned axis = event->axis;
+    if (axis <= SDL_CONTROLLER_AXIS_RIGHTY) {
+        p->pad_axes[axis] = (int16_t)value;
+        soa_pad_axes(p);
+        if (axis <= SDL_CONTROLLER_AXIS_LEFTY) soa_update_nav_dirs(p, SDL_GetTicks());
+        else if (p->rstick_dx != 0.0f || p->rstick_dy != 0.0f) p->pad_cursor_active = true;
+        if (p->stick_dx || p->stick_dy || p->rstick_dx != 0.0f || p->rstick_dy != 0.0f)
+            soa_input_source(p, SOA_INPUT_SRC_PAD);
+    } else if (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+        bool *held = axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? &p->lt_held : &p->rt_held;
+        bool was_held = *held;
+        if (value > 12000) *held = true;
+        else if (value < 8000) *held = false;
+        if (*held && !was_held) {
+            soa_input_source(p, SOA_INPUT_SRC_PAD);
+            if (axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) *pressed_edge_mask |= SOA_IN_CAST;
+        }
+        if (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT && *held != was_held) {
+            soa_update_nav_dirs(p, SDL_GetTicks());
+            p->needs_redraw = true;
+        }
+        soa_pad_buttons(p);
+    }
 }
 
 static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
@@ -1030,12 +1076,19 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
               ev->type == SDL_CONTROLLERAXISMOTION || ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) &&
              !(SDL_GetWindowFlags((SDL_Window *)p->window) & SDL_WINDOW_INPUT_FOCUS)) return;
     else if (ev->type == SDL_CONTROLLERDEVICEADDED) {
-        p->lb_pending_nav = p->lb_chord_used = false;
-        if (!p->controller && SDL_IsGameController(ev->cdevice.which))
+        if (!p->controller && SDL_IsGameController(ev->cdevice.which)) {
             p->controller = SDL_GameControllerOpen(ev->cdevice.which);
+            if (p->controller) {
+                p->lb_pending_nav = p->lb_chord_used = false;
+                p->lb_chord_qh_only = p->lb_suppressed_by_qh = false;
+                p->quick_heal_pad_edge = false;
+            }
+        }
     } else if (ev->type == SDL_CONTROLLERDEVICEREMOVED) {
-        p->lb_pending_nav = p->lb_chord_used = false;
         if (soa_controller_is(p, ev->cdevice.which)) {
+            p->lb_pending_nav = p->lb_chord_used = false;
+            p->lb_chord_qh_only = p->lb_suppressed_by_qh = false;
+            p->quick_heal_pad_edge = false;
             SDL_GameControllerClose((SDL_GameController *)p->controller);
             p->controller = NULL;
             memset(p->pad_axes, 0, sizeof(p->pad_axes));
@@ -1052,28 +1105,7 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
         soa_sdl_controller_button(p, &ev->cbutton, pressed_edge_mask, press);
     } else if (ev->type == SDL_CONTROLLERAXISMOTION) {
         if (!soa_controller_is(p, ev->caxis.which)) return;
-        int value = ev->caxis.value;
-        unsigned axis = ev->caxis.axis;
-        if (axis <= SDL_CONTROLLER_AXIS_RIGHTY) {
-            p->pad_axes[axis] = (int16_t)value;
-            soa_pad_axes(p);
-            if (axis <= SDL_CONTROLLER_AXIS_LEFTY) soa_update_nav_dirs(p, SDL_GetTicks());
-            else if (p->rstick_dx != 0.0f || p->rstick_dy != 0.0f) p->pad_cursor_active = true;
-            if (p->stick_dx || p->stick_dy || p->rstick_dx != 0.0f || p->rstick_dy != 0.0f)
-                soa_input_source(p, SOA_INPUT_SRC_PAD);
-        } else if (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
-            bool *held = axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? &p->lt_held : &p->rt_held;
-            bool was_held = *held;
-            if (value > 12000) *held = true;
-            else if (value < 8000) *held = false;
-            if (*held && !was_held) {
-                soa_input_source(p, SOA_INPUT_SRC_PAD);
-                if (axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) *pressed_edge_mask |= SOA_IN_CAST;
-            }
-            if (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT && *held != was_held)
-                soa_update_nav_dirs(p, SDL_GetTicks());
-            soa_pad_buttons(p);
-        }
+        soa_sdl_controller_axis(p, &ev->caxis, pressed_edge_mask);
     } else if (ev->type == SDL_FINGERDOWN || ev->type == SDL_FINGERMOTION || ev->type == SDL_FINGERUP) {
         soa_input_source(p, SOA_INPUT_SRC_TOUCH);
         uint32_t old_edges = *pressed_edge_mask;
@@ -1141,6 +1173,8 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
         p->ctrl_held = (mods & KMOD_CTRL) != 0;
         p->alt_held = (mods & KMOD_ALT) != 0;
         if (down) {
+            if (k == SDLK_h && !p->text_input_wanted && !ev->key.repeat &&
+                (mods & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) == 0) p->quick_heal_key_edge = true;
             uint32_t nav = k == SDLK_UP ? SOA_NAV_UP : k == SDLK_DOWN ? SOA_NAV_DOWN :
                            k == SDLK_LEFT ? SOA_NAV_LEFT : k == SDLK_RIGHT ? SOA_NAV_RIGHT : 0u;
             if (nav != 0u) {
@@ -1181,6 +1215,8 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
         if (ev->window.event == SDL_WINDOWEVENT_CLOSE) { if (quit) *quit = true; }
         else if (ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
             p->lb_pending_nav = p->lb_chord_used = false;
+            p->lb_chord_qh_only = p->lb_suppressed_by_qh = false;
+            p->quick_heal_key_edge = p->quick_heal_pad_edge = false;
             p->key_buttons_held = p->mouse_buttons_held = p->held_dirs = 0;
             memset(p->key_bindings, 0, sizeof(p->key_bindings));
             p->pad_physical_held = p->pad_buttons_held = 0;
@@ -1195,6 +1231,7 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
             soa_touch_reset(&p->touch, &p->touch_buttons_held);
             p->needs_redraw = true;
         } else if (ev->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+            p->lb_chord_qh_only = p->lb_suppressed_by_qh = false;
             soa_sdl_set_text_input(p, p->text_input_wanted);
             const uint8_t *keys = SDL_GetKeyboardState(NULL);
             memset(p->key_bindings, 0, sizeof(p->key_bindings));
@@ -1240,6 +1277,8 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
                 }
                 p->display_panel_edge = p->minimap_toggle_edge = false;
                 p->lb_pending_nav = p->lb_chord_used = false;
+                p->lb_chord_qh_only = p->lb_suppressed_by_qh = false;
+                p->quick_heal_pad_edge = false;
                 p->ui_nav_edges = nav_edges;
             }
             p->needs_redraw = true;
@@ -1259,6 +1298,9 @@ bool soa_sdl_poll_wait(SoaSdlPlatform *p, int timeout_ms, SoaInputState *out_in,
     if (!p || !p->initialized || !out_in) return false;
     if (quit) *quit = false;
     memset(out_in, 0, sizeof(*out_in));
+    p->quick_heal_key_edge = false;
+    p->quick_heal_pad_edge = false;
+    p->lb_suppressed_by_qh = false;
     p->ui_nav_edges = 0u;
     p->typed_count = 0;
     p->minimap_toggle_edge = p->display_panel_edge = false;
@@ -1472,4 +1514,9 @@ bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565) {
     if (toast_uploaded) p->toast_dirty = false;
     p->needs_redraw = false;
     return true;
+}
+
+void soa_sdl_rumble(SoaSdlPlatform *p, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms) {
+    if (p && p->controller && p->disp.rumble)
+        (void)SDL_GameControllerRumble(p->controller, low_freq, high_freq, duration_ms);
 }

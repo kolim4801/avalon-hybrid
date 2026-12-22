@@ -10,11 +10,13 @@
 #include "audio_stream.h"
 #include "audio_alsa_dma.h"
 #include "lvl_render.h"
+#include "pox_blit.h"
 #include "ui_borders.h"
 #include "ui_panels.h"
 
 #include <errno.h>
 #include <math.h>
+#include <stdalign.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +27,6 @@
 
 #define SOA_SLAB_BYTES (16u * 1024u * 1024u)
 #define SOA_STATIC_CAP (2u * 1024u * 1024u)
-#define SOA_SAVE_CAP (512u * 1024u)
 #define SOA_LEVEL_CAP (12u * 1024u * 1024u)
 
 #define CHECK(cond) do { \
@@ -46,6 +47,65 @@ void *__wrap_malloc(size_t sz) { if (g_track_allocs) g_tracked_allocs++; return 
 void *__wrap_calloc(size_t n, size_t sz) { if (g_track_allocs) g_tracked_allocs++; return __real_calloc(n, sz); }
 void *__wrap_realloc(void *p, size_t sz) { if (g_track_allocs) g_tracked_allocs++; return __real_realloc(p, sz); }
 #endif
+
+static int check_rgb565_shading_exact(void) {
+    for (uint32_t r = 0u; r < 32u; ++r) {
+        for (uint32_t lr = 0u; lr < 32u; ++lr) {
+            CHECK(soa_rgb565_shade_blend((uint16_t)(r << 11), (uint16_t)(lr << 11),
+                                         0u, SOA_BLEND_OPAQUE) == ((r * lr) / 31u) << 11);
+        }
+    }
+    for (uint32_t g = 0u; g < 64u; ++g) {
+        for (uint32_t lg = 0u; lg < 64u; ++lg) {
+            CHECK(soa_rgb565_shade_blend((uint16_t)(g << 5), (uint16_t)(lg << 5),
+                                         0u, SOA_BLEND_OPAQUE) == ((g * lg) / 63u) << 5);
+        }
+    }
+    for (uint32_t b = 0u; b < 32u; ++b) {
+        for (uint32_t lb = 0u; lb < 32u; ++lb) {
+            CHECK(soa_rgb565_shade_blend((uint16_t)b, (uint16_t)lb,
+                                         0u, SOA_BLEND_OPAQUE) == (b * lb) / 31u);
+        }
+    }
+    return 0;
+}
+
+static int check_pox_span_simd_parity(void) {
+    const SoaBlendMode modes[] = {
+        SOA_BLEND_OPAQUE, SOA_BLEND_SHADOW50, SOA_BLEND_ADDITIVE,
+        SOA_BLEND_UI_RECT, SOA_BLEND_UI_GLYPH
+    };
+    const uint16_t lights[] = {0x0000u, 0x0001u, 0x7BEFu, 0xF7DEu, 0xFFFFu};
+    uint16_t initial[88];
+    alignas(16) uint16_t scalar[88], fast[88];
+    uint32_t rng = 0x9E3779B9u;
+    for (size_t i = 0; i < sizeof(initial) / sizeof(initial[0]); ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        initial[i] = (uint16_t)(rng >> 16);
+    }
+
+    for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); ++m) {
+        for (size_t l = 0; l < sizeof(lights) / sizeof(lights[0]); ++l) {
+            for (uint32_t count = 0u; count <= 33u; ++count) {
+                for (size_t src = 8u; src < 12u; ++src) {
+                    /* Four disjoint destinations followed by four aliasing placements. */
+                    const size_t dst_offsets[] = {
+                        48u, 49u, 50u, 51u, src, src + 1u, src - 1u, src + 3u
+                    };
+                    for (size_t d = 0; d < sizeof(dst_offsets) / sizeof(dst_offsets[0]); ++d) {
+                        const size_t dst = dst_offsets[d];
+                        memcpy(scalar, initial, sizeof(scalar));
+                        memcpy(fast, initial, sizeof(fast));
+                        soa_pox_blit_span_scalar_ref(scalar + dst, scalar + src, count, lights[l], modes[m]);
+                        soa_pox_blit_span_fast(fast + dst, fast + src, count, lights[l], modes[m]);
+                        CHECK(memcmp(scalar, fast, sizeof(scalar)) == 0);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
 
 static int check_touch_mapping(void) {
     const struct {
@@ -120,8 +180,41 @@ static int check_controller_chords(void) {
     p.ui_nav_edges = 0;
     p.lt_held = true;
     CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, true) == SOA_IN_DOCTRINE);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_Y, true) == SOA_IN_SKILL_4);
+    CHECK(!p.quick_heal_pad_edge && !p.quick_heal_key_edge);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_Y, false) == 0);
     CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, false) == 0);
     CHECK(p.ui_nav_edges == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, true) == SOA_IN_DOCTRINE);
+    p.lt_held = false;
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_Y, true) == 0);
+    CHECK(!p.quick_heal_pad_edge && (p.ui_nav_edges & SOA_NAV_Y));
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_START, true) == 0);
+    CHECK(p.display_panel_edge);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_START, false) == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_BACK, true) == SOA_IN_MODS_MENU);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_BACK, false) == 0);
+    SDL_ControllerAxisEvent axis = {0};
+    axis.type = SDL_CONTROLLERAXISMOTION;
+    axis.axis = SDL_CONTROLLER_AXIS_TRIGGERLEFT;
+    uint32_t edges = 0;
+    for (int i = 0; i < 2; ++i) {
+        axis.value = i == 0 ? 16000 : 0;
+        p.needs_redraw = false;
+        soa_sdl_controller_axis(&p, &axis, &edges);
+        CHECK(p.lt_held == (i == 0) && p.needs_redraw);
+    }
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_Y, false) == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, false) == 0);
+    p.ui_nav_edges = 0;
+    p.lt_held = false;
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, true) == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_Y, true) == 0);
+    CHECK(p.quick_heal_pad_edge && !p.quick_heal_key_edge && p.lb_chord_used && !(p.ui_nav_edges & SOA_NAV_Y));
+    CHECK(p.lb_chord_qh_only && !p.lb_suppressed_by_qh);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_Y, false) == 0);
+    CHECK(controller_button(&p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, false) == 0);
+    CHECK(p.lb_suppressed_by_qh);
     return 0;
 }
 
@@ -231,31 +324,53 @@ static int check_touch_gestures(void) {
 
 static int check_display_config(void) {
     char dir[] = "/srv/storage/tmp/p6_cfg_XXXXXX";
-    CHECK(mkdtemp(dir) != NULL);
+    int result = 1;
+    FILE *legacy = NULL;
+    char config_path[sizeof(dir) + sizeof("/avalon_display.cfg")];
+    config_path[0] = 0;
+#define CFG_CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__, #cond); \
+    goto cleanup; \
+} } while (0)
+    bool dir_created = (mkdtemp(dir) != NULL);
+    CFG_CHECK(dir_created);
     const SoaDisplayConfig saved = {
         .visual_mode = 3, .aspect_mode = 2, .borders_43 = true, .stretch = true, .fullscreen = false,
         .touch_overlay = 1, .show_minimap = true, .auto_pickup = false,
-        .lang_hint = SOA_LANG_DE
+        .lang_hint = SOA_LANG_DE, .music_vol = 30, .sfx_vol = 80, .rumble = false
     };
     SoaDisplayConfig loaded = {0};
     bool saved_ok = soa_display_cfg_save(dir, &saved);
     bool loaded_ok = saved_ok && soa_display_cfg_load(dir, &loaded);
-    char config_path[sizeof(dir) + sizeof("/avalon_display.cfg")];
     (void)snprintf(config_path, sizeof(config_path), "%s/avalon_display.cfg", dir);
-    int removed_file = unlink(config_path);
-    int removed_dir = rmdir(dir);
-    CHECK(saved_ok && loaded_ok);
-    CHECK(removed_file == 0 && removed_dir == 0);
-    CHECK(loaded.visual_mode == saved.visual_mode);
-    CHECK(loaded.aspect_mode == saved.aspect_mode);
-    CHECK(loaded.borders_43 == saved.borders_43);
-    CHECK(loaded.stretch == saved.stretch);
-    CHECK(loaded.fullscreen == saved.fullscreen);
-    CHECK(loaded.touch_overlay == saved.touch_overlay);
-    CHECK(loaded.show_minimap == saved.show_minimap);
-    CHECK(loaded.auto_pickup == saved.auto_pickup);
-    CHECK(loaded.lang_hint == saved.lang_hint);
-    return 0;
+    CFG_CHECK(saved_ok && loaded_ok);
+    CFG_CHECK(loaded.music_vol == 30 && loaded.sfx_vol == 80 && !loaded.rumble);
+    CFG_CHECK(loaded.visual_mode == saved.visual_mode);
+    CFG_CHECK(loaded.aspect_mode == saved.aspect_mode);
+    CFG_CHECK(loaded.borders_43 == saved.borders_43);
+    CFG_CHECK(loaded.stretch == saved.stretch);
+    CFG_CHECK(loaded.fullscreen == saved.fullscreen);
+    CFG_CHECK(loaded.touch_overlay == saved.touch_overlay);
+    CFG_CHECK(loaded.show_minimap == saved.show_minimap);
+    CFG_CHECK(loaded.auto_pickup == saved.auto_pickup);
+    CFG_CHECK(loaded.lang_hint == saved.lang_hint);
+    legacy = fopen(config_path, "w");
+    CFG_CHECK(legacy != NULL);
+    CFG_CHECK(fputs("visual_mode=3\naspect_mode=2\n", legacy) >= 0);
+    { int close_result = fclose(legacy); legacy = NULL; CFG_CHECK(close_result == 0); }
+    CFG_CHECK(soa_display_cfg_load(dir, &loaded));
+    CFG_CHECK(loaded.music_vol == 100 && loaded.sfx_vol == 100 && loaded.rumble);
+    result = 0;
+cleanup:
+    if (legacy) (void)fclose(legacy);
+    if (dir_created) {
+        if (!config_path[0]) (void)snprintf(config_path, sizeof(config_path), "%s/avalon_display.cfg", dir);
+        int unlink_result = unlink(config_path);
+        int rmdir_result = rmdir(dir);
+        if (result == 0 && (unlink_result != 0 || rmdir_result != 0)) result = 1;
+    }
+#undef CFG_CHECK
+    return result;
 }
 
 static void ui_nav(SoaUiState *ui, uint32_t nav) {
@@ -314,6 +429,66 @@ static bool cleanup_ui_dir(const char *dir) {
     return rmdir(dir) == 0 && vault_removed;
 }
 
+static int check_invalid_vault_load(void) {
+    alignas(16) static uint8_t original[21000], invalid[21000];
+    void *vault = NULL, *save_ptr = NULL;
+    uint32_t bytes = 0, save_bytes = 0;
+    soa_core_get_vault_span(&vault, &bytes);
+    CHECK(vault != NULL && bytes == sizeof(original));
+    memcpy(original, vault, bytes);
+    memcpy(invalid, original, bytes);
+    invalid[0] = 2;
+    CHECK(!soa_core_validate_vault_buffer(invalid, bytes));
+
+    uint32_t checksum = 2166136261u;
+    for (uint32_t i = 0; i < bytes; ++i) {
+        checksum ^= invalid[i];
+        checksum *= 16777619u;
+    }
+    const uint32_t header[3] = {0x314C5653u, bytes, checksum};
+    soa_core_get_save_span(&save_ptr, &save_bytes);
+    CHECK(save_ptr != NULL && save_bytes > 0);
+    char dir[] = "/srv/storage/tmp/p6_ui_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char path[sizeof("/srv/storage/tmp/p6_ui_XXXXXX/avalon_vault.bin")];
+    (void)snprintf(path, sizeof(path), "%s/avalon_vault.bin", dir);
+    FILE *file = fopen(path, "wbx");
+    bool written = false;
+    if (file != NULL) {
+        written = fwrite(header, 1, sizeof(header), file) == sizeof(header) &&
+                  fwrite(invalid, 1, bytes, file) == bytes;
+        if (fclose(file) != 0) written = false;
+    }
+    CHECK(written);
+    checksum = 2166136261u;
+    for (uint32_t i = 0; i < save_bytes; ++i) {
+        checksum ^= ((const uint8_t *)save_ptr)[i];
+        checksum *= 16777619u;
+    }
+    const uint32_t save_header[3] = {0x31564153u, save_bytes, checksum};
+    (void)snprintf(path, sizeof(path), "%s/avalon_save.bin", dir);
+    file = fopen(path, "wbx");
+    CHECK(file != NULL);
+    written = fwrite(save_header, 1, sizeof(save_header), file) == sizeof(save_header) &&
+              fwrite(save_ptr, 1, save_bytes, file) == save_bytes;
+    if (fclose(file) != 0) written = false;
+    CHECK(written);
+    SoaUiState ui;
+    soa_ui_init(&ui, dir);
+    CHECK(memcmp(vault, original, bytes) == 0);
+    ui.vault_loaded = 1;
+    ((uint8_t *)vault)[0] = 1;
+    CHECK(soa_ui_load_slot(&ui, 0));
+    CHECK(ui.vault_loaded == 0);
+    for (uint32_t i = 0; i < bytes; ++i) CHECK(((uint8_t *)vault)[i] == 0);
+    memcpy(vault, original, bytes);
+    CHECK(unlink(path) == 0);
+    (void)snprintf(path, sizeof(path), "%s/avalon_vault.bin", dir);
+    CHECK(unlink(path) == 0);
+    CHECK(rmdir(dir) == 0);
+    return 0;
+}
+
 static int check_controller_ui(void) {
     SoaUiState ui;
     SoaCoreState st;
@@ -370,10 +545,33 @@ static int check_controller_ui(void) {
     soa_core_get_state(&st);
     CHECK(soa_ui_handle_input(&ui, SOA_IN_CONFIRM, false, 0, 0, &st, NULL));
     CHECK(ui.active_panel == SOA_PANEL_DISPLAY);
+    for (int i = 0; i < 8; ++i) ui_nav(&ui, SOA_NAV_DOWN);
+    CHECK(ui.panel_focus == 8 && ui.disp_music_vol == 100);
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    CHECK(ui.disp_music_vol == 0);
+    ui.disp_music_vol = 95;
+    ui_nav(&ui, SOA_NAV_RIGHT);
+    CHECK(ui.disp_music_vol == 100);
+    ui_nav(&ui, SOA_NAV_RIGHT);
+    CHECK(ui.disp_music_vol == 0);
+    ui_nav(&ui, SOA_NAV_DOWN);
+    ui.disp_sfx_vol = 5;
+    ui_nav(&ui, SOA_NAV_LEFT);
+    CHECK(ui.panel_focus == 9 && ui.disp_sfx_vol == 0);
+    ui_nav(&ui, SOA_NAV_LEFT);
+    CHECK(ui.disp_sfx_vol == 100);
+    ui_nav(&ui, SOA_NAV_DOWN);
+    bool rumble = ui.disp_rumble;
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    CHECK(ui.panel_focus == 10 && ui.disp_rumble != rumble);
+    ui_nav(&ui, SOA_NAV_DOWN);
+    ui_nav(&ui, SOA_NAV_CONFIRM);
+    CHECK(ui.active_panel == SOA_PANEL_NONE);
+    soa_ui_set_panel(&ui, SOA_PANEL_DISPLAY);
     int disp_visual = ui.disp_visual;
-    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 200, 130, &st, NULL));
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 200, 110, &st, NULL));
     CHECK(ui.disp_visual == disp_visual);
-    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 200, 162, &st, NULL));
+    CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 200, 138, &st, NULL));
     CHECK(ui.disp_visual == disp_visual);
     CHECK(!ui.panel_keyboard_focus);
     ui_nav(&ui, SOA_NAV_DOWN);
@@ -624,6 +822,8 @@ static int check_legacy_save_load(SoaSharedContext *ctx) {
     legacy[5832] = 0; /* Cur_Map_Idx (u32) */
     legacy[5850] = 2; /* Screen_Mode (in-game) */
     legacy[5896] = 255; /* Active_Container */
+    memset(&legacy[4526], 0xFF, 336); /* Bp_Grid: 12x14 u16 Invalid_Idx_U16 */
+    memset(&legacy[5606], 0xFF, 24);  /* Rel_Grid: 6x4 u8 255 */
     memset(&legacy[6490], 0xFF, 8); /* Four u16 Target_* sentinels. */
     legacy[7556] = 0; /* Auto_Pickup */
 
@@ -679,6 +879,170 @@ static int check_legacy_save_load(SoaSharedContext *ctx) {
     return 0;
 }
 
+static int check_item_stats_and_container_validation(const SoaPakMapping *pak) {
+    enum { GEAR = 1604, WEAPON = GEAR + 15 * 20, PRESENT = GEAR + 340,
+           ALT_WEAPON = 1962, ALT_PRESENT = 1982, ALT_SET = 2005,
+           BACKPACK = 2006, BACKPACK_USED = 4406,
+           SAVED_COUNT = 7557, SAVED_FIRST = 7560 };
+    alignas(16) static uint8_t original[SOA_SAVE_CAP], invalid[SOA_SAVE_CAP];
+    void *span = NULL;
+    uint32_t bytes = 0;
+    int32_t lo[11], hi[11], def[10], pct[10], charm[3];
+    int32_t base_def[10], base_pct[10];
+    soa_core_get_save_span(&span, &bytes);
+    CHECK(span != NULL && bytes >= SAVED_FIRST + 8 && bytes <= sizeof(original));
+    uint8_t *save = span;
+    memcpy(original, save, bytes);
+    CHECK(soa_core_validate_save_buffer(original, bytes));
+    memcpy(invalid, original, bytes);
+    invalid[SAVED_COUNT] = 1;
+    memset(invalid + SAVED_FIRST, 0, 8);
+    invalid[SAVED_FIRST + 4] = 250; /* Map 0, invalid spawn ordinal. */
+    CHECK(!soa_core_validate_save_buffer(invalid, bytes));
+
+    /* Find a real chest and item so only the saved dimensions are invalid. */
+    bool checked_dimensions = false;
+    const SoaPakMapCluster *maps = (const void *)(pak->base + pak->hdr.maps_off);
+    for (uint32_t m = 0; m < pak->hdr.maps_count && !checked_dimensions; ++m) {
+        uint32_t level_bytes = 0;
+        const uint8_t *level = soa_pak_asset_ptr(pak, maps[m].asset_id, &level_bytes);
+        if (!level || level_bytes < sizeof(SoaLvlHeader)) continue;
+        const SoaLvlHeader *hdr = (const void *)level;
+        for (uint32_t s = 0; s < hdr->spawn_count && s < 200 && !checked_dimensions; ++s) {
+            uint64_t off = (uint64_t)hdr->spawns_off + s * sizeof(SoaLvlSpawn);
+            if (off < sizeof(*hdr) || off + sizeof(SoaLvlSpawn) > level_bytes) break;
+            const SoaLvlSpawn *spawn = (const void *)(level + off);
+            if (spawn->kind != 4) continue;
+            unsigned gw = spawn->pad0 & 255, gh = spawn->pad0 >> 8;
+            gw = (gw == 0 ? 7 : gw > 7 ? 7 : gw) * 2;
+            gh = (gh == 0 ? 7 : gh > 7 ? 7 : gh) * 2;
+            const SoaItemRecord *items = (const void *)(pak->base + pak->hdr.items_off);
+            for (uint32_t i = 0; i < pak->hdr.items_count; ++i) {
+                const SoaItemRecord *item = &items[i];
+                if (!item->inv_w || !item->inv_h || (item->inv_w == 1 && item->inv_h == 1)) continue;
+                memcpy(invalid, original, bytes);
+                invalid[SAVED_COUNT] = 1;
+                memset(invalid + SAVED_FIRST, 0, 584);
+                memcpy(invalid + SAVED_FIRST, &m, sizeof(m));
+                uint16_t ordinal = (uint16_t)s;
+                memcpy(invalid + SAVED_FIRST + 4, &ordinal, sizeof(ordinal));
+                invalid[SAVED_FIRST + 7] = 1;
+                uint16_t base_id = (uint16_t)i;
+                memcpy(invalid + SAVED_FIRST + 8, &base_id, sizeof(base_id));
+                invalid[SAVED_FIRST + 536] = (uint8_t)(item->inv_w < gw ? item->inv_w : gw);
+                invalid[SAVED_FIRST + 560] = (uint8_t)(item->inv_h < gh ? item->inv_h : gh);
+                CHECK(soa_core_validate_save_buffer(invalid, bytes));
+                invalid[SAVED_FIRST + 536] = invalid[SAVED_FIRST + 560] = 1;
+                CHECK(!soa_core_validate_save_buffer(invalid, bytes));
+                checked_dimensions = true;
+                break;
+            }
+        }
+    }
+    CHECK(checked_dimensions);
+
+    CHECK(save[PRESENT + 15] != 0);
+    save[ALT_SET] = 0;
+    memset(save + WEAPON + 2, 0, 8); /* Remove affixes for a baseline. */
+    CHECK(soa_core_get_item_effective_stats(1, 15, lo, hi, base_def, base_pct, charm));
+    memcpy(save + ALT_WEAPON, save + WEAPON, 20);
+    save[ALT_PRESENT] = 1;
+    save[ALT_WEAPON + 2] = 8; /* Prefix 8 adds 15% to every resistance. */
+    memcpy(save + BACKPACK, save + ALT_WEAPON, 20);
+    memset(save + BACKPACK_USED, 0, 120);
+    save[BACKPACK_USED] = 1;
+    save[ALT_SET] = 1;
+    CHECK(soa_core_get_item_effective_stats(1, 15, lo, hi, def, pct, charm));
+    for (size_t i = 0; i < 10; ++i) {
+        CHECK(def[i] == base_def[i]);
+        CHECK(pct[i] == base_pct[i] + 15);
+    }
+    CHECK(soa_core_get_item_effective_stats(0, 0, lo, hi, def, pct, charm));
+    for (size_t i = 0; i < 10; ++i) {
+        CHECK(def[i] == base_def[i]);
+        CHECK(pct[i] == base_pct[i] + 15);
+    }
+    save[ALT_SET] = 0;
+    CHECK(soa_core_get_item_effective_stats(1, 15, lo, hi, def, pct, charm));
+    for (size_t i = 0; i < 10; ++i) {
+        CHECK(def[i] == base_def[i] && pct[i] == base_pct[i]);
+    }
+    save[BACKPACK + 18] |= 32; /* Flag_Is_Charm. */
+    save[BACKPACK + 2] = 9; /* Combat mastery 2, all resistances 8%. */
+    CHECK(soa_core_get_item_effective_stats(0, 0, lo, hi, def, pct, charm));
+    CHECK(def[0] == 0 && pct[0] == 8 && charm[2] == 2);
+    memcpy(save, original, bytes);
+    return 0;
+}
+
+static int check_lvl_render_mt_parity(const SoaPakMapping *pak, const SoaCoreState *st,
+                                      const SoaEntitySnap *entities, uint32_t entity_count) {
+    static uint16_t fb_1t[1064u * 600u], fb_4t[1064u * 600u];
+    static uint8_t scratch[512u * 1024u];
+    const struct { int32_t fb_w, fb_h, vp_w, vp_h; } aspects[] = {
+        {800, 600, 683, 486},
+        {1064, 600, 947, 486}
+    };
+    const struct { uint32_t threads; uint16_t *fb; } renders[] = {
+        {1u, fb_1t}, {4u, fb_4t}
+    };
+    const uint32_t sword_id = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/bastardsword.pox");
+    const uint32_t bow_id = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/huntingbow.pox");
+    const uint32_t shield_id = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/kshieldavalon.pox");
+    const uint32_t armor_id = soa_pak_find_asset_by_name(pak, "artlib/resources/engine/layeredimages/humanmalelayers/breastplate1.pox");
+    int rc = 1;
+
+    for (size_t a = 0; a < sizeof(aspects) / sizeof(aspects[0]); ++a) {
+        const int32_t fb_w = aspects[a].fb_w, fb_h = aspects[a].fb_h;
+        const int32_t vp_w = aspects[a].vp_w, vp_h = aspects[a].vp_h;
+        const size_t fb_bytes = (size_t)fb_w * (size_t)fb_h * sizeof(uint16_t);
+        memset(fb_1t, 0, fb_bytes);
+        memset(fb_4t, 0, fb_bytes);
+
+        for (size_t r = 0; r < sizeof(renders) / sizeof(renders[0]); ++r) {
+            uint16_t *fb = renders[r].fb;
+            soa_lvl_render_pool_init(renders[r].threads);
+            soa_lvl_render_world_ex(pak, st, entities, entity_count, sword_id, bow_id, shield_id,
+                                    armor_id, scratch, sizeof(scratch), fb, fb_w, fb_h, vp_w, vp_h, NULL);
+            memset(fb, 0, fb_bytes);
+            g_tracked_allocs = 0u;
+            g_track_allocs = 1;
+            soa_lvl_render_world_ex(pak, st, entities, entity_count, sword_id, bow_id, shield_id,
+                                    armor_id, scratch, sizeof(scratch), fb, fb_w, fb_h, vp_w, vp_h, NULL);
+            g_track_allocs = 0;
+            if (g_tracked_allocs != 0u) {
+                fprintf(stderr, "Level render allocated at width %d with %u threads\n",
+                        fb_w, renders[r].threads);
+                goto done;
+            }
+        }
+
+        if (memcmp(fb_1t, fb_4t, fb_bytes) != 0) {
+            fprintf(stderr, "Level render thread parity failed at width %d\n", fb_w);
+            goto done;
+        }
+        bool nonblank = false;
+        for (int32_t y = 0; y < vp_h && !nonblank; ++y) {
+            for (int32_t x = 0; x < vp_w; ++x) {
+                if (fb_1t[(size_t)y * (size_t)fb_w + (size_t)x] != 0u) {
+                    nonblank = true;
+                    break;
+                }
+            }
+        }
+        if (!nonblank) {
+            fprintf(stderr, "Level render viewport is blank at width %d\n", fb_w);
+            goto done;
+        }
+    }
+    rc = 0;
+
+done:
+    g_track_allocs = 0;
+    soa_lvl_render_pool_shutdown();
+    return rc;
+}
+
 static int check_core_audio(const char *pak_path) {
     SoaPakMapping pak = {0};
     CHECK(soa_pak_open(&pak, pak_path));
@@ -714,6 +1078,7 @@ static int check_core_audio(const char *pak_path) {
     g_tracked_allocs = 0u;
     g_track_allocs = 1;
     CHECK(soa_core_init(&ctx));
+    CHECK(check_item_stats_and_container_validation(&pak) == 0);
     CHECK(soa_core_get_ruleset() == SOA_BOOT_RULESET_ARPG_D2);
     soa_core_set_screen(SOA_SCREEN_IN_GAME);
     soa_core_set_auto_pickup(false);
@@ -724,6 +1089,16 @@ static int check_core_audio(const char *pak_path) {
     SoaCoreState start, cardinal, diagonal_start, diagonal;
     const SoaInputState input = {.tick_dt_ms = 40};
     soa_core_get_state(&start);
+    CHECK(start.hp == start.max_hp);
+    CHECK(!soa_core_quick_heal());
+    CHECK(soa_core_get_entity_name_id(UINT32_MAX) == 0u);
+    SoaEntitySnap entities[256];
+    uint32_t entity_ids[256];
+    uint32_t entity_count = soa_core_get_entities_with_ids(entities, entity_ids, 256u);
+    bool named_entity = false;
+    for (uint32_t i = 0; i < entity_count && i < 256u; ++i)
+        if (soa_core_get_entity_name_id(entity_ids[i]) != 0u) named_entity = true;
+    CHECK(named_entity);
     soa_core_move_dir(127, 0);
     for (unsigned i = 0; i < 4u; ++i) soa_core_tick(&ctx, &input);
     soa_core_get_state(&cardinal);
@@ -773,12 +1148,37 @@ static int check_core_audio(const char *pak_path) {
     CHECK(soa_alsa_dma_init(&dma, true));
     CHECK(soa_audio_stream_init(&aud, &dma, true));
     uint32_t music = soa_pak_find_asset_by_name(&pak, "artlib/resources/audio/theme/introtitle.mp3");
+    uint32_t music2 = soa_pak_find_asset_by_name(&pak, "artlib/resources/audio/theme/level1final.mp3");
     uint32_t next = soa_pak_find_asset_by_name(&pak, "artlib/resources/audio/sfx/agonyscream2.wav");
     CHECK(music != SOA_INVALID_ASSET_ID && next != SOA_INVALID_ASSET_ID && music != next);
+    CHECK(music2 != SOA_INVALID_ASSET_ID && music2 != music);
     int16_t mixed[1024u * 2u];
+    const uint32_t assets[] = {next, next, music, next, music, next};
+    const uint8_t music_vols[] = {100, 100, 0, 0, 100, 100};
+    const uint8_t sfx_vols[] = {100, 1, 100, 100, 0, 0};
+    const bool audible[] = {true, true, false, true, true, false};
+    for (size_t t = 0; t < sizeof(assets) / sizeof(assets[0]); ++t) {
+        memset(aud.voices, 0, sizeof(aud.voices));
+        soa_audio_set_volumes(&aud, music_vols[t], sfx_vols[t]);
+        CHECK(soa_audio_play_asset(&aud, &pak, assets[t], t == 1 ? 80u : 180u, 0, false));
+        if (t == 0) {
+            CHECK(aud.voices[0].active && aud.voices[0].total_frames > 256u);
+            CHECK(aud.voices[0].fade_q16 == 1024u && aud.voices[0].fade_step == 1024);
+        }
+        bool nonzero = false;
+        for (size_t chunk = 0; chunk < 96u; ++chunk) {
+            CHECK(soa_audio_mix_frames(&aud, &pak, mixed, 1024u) == 1024u);
+            for (size_t i = 0; i < 2048u; ++i) if (mixed[i] != 0) nonzero = true;
+            if (!aud.voices[0].active || (audible[t] && nonzero)) break;
+        }
+        CHECK(nonzero == audible[t]);
+    }
+    memset(aud.voices, 0, sizeof(aud.voices));
+    aud.frames_mixed = 0;
+    soa_audio_set_volumes(&aud, 100, 100);
     CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, true));
     CHECK(soa_audio_mix_frames(&aud, &pak, mixed, 512u) == 512u);
-    CHECK(soa_audio_play_asset(&aud, &pak, next, 180u, 0, true));
+    CHECK(soa_audio_play_asset(&aud, &pak, music2, 180u, 0, true));
     unsigned loops = 0u;
     SoaAudioVoice *old_voice = NULL, *new_voice = NULL;
     for (unsigned i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
@@ -786,7 +1186,7 @@ static int check_core_audio(const char *pak_path) {
         if (!voice->active || !voice->loop) continue;
         ++loops;
         if (voice->asset_id == music) old_voice = voice;
-        if (voice->asset_id == next) new_voice = voice;
+        if (voice->asset_id == music2) new_voice = voice;
     }
     CHECK(loops == 2u && old_voice != NULL && new_voice != NULL);
     CHECK(old_voice->fading_out && old_voice->fade_step < 0);
@@ -797,6 +1197,17 @@ static int check_core_audio(const char *pak_path) {
     CHECK(old_voice->fade_q16 < old_fade && new_voice->fade_q16 > 0u);
     CHECK(aud.frames_mixed == 1536u);
     CHECK(!dma.hw_available);
+    memset(aud.voices, 0, sizeof(aud.voices));
+    CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, true));
+    CHECK(soa_audio_play_asset(&aud, &pak, next, 180u, 0, true));
+    old_voice = NULL; new_voice = NULL;
+    for (unsigned i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
+        SoaAudioVoice *voice = &aud.voices[i];
+        if (voice->active && voice->asset_id == music) old_voice = voice;
+        if (voice->active && voice->asset_id == next) new_voice = voice;
+    }
+    CHECK(old_voice != NULL && new_voice != NULL);
+    CHECK(!old_voice->fading_out && !new_voice->fading_out);
     memset(aud.voices, 0, sizeof(aud.voices));
     CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, true));
     for (unsigned i = 1; i < SOA_AUDIO_MAX_VOICES; ++i)
@@ -828,7 +1239,7 @@ static int check_core_audio(const char *pak_path) {
     memset(aud.voices, 0, sizeof(aud.voices));
     aud.headless = true;
     CHECK(soa_audio_play_asset(&aud, &pak, music, 180u, 0, true));
-    CHECK(soa_audio_play_asset(&aud, &pak, next, 180u, 0, true));
+    CHECK(soa_audio_play_asset(&aud, &pak, music2, 180u, 0, true));
     old_voice = &aud.voices[0];
     aud.headless = false;
     SoaPakMapping other = pak;
@@ -848,6 +1259,200 @@ static int check_core_audio(const char *pak_path) {
 #else
     puts("ALLOC_CHECK_SKIPPED");
 #endif
+    {
+        SoaCoreState st;
+        soa_core_get_state(&st);
+        CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && st.lvl_asset_id != SOA_INVALID_ASSET_ID);
+        const uint32_t ecnt = soa_core_get_entities(entities, 256u);
+        CHECK(check_lvl_render_mt_parity(&pak, &st, entities, ecnt) == 0);
+    }
+    {
+        char dir[] = "/srv/storage/tmp/p6_slots_XXXXXX";
+        CHECK(mkdtemp(dir) != NULL);
+        SoaUiState ui;
+        SoaCoreState pst;
+        soa_ui_init(&ui, dir);
+        CHECK(soa_ui_save_slot(&ui, 1));
+        CHECK(!ui.escape_auto_paused);
+        soa_core_set_paused(true);
+        CHECK(soa_ui_save_slot(&ui, 2));
+        soa_core_get_state(&pst);
+        CHECK(pst.paused != 0);
+        CHECK(soa_ui_load_slot(&ui, 2));
+        soa_core_get_state(&pst);
+        CHECK(pst.paused != 0);
+        ui.escape_auto_paused = true;
+        soa_core_set_paused(true);
+        CHECK(soa_ui_save_slot(&ui, 2));
+        soa_core_get_state(&pst);
+        CHECK(pst.paused != 0);
+        ui.escape_auto_paused = false;
+        CHECK(soa_ui_load_slot(&ui, 2));
+        soa_core_get_state(&pst);
+        CHECK(pst.paused == 0);
+        soa_core_set_paused(false);
+        CHECK(!soa_ui_save_slot(&ui, 3));
+        CHECK(!soa_ui_slot_exists(&ui, 0));
+        CHECK(soa_ui_save_slot(&ui, 0));
+        ui.ui_notice[0] = '\0';
+        soa_core_set_paused(true);
+        CHECK(soa_ui_auto_save(&ui));
+        soa_core_get_state(&pst);
+        CHECK(pst.paused != 0);
+        CHECK(ui.ui_notice[0] == '\0');
+        SoaUiState failed_ui;
+        soa_ui_init(&failed_ui, "/nonexistent/avalon-save-dir");
+        CHECK(!soa_ui_auto_save(&failed_ui));
+        CHECK(failed_ui.ui_notice[0] != '\0');
+        for (uint8_t slot = 1; slot <= 3; ++slot) CHECK(soa_ui_slot_exists(&ui, slot));
+        ctx.pak_size = 1;
+        bool short_pak_slot_exists = soa_ui_slot_exists(&ui, 1);
+        ctx.pak_size = pak.size;
+        CHECK(!short_pak_slot_exists && soa_ui_slot_exists(&ui, 1));
+        soa_core_set_paused(true);
+        CHECK(soa_ui_load_slot(&ui, 3));
+        soa_core_get_state(&pst);
+        CHECK(pst.paused == 0);
+        CHECK(soa_ui_load_slot(&ui, 1));
+        CHECK(ui.load_slot == 1 && ui.load_slot_explicit);
+        ui_nav(&ui, SOA_NAV_START);
+        CHECK(ui.active_panel == SOA_PANEL_ESCAPE);
+        ui.save_slot = 1;
+        soa_core_get_state(&pst);
+        CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 620, 180, &pst, NULL));
+        CHECK(ui.save_slot == 2 && ui.active_panel == SOA_PANEL_ESCAPE);
+        CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 590, 180, &pst, NULL));
+        CHECK(ui.save_slot == 1 && ui.active_panel == SOA_PANEL_ESCAPE);
+        CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 620, 194, &pst, NULL));
+        CHECK(ui.save_slot == 1 && ui.active_panel == SOA_PANEL_ESCAPE);
+        ui.save_slot = 1;
+        ui.panel_focus = 2;
+        ui.load_slot = 0;
+        ui_nav(&ui, SOA_NAV_LEFT);
+        CHECK(ui.load_slot == 3 && ui.save_slot == 1);
+        ui_nav(&ui, SOA_NAV_START);
+        CHECK(ui.active_panel == SOA_PANEL_NONE);
+        soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+        SoaCoreState st;
+        soa_core_get_state(&st);
+        ui.load_slot = 0;
+        ui.load_slot_explicit = true;
+        CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 260, 515, &st, NULL));
+        soa_core_get_state(&st);
+        CHECK(ui.load_slot == 1 && ui.load_slot_explicit && st.screen_mode == SOA_SCREEN_MAIN_MENU);
+        CHECK(soa_ui_handle_input(&ui, SOA_IN_MOUSE_L, true, 620, 515, &st, NULL));
+        soa_core_get_state(&st);
+        CHECK(ui.save_slot == 2 && st.screen_mode == SOA_SCREEN_MAIN_MENU);
+        ui.save_slot = 0;
+        ui.load_slot_explicit = false;
+        CHECK(soa_ui_handle_input(&ui, SOA_IN_LOAD, false, 0, 0, &st, NULL));
+        soa_core_get_state(&st);
+        CHECK(st.screen_mode == SOA_SCREEN_IN_GAME);
+        SoaUiState ui_cont;
+        soa_ui_init(&ui_cont, dir);
+        soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+        ui_cont.menu_focus = 7;
+        ui_nav(&ui_cont, SOA_NAV_CONFIRM);
+        soa_core_get_state(&st);
+        CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && ui_cont.load_slot == 3);
+        CHECK(soa_ui_load_slot(&ui_cont, 0));
+        char corrupt_path[128];
+        (void)snprintf(corrupt_path, sizeof(corrupt_path), "%s/avalon_save.bin", dir);
+        FILE *corrupt = fopen(corrupt_path, "wb");
+        CHECK(corrupt != NULL);
+        CHECK(fwrite("BAD!", 1, 4, corrupt) == 4);
+        CHECK(fclose(corrupt) == 0);
+        SoaUiState ui2;
+        soa_ui_init(&ui2, dir);
+        CHECK(!soa_ui_slot_exists(&ui2, 0));
+        soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+        soa_core_get_state(&st);
+        CHECK(soa_ui_handle_input(&ui2, SOA_IN_LOAD, false, 0, 0, &st, NULL));
+        soa_core_get_state(&st);
+        CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && ui2.load_slot == 3 && ui2.skip_next_autosave);
+        ui2.load_slot = 0;
+        ui2.load_slot_explicit = true;
+        CHECK(!soa_ui_load_game(&ui2, 0));
+        CHECK(ui2.load_slot == 0);
+        ui2.load_slot_explicit = false;
+        CHECK(soa_ui_load_game(&ui2, 0));
+        CHECK(ui2.load_slot == 3);
+        ui2.skip_next_autosave = false;
+        soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+        ui2.menu_focus = 1;
+        ui_nav(&ui2, SOA_NAV_LEFT);
+        CHECK(ui2.load_slot == 2);
+        CHECK(ui2.load_slot_explicit && soa_ui_slot_exists(&ui2, ui2.load_slot));
+        ui_nav(&ui2, SOA_NAV_CONFIRM);
+        soa_core_get_state(&st);
+        CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && ui2.skip_next_autosave);
+        {
+            void *save_ptr = NULL;
+            uint32_t bytes = 0;
+            static uint8_t zero_save[SOA_SAVE_CAP];
+            static uint8_t live_save[SOA_SAVE_CAP];
+            soa_core_get_save_span(&save_ptr, &bytes);
+            CHECK(save_ptr != NULL && bytes > 0 && bytes <= sizeof(zero_save));
+            uint32_t hdr[3] = {0x31564153u, bytes, 2166136261u};
+            for (uint32_t i = 0; i < bytes; ++i) hdr[2] = (hdr[2] ^ zero_save[i]) * 16777619u;
+            corrupt = fopen(corrupt_path, "wb");
+            CHECK(corrupt != NULL);
+            CHECK(fwrite(hdr, sizeof(hdr), 1, corrupt) == 1);
+            CHECK(fwrite(zero_save, 1, bytes, corrupt) == bytes);
+            CHECK(fclose(corrupt) == 0);
+            memcpy(live_save, save_ptr, bytes);
+            SoaCoreState before = {0}, after = {0};
+            soa_core_get_state(&before);
+            CHECK(!soa_ui_slot_exists(&ui2, 0));
+            CHECK(!soa_ui_load_slot(&ui2, 0));
+            soa_core_get_state(&after);
+            CHECK(memcmp(&before, &after, sizeof(before)) == 0);
+            CHECK(memcmp(live_save, save_ptr, bytes) == 0);
+            soa_core_set_screen(SOA_SCREEN_MAIN_MENU);
+            SoaUiState invalid_continue;
+            soa_ui_init(&invalid_continue, dir);
+            invalid_continue.menu_focus = 7;
+            ui_nav(&invalid_continue, SOA_NAV_CONFIRM);
+            soa_core_get_state(&st);
+            CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && invalid_continue.load_slot == 3);
+        }
+        ui_cont.save_slot = 1;
+        ui_cont.load_slot = 2;
+        ui_cont.load_slot_explicit = true;
+        CHECK(soa_ui_save_game(&ui_cont, 0));
+        CHECK(ui_cont.load_slot == 1 && ui_cont.load_slot_explicit);
+        CHECK(soa_ui_load_game(&ui_cont, 0));
+        ui_cont.load_slot = 0;
+        ui_cont.load_slot_explicit = true;
+        CHECK(soa_ui_save_slot(&ui_cont, 2));
+        CHECK(ui_cont.load_slot == 2 && ui_cont.load_slot_explicit);
+        {
+            static uint8_t vault_a[32768], vault_b[32768];
+            void *vault_ptr = NULL;
+            uint32_t vault_bytes = 0;
+            soa_core_start_new_game(0, 1, 0, 0);
+            soa_core_get_vault_span(&vault_ptr, &vault_bytes);
+            CHECK(vault_ptr != NULL && vault_bytes > 0 && vault_bytes <= sizeof(vault_a));
+            memcpy(vault_a, vault_ptr, vault_bytes);
+            CHECK(soa_ui_save_slot(&ui_cont, 0));
+            CHECK(soa_core_vault_deposit_first());
+            memcpy(vault_b, vault_ptr, vault_bytes);
+            CHECK(memcmp(vault_a, vault_b, vault_bytes) != 0);
+            CHECK(soa_ui_save_slot(&ui_cont, 1));
+            CHECK(soa_ui_load_slot(&ui_cont, 0));
+            CHECK(memcmp(vault_ptr, vault_a, vault_bytes) == 0);
+            CHECK(soa_ui_load_slot(&ui_cont, 1));
+            CHECK(memcmp(vault_ptr, vault_b, vault_bytes) == 0);
+        }
+        const char *names[] = {"avalon_save.bin", "avalon_save_2.bin", "avalon_save_3.bin", "avalon_autosave.bin"};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            char path[128];
+            (void)snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+            CHECK(unlink(path) == 0);
+        }
+        CHECK(rmdir(dir) == 0);
+    }
+    CHECK(check_invalid_vault_load() == 0);
     CHECK(check_controller_ui() == 0);
     {
         SoaUiState ui;
@@ -1016,6 +1621,8 @@ int main(int argc, char **argv) {
     CHECK(check_controller_chords() == 0);
     CHECK(check_touch_gestures() == 0);
     CHECK(check_display_config() == 0);
+    CHECK(check_rgb565_shading_exact() == 0);
+    CHECK(check_pox_span_simd_parity() == 0);
     CHECK(check_core_audio(pak_path) == 0);
     static unsigned char off[1064u * 600u * 3u], on[1064u * 600u * 3u];
     CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "4:3", false, NULL, "P6\n800 600\n255\n", 800u * 600u, NULL) == 0);

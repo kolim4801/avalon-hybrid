@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.6 — 2026-12-22
+
+- **4-thread horizontal-band renderer (`SOA_RENDER_THREADS`):** Persistent zero-heap 3-worker pthread pool (4-row-aligned bands, 1..4 threads), 16-entry static BMP cache, opaque BMP row `memcpy`, cached static tile/prop lighting (with runtime ambient evaluation), and stable bottom-up O(N log N) depth merge sort (with stable insertion-sort fallback above 2048 items).
+- **Bit-exact NEON/SSE2 POX blitter:** Division-free RGB565 shading, pre-clipped RLE spans, endian-portable RLE decode, overlap-safe fast-span fallback, UBSan-safe 8-px NEON/SSE2 paths, and selective `-O3` / `-O3 -mtune=cortex-a35` tuning on hot routines with `-Os` on cold/reference routines and `-Wl,--as-needed`.
+- **GLES2 ping-pong upload & audio buses:** Ping-pong RGB565 streaming texture upload to avoid GPU pipeline stalls, audio micro-ramp click suppression, and independent music/SFX bus volumes.
+- **Smooth camera, QoL & atomic multi-slot saves:** Critically-damped camera follow, gamepad rumble feedback, enhanced loot tooltips (including charms), quick-heal shortcut, atomic `LOCK_EX` multi-slot saves (`[?]` unassigned protection), legacy container/save compatibility, and expanded Display/Audio settings.
+- **Exhaustive parity tests:** Added exhaustive RGB565 shading checks, scalar-vs-SIMD span parity (all 5 blend modes, odd counts, unaligned/overlapping buffers, edge lights), and warmed 1T-vs-4T zero-heap (`g_tracked_allocs == 0u`) world render parity at `4:3` and `16:9`.
+
 ## v1.0.5 — 2026-12-16
 
 - **Handheld OSK:** Suppressed the screen keyboard with `SDL_HINT_ENABLE_SCREEN_KEYBOARD` and gated text input strictly to active hero name editing.

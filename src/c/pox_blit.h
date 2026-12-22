@@ -15,9 +15,12 @@ static inline uint16_t soa_rgb565_shade_blend(uint16_t src, uint16_t light, uint
     uint32_t lg = (light >> 5) & 63u;
     uint32_t lb = light & 31u;
 
-    uint32_t tr = (r5 * lr) / 31u;
-    uint32_t tg = (g6 * lg) / 63u;
-    uint32_t tb = (b5 * lb) / 31u;
+    uint32_t rp = r5 * lr;
+    uint32_t gp = g6 * lg;
+    uint32_t bp = b5 * lb;
+    uint32_t tr = (rp + (rp >> 5) + 1u) >> 5;
+    uint32_t tg = (gp + (gp >> 6) + 1u) >> 6;
+    uint32_t tb = (bp + (bp >> 5) + 1u) >> 5;
 
     uint32_t dr, dg, db;
     uint32_t r, g, b;
@@ -42,10 +45,15 @@ static inline uint16_t soa_rgb565_shade_blend(uint16_t src, uint16_t light, uint
         case SOA_BLEND_OPAQUE:
         case SOA_BLEND_UI_RECT:
         case SOA_BLEND_UI_GLYPH:
-        default:
-            return (uint16_t)((tr << 11) | (tg << 5) | tb);
+            break;
     }
+    return (uint16_t)((tr << 11) | (tg << 5) | tb);
 }
+
+/* The fast span matches the scalar sequential order for overlapping buffers;
+ * non-overlapping buffers use the SIMD/memcpy fast path. */
+void soa_pox_blit_span_scalar_ref(uint16_t *dst, const uint16_t *src, uint32_t count, uint16_t light_rgb565, SoaBlendMode blend);
+void soa_pox_blit_span_fast(uint16_t *dst, const uint16_t *src, uint32_t count, uint16_t light_rgb565, SoaBlendMode blend);
 
 bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn);
 

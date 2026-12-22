@@ -4,9 +4,139 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define SOA_COLD_OS __attribute__((optimize("Os"), noinline))
+#else
+#define SOA_COLD_OS
+#endif
+
 /* Helper: min/max macro / inline functions */
 static inline int32_t soa_min_i32(int32_t a, int32_t b) { return a < b ? a : b; }
 static inline int32_t soa_max_i32(int32_t a, int32_t b) { return a > b ? a : b; }
+
+SOA_COLD_OS void soa_pox_blit_span_scalar_ref(uint16_t *dst, const uint16_t *src, uint32_t count, uint16_t light_rgb565, SoaBlendMode blend)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        dst[i] = soa_rgb565_shade_blend(src[i], light_rgb565, dst[i], blend);
+    }
+}
+
+void soa_pox_blit_span_fast(uint16_t *dst, const uint16_t *src, uint32_t count, uint16_t light_rgb565, SoaBlendMode blend)
+{
+    if (count == 0) return;
+
+    size_t bytes = (size_t)count * sizeof(uint16_t);
+    uintptr_t pa = (uintptr_t)dst, pb = (uintptr_t)src;
+    if ((pa >= pb && pa - pb < bytes) || (pb >= pa && pb - pa < bytes)) {
+        soa_pox_blit_span_scalar_ref(dst, src, count, light_rgb565, blend);
+        return;
+    }
+
+    switch (blend) {
+        case SOA_BLEND_SHADOW50:
+        case SOA_BLEND_ADDITIVE:
+            break;
+        case SOA_BLEND_OPAQUE:
+        case SOA_BLEND_UI_RECT:
+        case SOA_BLEND_UI_GLYPH:
+            if (light_rgb565 == 0xFFFFu) {
+                memcpy(dst, src, (size_t)count * sizeof(uint16_t));
+                return;
+            }
+            if (light_rgb565 == 0x0000u) {
+                memset(dst, 0, (size_t)count * sizeof(uint16_t));
+                return;
+            }
+            break;
+    }
+
+    uint32_t i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(__SSE2__)
+    alignas(16) uint16_t tmp_src[8], tmp_dst[8];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint16x8_t max5 = vdupq_n_u16(31u);
+    const uint16x8_t max6 = vdupq_n_u16(63u);
+    const uint16x8_t lr = vdupq_n_u16(light_rgb565 >> 11);
+    const uint16x8_t lg = vdupq_n_u16((light_rgb565 >> 5) & 63u);
+    const uint16x8_t lb = vdupq_n_u16(light_rgb565 & 31u);
+    const uint16x8_t one = vdupq_n_u16(1u);
+    const uint16x8_t avg_mask = vdupq_n_u16(0xF7DEu);
+#elif defined(__SSE2__)
+    const __m128i max5 = _mm_set1_epi16(31);
+    const __m128i max6 = _mm_set1_epi16(63);
+    const __m128i lr = _mm_set1_epi16(light_rgb565 >> 11);
+    const __m128i lg = _mm_set1_epi16((light_rgb565 >> 5) & 63u);
+    const __m128i lb = _mm_set1_epi16(light_rgb565 & 31u);
+    const __m128i one = _mm_set1_epi16(1);
+    const __m128i avg_mask = _mm_set1_epi16((int16_t)0xF7DEu);
+#endif
+
+    for (; count - i >= 8; i += 8) {
+        memcpy(tmp_src, src + i, sizeof(tmp_src));
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint16x8_t s = vld1q_u16(tmp_src);
+        uint16x8_t rp = vmulq_u16(vshrq_n_u16(s, 11), lr);
+        uint16x8_t gp = vmulq_u16(vandq_u16(vshrq_n_u16(s, 5), max6), lg);
+        uint16x8_t bp = vmulq_u16(vandq_u16(s, max5), lb);
+        uint16x8_t r = vshrq_n_u16(vaddq_u16(vaddq_u16(rp, vshrq_n_u16(rp, 5)), one), 5);
+        uint16x8_t g = vshrq_n_u16(vaddq_u16(vaddq_u16(gp, vshrq_n_u16(gp, 6)), one), 6);
+        uint16x8_t b = vshrq_n_u16(vaddq_u16(vaddq_u16(bp, vshrq_n_u16(bp, 5)), one), 5);
+        uint16x8_t t;
+
+        if (blend == SOA_BLEND_ADDITIVE) {
+            memcpy(tmp_dst, dst + i, sizeof(tmp_dst));
+            uint16x8_t d = vld1q_u16(tmp_dst);
+            r = vminq_u16(vaddq_u16(r, vshrq_n_u16(d, 11)), max5);
+            g = vminq_u16(vaddq_u16(g, vandq_u16(vshrq_n_u16(d, 5), max6)), max6);
+            b = vminq_u16(vaddq_u16(b, vandq_u16(d, max5)), max5);
+        }
+        t = vorrq_u16(vorrq_u16(vshlq_n_u16(r, 11), vshlq_n_u16(g, 5)), b);
+        if (blend == SOA_BLEND_SHADOW50) {
+            memcpy(tmp_dst, dst + i, sizeof(tmp_dst));
+            uint16x8_t d = vld1q_u16(tmp_dst);
+            t = vaddq_u16(vandq_u16(t, d), vshrq_n_u16(vandq_u16(veorq_u16(t, d), avg_mask), 1));
+        }
+        vst1q_u16(tmp_dst, t);
+#elif defined(__SSE2__)
+        __m128i s;
+        memcpy(&s, tmp_src, sizeof(s));
+        __m128i rp = _mm_mullo_epi16(_mm_srli_epi16(s, 11), lr);
+        __m128i gp = _mm_mullo_epi16(_mm_and_si128(_mm_srli_epi16(s, 5), max6), lg);
+        __m128i bp = _mm_mullo_epi16(_mm_and_si128(s, max5), lb);
+        __m128i r = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(rp, _mm_srli_epi16(rp, 5)), one), 5);
+        __m128i g = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(gp, _mm_srli_epi16(gp, 6)), one), 6);
+        __m128i b = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(bp, _mm_srli_epi16(bp, 5)), one), 5);
+
+        if (blend == SOA_BLEND_ADDITIVE) {
+            memcpy(tmp_dst, dst + i, sizeof(tmp_dst));
+            __m128i d;
+            memcpy(&d, tmp_dst, sizeof(d));
+            /* The channel sums fit in signed 16-bit lanes. */
+            r = _mm_min_epi16(_mm_add_epi16(r, _mm_srli_epi16(d, 11)), max5);
+            g = _mm_min_epi16(_mm_add_epi16(g, _mm_and_si128(_mm_srli_epi16(d, 5), max6)), max6);
+            b = _mm_min_epi16(_mm_add_epi16(b, _mm_and_si128(d, max5)), max5);
+        }
+        __m128i t = _mm_or_si128(_mm_or_si128(_mm_slli_epi16(r, 11), _mm_slli_epi16(g, 5)), b);
+        if (blend == SOA_BLEND_SHADOW50) {
+            memcpy(tmp_dst, dst + i, sizeof(tmp_dst));
+            __m128i d;
+            memcpy(&d, tmp_dst, sizeof(d));
+            t = _mm_add_epi16(_mm_and_si128(t, d), _mm_srli_epi16(_mm_and_si128(_mm_xor_si128(t, d), avg_mask), 1));
+        }
+        memcpy(tmp_dst, &t, sizeof(tmp_dst));
+#endif
+        memcpy(dst + i, tmp_dst, sizeof(tmp_dst));
+    }
+#endif
+
+    soa_pox_blit_span_scalar_ref(dst + i, src + i, count - i, light_rgb565, blend);
+}
 
 bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
 {
@@ -58,9 +188,15 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
     int32_t cx1 = soa_min_i32(fb_w, clip_x1);
     int32_t cy1 = soa_min_i32(fb_h, clip_y1);
 
+    int64_t min_lx = (int64_t)cx0 - ox;
+    int64_t max_lx = (int64_t)cx1 - ox;
+    if (min_lx < 0) min_lx = 0;
+    if (max_lx > fh->width) max_lx = fh->width;
+
     int32_t draw_y0 = soa_max_i32(oy, cy0);
     int32_t draw_y1 = soa_min_i32(oy + (int32_t)fh->height, cy1);
 
+    alignas(16) uint16_t span_buf[128];
     uint64_t pixels_drawn_local = 0;
     const SoaScanlineEntry *lut = (const SoaScanlineEntry *)(data + fh->scanline_lut_off);
     const uint8_t *rle_base = data + fh->rle_off;
@@ -88,18 +224,34 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
                 uint32_t cnt = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
                 p += 4;
                 if ((size_t)(p_end - p) / 2 < cnt) break;
-                for (uint32_t i = 0; i < cnt; ++i) {
-                    uint16_t src_px = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-                    p += 2;
-                    int64_t screen_lx = (int64_t)ox + lx;
-                    if (lx >= 0 && lx < fh->width && screen_lx >= cx0 && screen_lx < cx1) {
-                        size_t fb_idx = (size_t)sy * (size_t)fb_w + (size_t)screen_lx;
-                        uint16_t dst_px = fb_rgb565[fb_idx];
-                        fb_rgb565[fb_idx] = soa_rgb565_shade_blend(src_px, light_rgb565, dst_px, blend_mode);
-                        pixels_drawn_local++;
+                int64_t span_end = lx + (int64_t)cnt;
+                int64_t draw_lx0 = lx > min_lx ? lx : min_lx;
+                int64_t draw_lx1 = span_end < max_lx ? span_end : max_lx;
+                if (draw_lx0 < draw_lx1) {
+                    uint32_t draw_count = (uint32_t)(draw_lx1 - draw_lx0);
+                    const uint8_t *span_src = p + (size_t)(draw_lx0 - lx) * sizeof(uint16_t);
+                    size_t fb_idx = (size_t)sy * (size_t)fb_w + (size_t)(ox + draw_lx0);
+                    for (uint32_t chunk_off = 0; chunk_off < draw_count;) {
+                        uint32_t chunk = draw_count - chunk_off;
+                        if (chunk > sizeof(span_buf) / sizeof(span_buf[0])) {
+                            chunk = sizeof(span_buf) / sizeof(span_buf[0]);
+                        }
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                        for (uint32_t k = 0; k < chunk; ++k) {
+                            const uint8_t *px_p = span_src + (size_t)(chunk_off + k) * sizeof(uint16_t);
+                            span_buf[k] = (uint16_t)((uint16_t)px_p[0] | ((uint16_t)px_p[1] << 8));
+                        }
+#else
+                        memcpy(span_buf, span_src + (size_t)chunk_off * sizeof(uint16_t), (size_t)chunk * sizeof(uint16_t));
+#endif
+                        soa_pox_blit_span_fast(fb_rgb565 + fb_idx + chunk_off, span_buf, chunk, light_rgb565, blend_mode);
+                        chunk_off += chunk;
                     }
-                    lx++;
+                    pixels_drawn_local += (uint64_t)draw_count;
                 }
+                /* A later signed skip may bring lx back into the clip. */
+                p += (size_t)cnt * 2u;
+                lx = span_end;
             } else if (opcode == 2) {
                 if ((size_t)(p_end - p) < 4) break;
                 int32_t skip = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
@@ -117,7 +269,7 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
     return true;
 }
 
-bool soa_pox_blit_cmds(const SoaPakMapping *pak, const SoaDrawCmd *cmds, uint32_t cmd_count, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
+SOA_COLD_OS bool soa_pox_blit_cmds(const SoaPakMapping *pak, const SoaDrawCmd *cmds, uint32_t cmd_count, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
 {
     if (!pak || (!cmds && cmd_count > 0) || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) {
         return false;
@@ -145,7 +297,7 @@ static bool soa_is_layer_back(const SoaPoxHeader *hdr, uint16_t frame_idx)
     return (hdr->back_layer_mask[frame_idx >> 3] & (1u << (frame_idx & 7))) != 0;
 }
 
-bool soa_pox_blit_character_layered(const SoaPakMapping *pak, uint32_t pox_alc_asset_id, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, const uint32_t equip_overrides[17], uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
+SOA_COLD_OS bool soa_pox_blit_character_layered(const SoaPakMapping *pak, uint32_t pox_alc_asset_id, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, const uint32_t equip_overrides[17], uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
 {
     if (!pak || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) {
         return false;
@@ -230,7 +382,7 @@ bool soa_pox_blit_character_layered(const SoaPakMapping *pak, uint32_t pox_alc_a
     return true;
 }
 
-bool soa_write_rgb565_ppm(const char *path, const uint16_t *fb_rgb565, int32_t w, int32_t h)
+SOA_COLD_OS bool soa_write_rgb565_ppm(const char *path, const uint16_t *fb_rgb565, int32_t w, int32_t h)
 {
     if (!path || !fb_rgb565 || w <= 0 || h <= 0) {
         return false;

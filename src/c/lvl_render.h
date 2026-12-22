@@ -67,9 +67,12 @@ typedef struct SoaRenderView {
     int32_t click_world_y;
     uint32_t click_ms;
     uint32_t now_ms;
+    uint8_t input_source;
+    bool pad_cursor_active;
     uint8_t fade_alpha;       /* 0=normal, 1..255 darken */
     bool has_cam_override;
     bool show_hover;
+    bool show_interact_prompt;
     bool show_loot_labels;
     bool show_minimap;
     const SoaFloatingText *fx_items;
@@ -146,6 +149,9 @@ void soa_draw_box_border_rgb565(
     int32_t h,
     uint16_t fill_col,
     uint16_t border_col);
+
+void soa_lvl_render_pool_init(uint32_t threads);
+void soa_lvl_render_pool_shutdown(void);
 
 void soa_lvl_render_world(
     const SoaPakMapping *pak,

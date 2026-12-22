@@ -44,6 +44,11 @@ package SoA.Items is
    pragma Compile_Time_Error
      (Item_Instance'Size /= 160, "Item_Instance must be exact 20 bytes");
 
+   function Valid_Item_Instance (It : Item_Instance) return Boolean;
+   function Valid_Item_With_Pak
+     (Pak_Base : System.Address; Pak_Size : U64; Header : Pak_Header;
+      Has_Pak : Boolean; It : Item_Instance) return Boolean;
+
    type Backpack_Grid is array (0 .. Backpack_W - 1, 0 .. Backpack_H - 1) of U16;
    type Backpack_Items_Arr is array (0 .. Max_Backpack_Items - 1) of Item_Instance;
    type Reliquary_Grid is array (0 .. Reliquary_W - 1, 0 .. Reliquary_H - 1) of U8;
@@ -175,6 +180,14 @@ package SoA.Items is
       Target_Mask    : U8;
       Ok        : out Boolean);
 
+   procedure Compute_Single_Item_Stats
+     (Pak_Base : System.Address; Pak_Size : U64; Header : Pak_Header;
+      It : Item_Instance; Has_Slot : Boolean; Known_Slot : Equip_Slot;
+      Out_Dmg_Min, Out_Dmg_Max : out Dmg_Array;
+      Out_Def, Out_Res_Pct : out Res_Array;
+      Out_Stat_Idx : out U8; Out_Stat_Delta, Out_Mastery : out I16;
+      Ok : out Boolean);
+
    procedure Compute_Gear_Totals
      (Pak_Base  : System.Address;
       Pak_Size  : U64;
@@ -191,6 +204,9 @@ package SoA.Items is
 
    --  1,000-slot Shared Citadel Vault (20 KB in Static Arena, persists across characters)
    function Vault_Byte_Size return U32;
+   function Validate_Vault_Buffer
+     (Buf : System.Address; Byte_Len : U32; Pak_Base : System.Address;
+      Pak_Size : U64; Header : Pak_Header; Has_Pak : Boolean) return Boolean;
    procedure Reset_Shared_Vault;
    procedure Init_Shared_Vault;
    procedure Vault_Deposit (Slot : U16; Item : Item_Instance; Ok : out Boolean);

@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 #define SOA_BOOT_CONFIG_MAGIC 0x534F4142u /* "SOAB" */
+#define SOA_SAVE_CAP (512u * 1024u)
 
 typedef struct SoaByteSpan {
     const uint8_t *ptr;
