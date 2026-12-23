@@ -1,4 +1,4 @@
-# avalon-hybrid — Mega-Avalon v1.0.6
+# avalon-hybrid — Mega-Avalon v1.0.7
 
 A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bilingual SoAmigos Anthology campaign set.
 
@@ -6,19 +6,19 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 
 `avalon-hybrid` is `GPL-3.0-or-later` clean-room software. It ships **zero** original game data, artwork, maps, audio, dialogue, videos, or original executables. To play, you need your own legal copy of [Siege of Avalon: Anthology on GOG](https://www.gog.com/game/siege_of_avalon_anthology). This is an independent non-commercial preservation project by **Hedgehog Studios**, unaffiliated with Digital Tome, SNEG, or GOG.com. See [LEGAL.md](LEGAL.md).
 
-## Official Links (v1.0.6)
+## Official Links (v1.0.7)
 
-- Website, Guides & Downloads (`v1.0.0 .. v1.0.6`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
+- Website, Guides & Downloads (`v1.0.0 .. v1.0.7`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
 - Good Old Games Dev Portal: https://goodoldgames.dev
 - Documentation Subpages: [Guides & Screenshots](https://goodoldgames.dev/en/page/siege-of-avalon-guides-and-screenshots) · [7 Bilingual Mods](https://goodoldgames.dev/en/page/siege-of-avalon-mods-and-campaigns) · [D2 ARPG & Combat](https://goodoldgames.dev/en/page/siege-of-avalon-arpg-and-mechanics) · [Engine & Controls](https://goodoldgames.dev/en/page/siege-of-avalon-architecture-and-controls) · [Changelog & Credits](https://goodoldgames.dev/en/page/siege-of-avalon-changelog-and-credits)
 - YouTube Deep-Dive (9:00): https://www.youtube.com/watch?v=hUoAsi7Aops
 - YouTube Companion Short (0:47): https://www.youtube.com/shorts/gE94ERYidN0
-- `v1.0.0 .. v1.0.6` Devlog: https://goodoldgames.dev/en/post/devlog-siege-of-avalon-v100-ada2022-c23-arpg-bilingual-mods
+- `v1.0.0 .. v1.0.7` Devlog: https://goodoldgames.dev/en/post/devlog-siege-of-avalon-v100-ada2022-c23-arpg-bilingual-mods
 - Bug Forum & Community Hub: [Bug Forum (`#bugreport`)](https://goodoldgames.dev/en/social/hashtag/bugreport?content_type=thread) · [Port Forum Hub](https://goodoldgames.dev/en/social)
 - Support / Donate: [Donate & Support](https://goodoldgames.dev/en/page/donate)
 - Public Source Repository: [kolim4801/avalon-hybrid](https://github.com/kolim4801/avalon-hybrid)
 
-## Key Features (v1.0.6)
+## Key Features (v1.0.7)
 
 - **Clean-Room Ada 2022 + C23 Fixed `16 MB` Zero-Heap Engine:** Deterministic `25 Hz` Ada 2022 simulation (`SoA.Combat`, `SoA.Items`, `SoA.World`, `SoA.Campaign`) and `60/120 Hz` interpolated C23/SDL2/Vulkan/DRM-KMS renderer (< 600 KiB stripped binary on both x86_64 and aarch64).
 - **28 Chapters & All 7 Finished Bilingual DE/EN SoAmigos Anthology Mods (`mods_soamigos.toml`):** `680` maps, `1,300` `.cnv` scripts and `39,000` assets, with `story:` prefix namespacing, 7 map bridges, non-destructive 3-way `.lvl` merge, live `L` DE/EN switch and `M` mod menu.
@@ -41,15 +41,34 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 - **JA2-Style Display Modes, Seamless Parchment Widescreen, Gamepad & Touch:** `F10` panel; `Shift+F11` for Linear, Sharp Pixel, Integer Sharp or CRT Scanlines; `Alt+F11` for `4:3` `800x600`, `16:10` `960x600` or `16:9` `1064x600`; `F11`/`Alt+Enter` fullscreen; `Ctrl+F11` stretch; `N` minimap. SDL2 controller bindings: Left Stick/D-Pad, Right Stick, A/B/X/Y, LT+A/B/X/Y, LB swap, RB/RT cast, Start pause, LB+Start display, Back inventory, LB+Back mods, L3 stats and R3 minimap. Touch supports tap, long-press, pan and pinch.
 - **Original-Style 4:3 Citadel Parchment Borders & Pillarbox Touchscreen Controls:** Centered 800x600 4:3 presentation framed inside 1064x600 with 132px bottombar.bmp parchment side panels, screen-matched crimson-mahogany stone (menus) and carved bronze-wood (in-game) trims, and engraved sepia plaques (Decorative Folio mode for mouse/gamepad, and the v1.0.2 innovative zero-duplicate 4:3 Touch Bezel removing duplicate HUD buttons (`Inv`, `Char`, `Map`, `Cast`, `Save`, double `Disp`) while adding context-aware `BORDER_TOUCH_GAME`, `BORDER_TOUCH_DIALOGUE` (Choices `1-6`), and `BORDER_TOUCH_PANEL` (`Close` / `Confirm` / `Swap`), Instant Right-Click Tap Latch, Dual-Mode Compass Rose (Walk vs. Scout camera panning even while paused + auto recenter), Stealth Sync, Companion Doctrine, Loot Labels, `2x2` Quick-Cast `5-8`, Live `EN/DE` toggle, and Smart Action). Toggled via F10 Display (4:3 Borders), `--borders` / `--no-borders`, `--touch-overlay on|off|auto`, or `SOA_BORDERS`. Widescreen `16:10` (`960x600`) and `16:9` (`1064x600`) stay 100% border-free.
 - **Pure-C11 SDL2 Setup Wizard (`avalon-setup-gui`) & Offline `.run` / `.tar.gz` Installers:** `--cli` supports `--gog-installer`, `--original`, `--data-dir`, `--mods-dir`, `--lang`, `--ruleset`, `--visual`, `--aspect`, `--fullscreen`, `--no-launcher`, `--game-dir`, `--cover-overwrite` and `--force`.
-- **3-Round Win32 VM Parity & Platform Status:** Single-player RPG; Linux `x86_64` built, tested (`make test-all`) and isolated `.run --cli` E2E verified; `v1.0.6` is also deployed and smoke-tested with live hardware GPU verification on MSI Claw handheld (Intel LNL, with `300x450` AVIF launcher menu card) and Khadas VIM1S Linux ARM64 (Mali-G31 Panfrost), plus 20-language `goodoldgames.dev` localization sync. Windows `x64` and macOS `arm64` are not shipped in `v1.0.6`.
+- **3-Round Win32 VM Parity & Platform Status:** `v1.0.7` is built, tested (`make test-all`), and deployed/live-verified on Khadas VIM1S ARM64 (Mali-G31 Panfrost). MSI Claw remains verified on `v1.0.6`; it was offline during the `v1.0.7` rollout and its update is pending the next wakeup.
+
+## v1.0.7 Smoothness & VIM1S Benchmark
+
+Stripped binary sizes: `build/release/avalon` **450,560 B** (vs `v1.0.6` 605,336 B: −154,776 B / −25.6%); `build/release/soa-pack` **166,624 B**; `build/release/avalon-setup-gui` **43,840 B**; `build/aarch64/avalon` **467,040 B** (vs `v1.0.6` 600,600 B: −133,560 B / −22.2%, generic 64 KB-page AArch64 alignment); `build/aarch64/soa-pack` **199,392 B**; `build/aarch64/avalon-setup-gui` **68,504 B**.
+
+Khadas VIM1S headless, 120 frames, median of 3 runs, `/proc/uptime` 10 ms precision, identical thermal state right before/after deploy:
+
+| Mode | v1.0.6 | v1.0.7 | Change | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| 4:3 1T | 2,770 ms (43.32 FPS) | 2,550 ms (47.06 FPS) | −220 ms / −7.9% | 1.09× |
+| 4:3 4T | 1,860 ms (64.52 FPS) | 1,520 ms (78.95 FPS) | −340 ms / −18.3% | 1.22× |
+| 4:3 `--borders` 1T | 3,120 ms (38.46 FPS) | 2,570 ms (46.69 FPS) | −550 ms / −17.6% | 1.21× |
+| 4:3 `--borders` 4T | 2,290 ms (52.40 FPS) | 1,650 ms (72.73 FPS) | −640 ms / −27.9% | 1.39× |
+| 16:9 1T | 3,480 ms (34.48 FPS) | 3,210 ms (37.38 FPS) | −270 ms / −7.8% | 1.08× |
+| 16:9 4T | 2,210 ms (54.30 FPS) | 1,900 ms (63.16 FPS) | −310 ms / −14.0% | 1.16× |
+
+`SOA_HEADLESS_NOSLEEP=1`, 4T (pure CPU render + startup, v1.0.7 only): 4:3 **1,500 ms (80.00 FPS)**; 4:3 `--borders` **1,650 ms (72.73 FPS)**; 16:9 **1,960 ms (61.22 FPS)**. Deployed v1.0.7 SHA-256: `aa75efdec09075a1b07a8f694363c4f02734e882a4312d7d94bcad018a126664`.
+
+Live 4s smoke: `gles2-direct (Mali-G31 (Panfrost); OpenGL ES 3.1 Mesa 25.0.7-2+deb13u1; hw=1; vsync=1)`, `alsa-mmap-hw` `RUNNING`, `PS_AFTER=NONE`, `/mnt/games ro,noatime`.
 
 ## Quick Start (.run Setup Wizard)
 ```sh
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.6-linux-x86_64.run &&
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.6-SHA256SUMS-x86_64.txt &&
-grep '  avalon-native-port-1.0.6-linux-x86_64\.run$' avalon-native-port-1.0.6-SHA256SUMS-x86_64.txt | sha256sum -c - &&
-chmod +x avalon-native-port-1.0.6-linux-x86_64.run &&
-./avalon-native-port-1.0.6-linux-x86_64.run
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.7-linux-x86_64.run &&
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.7-SHA256SUMS-x86_64.txt &&
+grep '  avalon-native-port-1.0.7-linux-x86_64\.run$' avalon-native-port-1.0.7-SHA256SUMS-x86_64.txt | sha256sum -c - &&
+chmod +x avalon-native-port-1.0.7-linux-x86_64.run &&
+./avalon-native-port-1.0.7-linux-x86_64.run
 ```
 
 ## Build from source

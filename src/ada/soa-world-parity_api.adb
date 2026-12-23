@@ -197,18 +197,23 @@ package body Parity_Api is
       Ok : Boolean;
    begin
       if not Is_Charm (It) and then Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Items_Count > 0 then
-         for I in 0 .. 31 loop
-            declare
-               Candidate_Id : constant U16 := U16 ((U32 (S.Rng_Seed) + U32 (I)) mod Pak_Header_Cache.Items_Count);
-            begin
-               Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Candidate_Id), IR, Ok);
-               if Ok then
-                  It.Base_Id := Candidate_Id;
-                  Item_Box (Ctx, It.Base_Id, Out_W, Out_H);
-                  return;
-               end if;
-            end;
-         end loop;
+         declare
+            Item_Span : constant U32 := U32'Min (Pak_Header_Cache.Items_Count, 65_536);
+            Max_Probe : constant Natural := Natural (U32'Min (Item_Span, 256));
+         begin
+            for I in 0 .. Max_Probe - 1 loop
+               declare
+                  Candidate_Id : constant U16 := U16 ((U32 (S.Rng_Seed) + U32 (I)) mod Item_Span);
+               begin
+                  Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Candidate_Id), IR, Ok);
+                  if Ok and then IR.Inv_Pox_Asset_Id /= Invalid_Asset_Id then
+                     It.Base_Id := Candidate_Id;
+                     Item_Box (Ctx, It.Base_Id, Out_W, Out_H);
+                     return;
+                  end if;
+               end;
+            end loop;
+         end;
       end if;
       Out_W := 1;
       Out_H := 1;
@@ -484,7 +489,7 @@ begin
 end Select_Equip_Slot;
 
 function Get_Item_Effective_Stats
-  (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return Interfaces.C.Extensions.bool
+  (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return C_Bool
 is
    It : Item_Instance := (Base_Id => 0, others => <>);
    Found : Boolean := False;
@@ -502,7 +507,7 @@ is
 begin
    if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address
      or else Out_Min = Null_Address or else Out_Max = Null_Address or else Out_Def = Null_Address or else Out_Res_Pct = Null_Address
-   then return Interfaces.C.Extensions.bool (False); end if;
+   then return C_Bool'(False); end if;
    declare
       Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
       S : Save_World_Record with Address => Save_Ptr, Import => True;
@@ -511,9 +516,9 @@ begin
       Def_C : Res_C with Address => Out_Def, Import => True;
       Res_C_Out : Res_C with Address => Out_Res_Pct, Import => True;
    begin
-      if Ctx.Pak_Base = Null_Address then return Interfaces.C.Extensions.bool (False); end if;
+      if Ctx.Pak_Base = Null_Address then return C_Bool'(False); end if;
       Read_Pak_Header (Ctx.Pak_Base, Ctx.Pak_Size, Header, Ok);
-      if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+      if not Ok then return C_Bool'(False); end if;
       if Zone = 0 then
          for I in 0 .. Max_Backpack_Items - 1 loop
             if S.Gear.Backpack_Used (I) then
@@ -541,7 +546,7 @@ begin
             P_Ok : Boolean;
          begin
             Get_Entity (Player_Ent, P, P_Ok);
-            if not P_Ok then return Interfaces.C.Extensions.bool (False); end if;
+            if not P_Ok then return C_Bool'(False); end if;
             for Slot in 0 .. Max_Entities - 1 loop
                exit when Count >= 64;
                if Slot_Is_Valid (U16 (Slot)) then
@@ -564,7 +569,7 @@ begin
             end loop;
          end;
       end if;
-      if not Found then return Interfaces.C.Extensions.bool (False); end if;
+      if not Found then return C_Bool'(False); end if;
       if Zone /= 1 and then not Is_Charm (It) then
          declare
             IR : Item_Record;
@@ -574,12 +579,12 @@ begin
                Select_Equip_Slot (S, IR, Eq_Slot, Has_Slot);
             end if;
             if not Ok or else not Has_Slot then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
          end;
       end if;
       Compute_Single_Item_Stats (Ctx.Pak_Base, Ctx.Pak_Size, Header, It, Has_Slot, Eq_Slot, Lo, Hi, Def, Res_Pct, Stat_Idx, Stat_Delta, Mastery, Ok);
-      if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+      if not Ok then return C_Bool'(False); end if;
       for D in Dmg_Index loop Min_C (D) := I32 (Lo (D)); Max_C (D) := I32 (Hi (D)); end loop;
       for R in Res_Index loop Def_C (R) := I32 (Def (R)); Res_C_Out (R) := I32 (Res_Pct (R)); end loop;
       if Out_Charm /= Null_Address then
@@ -590,7 +595,7 @@ begin
             Values := (I32 (Stat_Idx), I32 (Stat_Delta), I32 (Mastery));
          end;
       end if;
-      return Interfaces.C.Extensions.bool (True);
+      return C_Bool'(True);
    end;
 end Get_Item_Effective_Stats;
 
@@ -651,17 +656,17 @@ end Get_Item_Effective_Stats;
       return Count;
    end Get_Container_Items;
 
-   function Container_Take (Slot_Idx : U8) return Interfaces.C.Extensions.bool is
+   function Container_Take (Slot_Idx : U8) return C_Bool is
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
          S   : Save_World_Record  with Address => Save_Ptr, Import => True;
       begin
          if not Container_In_Range (S) then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          declare
             CI      : constant Natural := Natural (S.Active_Container);
@@ -674,7 +679,7 @@ end Get_Item_Effective_Stats;
             Match_Exact_Leg, Match_Clip_Leg, Match_Clip_Def : Boolean := False;
          begin
             if not Containers (CI).Used or else Natural (Slot_Idx) >= Count then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
             for K in 0 .. Count - 1 loop
                if Containers (CI).Item_W (K) > 0 and then Containers (CI).Item_H (K) > 0 then
@@ -686,7 +691,7 @@ end Get_Item_Effective_Stats;
                end if;
             end loop;
             if Idx = Count then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
             if Is_Charm (Containers (CI).Items (Idx)) then
                if Containers (CI).Item_W (Idx) = 1 and then Containers (CI).Item_H (Idx) = 1 then
@@ -733,7 +738,7 @@ end Get_Item_Effective_Stats;
             if not Added then
                Set_Status (S, "Backpack full", "Rucksack voll");
                Touch_Hud (S);
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
             for K in Idx .. Count - 2 loop
                Containers (CI).Items (K) := Containers (CI).Items (K + 1);
@@ -885,23 +890,23 @@ end Get_Item_Effective_Stats;
             end;
             Set_Status (S, "Item taken", "Gegenstand genommen");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (True);
+            return C_Bool'(True);
          end;
       end;
    end Container_Take;
 
-   function Container_Take_All return Interfaces.C.Extensions.bool is
+   function Container_Take_All return C_Bool is
       Took : Boolean := False;
       Idx  : U8 := 0;
    begin
       if Save_Ptr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          S : Save_World_Record with Address => Save_Ptr, Import => True;
       begin
          if not Container_In_Range (S) then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          declare
             CI : constant Natural := Natural (S.Active_Container);
@@ -919,7 +924,7 @@ end Get_Item_Effective_Stats;
             if Took then
                Touch_Hud (S);
             end if;
-            return Interfaces.C.Extensions.bool (Took);
+            return C_Bool (Took);
          end;
       end;
    end Container_Take_All;
@@ -956,17 +961,17 @@ end Get_Item_Effective_Stats;
       end if;
    end Get_Container_Grid;
 
-   function Container_Put_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool is
+   function Container_Put_Backpack (Bp_Idx : U8) return C_Bool is
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
          S   : Save_World_Record  with Address => Save_Ptr, Import => True;
       begin
          if not Container_In_Range (S) then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          declare
             CI        : constant Natural := Natural (S.Active_Container);
@@ -978,7 +983,7 @@ end Get_Item_Effective_Stats;
             Found_Pos : Boolean := False;
          begin
             if not Containers (CI).Used or else Natural (Containers (CI).Item_Count) >= Max_Container_Items then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
             for I in 0 .. Max_Backpack_Items - 1 loop
                if S.Gear.Backpack_Used (I) then
@@ -991,19 +996,19 @@ end Get_Item_Effective_Stats;
                end if;
             end loop;
             if not Found_Bp then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
             Backpack_Item_Box (Ctx, S, Raw_Idx, IW, IH);
             if IW > U16 (Containers (CI).Grid_W) or else IH > U16 (Containers (CI).Grid_H) then
                Set_Status (S, "No room in container", "Kein Platz im Behälter");
                Touch_Hud (S);
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
             Find_Container_Space (CI, U8 (IW), U8 (IH), GX, GY, Found_Pos);
             if not Found_Pos then
                Set_Status (S, "No room in container", "Kein Platz im Behälter");
                Touch_Hud (S);
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
             declare
                New_Idx : constant Natural := Natural (Containers (CI).Item_Count);
@@ -1020,17 +1025,17 @@ end Get_Item_Effective_Stats;
             end;
             Set_Status (S, "Item stored", "Gegenstand verstaut");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (True);
+            return C_Bool'(True);
          end;
       end;
    end Container_Put_Backpack;
 
-   function Container_Put_All return Interfaces.C.Extensions.bool is
+   function Container_Put_All return C_Bool is
       Moved : Boolean := False;
       Skip  : Natural := 0;
    begin
       if Save_Ptr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          S : Save_World_Record with Address => Save_Ptr, Import => True;
@@ -1055,14 +1060,14 @@ end Get_Item_Effective_Stats;
          if Moved then
             Touch_Hud (S);
          end if;
-         return Interfaces.C.Extensions.bool (Moved);
+         return C_Bool (Moved);
       end;
    end Container_Put_All;
 
-   function Inv_Equip_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool is
+   function Inv_Equip_Backpack (Bp_Idx : U8) return C_Bool is
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -1081,7 +1086,7 @@ end Get_Item_Effective_Stats;
                Count := Count + 1;
             end if;
          end loop;
-         if not Found then return Interfaces.C.Extensions.bool (False); end if;
+         if not Found then return C_Bool'(False); end if;
          declare
             It          : constant Item_Instance := S.Gear.Backpack (Raw_Idx);
             IR          : Item_Record;
@@ -1091,9 +1096,9 @@ end Get_Item_Effective_Stats;
             if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Items_Count > 0 then
                Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (It.Base_Id), IR, IR_Ok);
             end if;
-            if not IR_Ok then return Interfaces.C.Extensions.bool (False); end if;
+            if not IR_Ok then return C_Bool'(False); end if;
             Select_Equip_Slot (S, IR, Target_Slot, IR_Ok);
-            if not IR_Ok then return Interfaces.C.Extensions.bool (False); end if;
+            if not IR_Ok then return C_Bool'(False); end if;
             declare
                Old_Pres : Boolean;
                Old_It : Item_Instance;
@@ -1121,7 +1126,7 @@ end Get_Item_Effective_Stats;
                      Add_To_Backpack (S.Gear, It, NW, NH, Dummy);
                      Set_Status (S, "No space to swap item", "Kein Platz zum Tauschen");
                      Touch_Hud (S);
-                     return Interfaces.C.Extensions.bool (False);
+                     return C_Bool'(False);
                   end if;
                end if;
 
@@ -1142,16 +1147,16 @@ end Get_Item_Effective_Stats;
                end if;
                Refresh_Hero_Stats (Ctx, S);
                Touch_Hud (S);
-               return Interfaces.C.Extensions.bool (True);
+               return C_Bool'(True);
             end;
          end;
       end;
    end Inv_Equip_Backpack;
 
-   function Inv_Unequip_Slot (Equip_Slot_U8 : U8) return Interfaces.C.Extensions.bool is
+   function Inv_Unequip_Slot (Equip_Slot_U8 : U8) return C_Bool is
    begin
       if Equip_Slot_U8 > 16 or else Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -1172,13 +1177,13 @@ end Get_Item_Effective_Stats;
             Pres := S.Gear.Equip_Present (Slot);
             It   := S.Gear.Equip (Slot);
          end if;
-         if not Pres then return Interfaces.C.Extensions.bool (False); end if;
+         if not Pres then return C_Bool'(False); end if;
          Item_Box_Resolved (Ctx, It, IW, IH);
          Add_To_Backpack (S.Gear, It, IW, IH, Added);
          if not Added then
             Set_Status (S, "Backpack full", "Rucksack voll");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          if Slot = Slot_Weapon and then S.Gear.Using_Alt_Set then
@@ -1190,14 +1195,14 @@ end Get_Item_Effective_Stats;
          end if;
          Refresh_Hero_Stats (Ctx, S);
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end Inv_Unequip_Slot;
 
-   function Inv_Drop_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool is
+   function Inv_Drop_Backpack (Bp_Idx : U8) return C_Bool is
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -1216,7 +1221,7 @@ end Get_Item_Effective_Stats;
                Count := Count + 1;
             end if;
          end loop;
-         if not Found then return Interfaces.C.Extensions.bool (False); end if;
+         if not Found then return C_Bool'(False); end if;
          declare
             It     : constant Item_Instance := S.Gear.Backpack (Raw_Idx);
             P_Rec  : Entity_Record;
@@ -1226,7 +1231,7 @@ end Get_Item_Effective_Stats;
             IR     : Item_Record;
          begin
             Get_Entity (Player_Ent, P_Rec, Ok);
-            if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+            if not Ok then return C_Bool'(False); end if;
             DX := P_Rec.X_Px + 12;
             DY := P_Rec.Y_Px + 8;
             Snap_To_Walkable (Ctx, S, DX, DY);
@@ -1241,18 +1246,18 @@ end Get_Item_Effective_Stats;
                     Tint_Rgb565 => SoA.Affixes.Rarity_Tint_Rgb565
                       (Get_Rarity (It), Is_Ethereal (It), False, False),
                     others => <>), Ok);
-            if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+            if not Ok then return C_Bool'(False); end if;
             Remove_From_Backpack (S.Gear, Raw_Idx);
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (True);
+            return C_Bool'(True);
          end;
       end;
    end Inv_Drop_Backpack;
 
-   function Inv_Move_Backpack (Bp_Idx, GX, GY : U8) return Interfaces.C.Extensions.bool is
+   function Inv_Move_Backpack (Bp_Idx, GX, GY : U8) return C_Bool is
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx     : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -1274,21 +1279,21 @@ end Get_Item_Effective_Stats;
             end if;
          end loop;
          if not Found then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Backpack_Item_Box (Ctx, S, Raw_Idx, IW, IH);
          Move_Backpack_Item (S.Gear, Bp_Idx, U16 (GX), U16 (GY), IW, IH, Moved);
          if Moved then
             Touch_Hud (S);
          end if;
-         return Interfaces.C.Extensions.bool (Moved);
+         return C_Bool (Moved);
       end;
    end Inv_Move_Backpack;
 
-   function Pickup_Ground_Idx (Idx : U8) return Interfaces.C.Extensions.bool is
+   function Pickup_Ground_Idx (Idx : U8) return C_Bool is
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          S            : Save_World_Record with Address => Save_Ptr, Import => True;
@@ -1299,7 +1304,7 @@ end Get_Item_Effective_Stats;
          Found_Count  : Natural := 0;
       begin
          Get_Entity (Player_Ent, P_Rec, P_Ok);
-         if not P_Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not P_Ok then return C_Bool'(False); end if;
          for Slot in 0 .. Max_Entities - 1 loop
             if Slot_Is_Valid (U16 (Slot)) then
                H := Slot_Handle (U16 (Slot));
@@ -1310,17 +1315,17 @@ end Get_Item_Effective_Stats;
                   if Found_Count = Target_Count then
                      Collect_Loot (S, H, Rec, Ok);
                      if Ok then Touch_Hud (S); end if;
-                     return Interfaces.C.Extensions.bool (Ok);
+                     return C_Bool (Ok);
                   end if;
                   Found_Count := Found_Count + 1;
                end if;
             end if;
          end loop;
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end;
    end Pickup_Ground_Idx;
 
-   function Interact_At (World_X, World_Y : I32) return Interfaces.C.Extensions.bool is
+   function Interact_At (World_X, World_Y : I32) return C_Bool is
       function Click_Distance_Squared (X, Y : I32) return Integer_64 is
          DX : constant Integer_64 := Integer_64 (X) - Integer_64 (World_X);
          DY : constant Integer_64 := Integer_64 (Y) - Integer_64 (World_Y);
@@ -1329,7 +1334,7 @@ end Get_Item_Effective_Stats;
       end Click_Distance_Squared;
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address or else not Has_Pak_Cache then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx      : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -1349,7 +1354,7 @@ end Get_Item_Effective_Stats;
          Door_X    : I32 := 0;
       begin
          Get_Entity (Player_Ent, P_Rec, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          for Slot in 0 .. Max_Entities - 1 loop
             if Slot_Is_Valid (U16 (Slot)) then
                H := Slot_Handle (U16 (Slot));
@@ -1410,7 +1415,13 @@ end Get_Item_Effective_Stats;
                Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
             else
                if Door_Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Door_Trig.Set_Title_Id)); end if;
-               S.Door_Open_Mask := S.Door_Open_Mask xor Shift_Left (U64'(1), Natural (Best_Door));
+               declare
+                  Door_Idx : constant Natural := Natural (Best_Door);
+                  Door_Bit : constant U64 := Shift_Left (U64'(1), Door_Idx);
+               begin
+                  S.Door_Open_Mask := S.Door_Open_Mask xor Door_Bit;
+                  if (S.Door_Open_Mask and Door_Bit) = 0 then Door_Auto_Cd (Door_Idx) := 50; end if;
+               end;
                Refresh_Fog (Ctx, S);
                Enqueue_Audio (Ctx, Sfx_Door_Id, 200, Stereo_Pan (P_Rec.X_Px, Door_X), 0);
                Set_Status (S, "Door toggled", "Tür umgeschaltet");
@@ -1421,7 +1432,7 @@ end Get_Item_Effective_Stats;
             end if;
          else
             if not Best_Found then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
             case Best_Rec.Kind is
                when Kind_Chest | Kind_Item =>
@@ -1439,14 +1450,14 @@ end Get_Item_Effective_Stats;
                            S.Path_Len := 0; S.Path_Idx := 0;
                            P_Rec.Sub_X := 0; P_Rec.Sub_Y := 0; P_Rec.Action := 0;
                            Set_Entity (Player_Ent, P_Rec, Ok);
-                           Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
+                           Ctx.World_Idle_Can_Sleep := C_Bool'(False);
                            Touch_Hud (S);
-                           return Interfaces.C.Extensions.bool (True);
+                           return C_Bool'(True);
                         end if;
                      end loop;
                   end if;
                   Collect_Loot (S, Best_H, Best_Rec, Ok);
-                  if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+                  if not Ok then return C_Bool'(False); end if;
                when Kind_Npc =>
                   if Best_Rec.Cnv_Id /= Invalid_Idx_U16 then
                      Open_Conversation_By_Id_With_Titles
@@ -1457,7 +1468,7 @@ end Get_Item_Effective_Stats;
                        (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, "corvus1.cnv", Cnv_State,
                         S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
                   end if;
-                  if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+                  if not Ok then return C_Bool'(False); end if;
                   Cnv_Speaker_Name_Id := Best_Rec.Name_Str_Id;
                   Apply_Cnv_Effects (Ctx, S);
                when Kind_Enemy =>
@@ -1468,14 +1479,14 @@ end Get_Item_Effective_Stats;
                   S.Target_Chest_Slot := Invalid_Idx_U16;
                   Plan_Path (Ctx, S, P_Rec, Best_Rec.X_Px, Best_Rec.Y_Px);
                   Set_Entity (Player_Ent, P_Rec, Ok);
-                  if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+                  if not Ok then return C_Bool'(False); end if;
                when others =>
-                  return Interfaces.C.Extensions.bool (False);
+                  return C_Bool'(False);
             end case;
          end if;
-         Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
+         Ctx.World_Idle_Can_Sleep := C_Bool'(False);
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end Interact_At;
 

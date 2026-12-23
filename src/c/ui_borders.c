@@ -11,7 +11,8 @@ enum {
     STICK_CX = 66,
     STICK_CY = 392,
     STICK_R  = 54,
-    STICK_HIT_R = 64
+    STICK_HIT_R = 64,
+    CURSOR_SIZE = 32
 };
 
 typedef enum BorderMode {
@@ -20,6 +21,34 @@ typedef enum BorderMode {
     BORDER_TOUCH_DIALOGUE = 2,
     BORDER_TOUCH_PANEL = 3
 } BorderMode;
+
+typedef struct SoaBorderKey {
+    const uint8_t *pak_base;
+    uint64_t mapping_gen;
+    uint8_t screen_mode, border_mode, lang, ruleset, doctrine;
+    uint8_t paused, combat_on, queued_order_valid, stealth_sync, shadow_active;
+    uint8_t weapon_swapped, active_panel, input_source, cnv_vis_count;
+    uint8_t touch_loot_labels, touch_rmb_mode, touch_scout_mode, touch_stick_active;
+    uint32_t chapter_id;
+    int32_t atk, hit, cast;
+    int32_t touch_stick_px, touch_stick_py;
+    uint32_t hover_bits;
+} SoaBorderKey;
+
+static struct {
+    bool valid;
+    SoaBorderKey key;
+    uint16_t *last_fb;
+    bool prev_cursor_valid;
+    int32_t prev_cx, prev_cy;
+    uint16_t left[SOA_43_GAME_H * SOA_43_BORDER_W];
+    uint16_t right[SOA_43_GAME_H * SOA_43_BORDER_W];
+} g_border_cache;
+
+void soa_ui_invalidate_border_cache(void) {
+    g_border_cache.valid = false;
+    g_border_cache.prev_cursor_valid = false;
+}
 
 static uint16_t scale_rgb565(uint16_t c, uint32_t mr, uint32_t mg, uint32_t mb) {
     uint32_t r = (((c >> 11) & 31u) * mr) >> 8;
@@ -528,10 +557,14 @@ bool soa_ui_handle_border_input(
     return in_border || ui->touch_stick_active;
 }
 
+static bool compass_hovered(int32_t mx, int32_t my) {
+    return hypotf((float)mx - (float)STICK_CX, (float)my - (float)STICK_CY) <= (float)STICK_HIT_R;
+}
+
 static void draw_compass_rose(const SoaPakMapping *pak, uint8_t lang, const SoaUiState *ui,
                               uint16_t *fb, int32_t w, int32_t h, int32_t mx, int32_t my) {
     bool scout = ui->touch_scout_mode;
-    bool hovered = hypotf((float)mx - (float)STICK_CX, (float)my - (float)STICK_CY) <= (float)STICK_HIT_R;
+    bool hovered = compass_hovered(mx, my);
     shade_rect_rgb565(fb, w, h, STICK_CX - STICK_R - 4, STICK_CY - STICK_R - 4,
                       (STICK_R + 4) * 2, (STICK_R + 4) * 2,
                       scout ? 244u : 238u, scout ? 216u : 232u, scout ? 176u : 218u);
@@ -578,7 +611,7 @@ static void render_folio_borders(
         draw_menu_plaque(pak, lang, fb, w, h, 14, 20, 104, 48,
                          de ? "Belagerung" : "Siege of", de ? "von Avalon" : "Avalon", false);
         draw_menu_plaque(pak, lang, fb, w, h, 946, 20, 104, 48,
-                         de ? "Zitadelle" : "Citadel", "v1.0.6", false);
+                         de ? "Zitadelle" : "Citadel", "v1.0.7", false);
         const char *source = ui->input_source == 1 ? "Pad" : (ui->input_source == 2 ? "Touch" : (de ? "Maus" : "Mouse"));
         const char *hint = ui->input_source == 1 ? (de ? "A: Auswahl" : "A: Select") :
                            (ui->input_source == 2 ? (de ? "Tippen" : "Tap") : (de ? "Klicken" : "Click"));
@@ -597,7 +630,7 @@ static void render_folio_borders(
                           de ? "Avalon" : "Siege of", de ? "Zitadelle" : "Avalon",
                           false, false, false);
     draw_parchment_plaque(pak, lang, fb, w, h, 946, 20, 104, 44,
-                          de ? "Chronik" : "Citadel", "v1.0.6",
+                          de ? "Chronik" : "Citadel", "v1.0.7",
                           false, false, false);
 
     static const char *const src_en[3] = {"Mouse", "Pad", "Touch"};
@@ -813,6 +846,232 @@ static void render_touch_panel_borders(
     }
 }
 
+static uint32_t border_hover_bits(BorderMode mode, const SoaUiState *ui,
+                                  const SoaCoreState *st, int32_t mx, int32_t my)
+{
+    if (mx >= SOA_43_BORDER_W && mx < SOA_43_BORDER_W + SOA_43_GAME_W) return 0u;
+
+    uint32_t bits = 0u;
+    switch (mode) {
+        case BORDER_FOLIO:
+            if (st->screen_mode != SOA_SCREEN_IN_GAME) {
+                if (pt_in_rect(mx, my, 12, 464, 108, 40)) bits |= 1u << 0;
+                if (pt_in_rect(mx, my, 12, 516, 108, 44)) bits |= 1u << 1;
+                if (st->screen_mode == SOA_SCREEN_CHAR_CREATE &&
+                    pt_in_rect(mx, my, 944, 516, 108, 44)) bits |= 1u << 2;
+            }
+            break;
+        case BORDER_TOUCH_GAME: {
+            static const struct { int32_t x, y, w, h; } rects[] = {
+                {12, 16, 108, 52}, {12, 76, 108, 44}, {12, 128, 108, 44},
+                {12, 180, 52, 42}, {68, 180, 52, 42},
+                {12, 516, 52, 44}, {68, 516, 52, 44},
+                {944, 16, 108, 48},
+                {944, 74, 52, 46}, {1000, 74, 52, 46},
+                {944, 126, 52, 46}, {1000, 126, 52, 46},
+                {944, 184, 108, 56}, {944, 254, 108, 66},
+                {944, 332, 108, 66}, {944, 414, 108, 44}, {944, 516, 108, 44}
+            };
+            const size_t count = sizeof(rects) / sizeof(rects[0]);
+            for (size_t i = 0; i < count; ++i) {
+                if (pt_in_rect(mx, my, rects[i].x, rects[i].y, rects[i].w, rects[i].h)) bits |= 1u << i;
+            }
+            if (compass_hovered(mx, my)) bits |= 1u << count;
+            break;
+        }
+        case BORDER_TOUCH_DIALOGUE:
+            if (pt_in_rect(mx, my, 12, 72, 108, 46)) bits |= 1u << 0;
+            if (pt_in_rect(mx, my, 12, 516, 108, 46)) bits |= 1u << 1;
+            for (int32_t i = 0, count = dialogue_choice_count(ui, st); i < count; ++i) {
+                if (pt_in_rect(mx, my, 944, 24 + i * 74, 108, 62)) bits |= 1u << (i + 2);
+            }
+            break;
+        case BORDER_TOUCH_PANEL:
+            if (pt_in_rect(mx, my, 12, 72, 108, 46)) bits |= 1u << 0;
+            if (pt_in_rect(mx, my, 12, 516, 108, 46)) bits |= 1u << 1;
+            if ((ui->active_panel == SOA_PANEL_INVENTORY || panel_needs_confirm(ui->active_panel)) &&
+                pt_in_rect(mx, my, 944, 16, 108, 52)) bits |= 1u << 2;
+            if (ui->active_panel != SOA_PANEL_DISPLAY &&
+                pt_in_rect(mx, my, 944, 516, 108, 44)) bits |= 1u << 3;
+            break;
+    }
+    return bits;
+}
+
+static bool restore_border_cursor(uint16_t *fb, int32_t w, int32_t h, int32_t rx)
+{
+    const int32_t cx = g_border_cache.prev_cx, cy = g_border_cache.prev_cy;
+    const int32_t x0 = cx < 0 ? 0 : cx, y0 = cy < 0 ? 0 : cy;
+    const int64_t cursor_right = (int64_t)cx + CURSOR_SIZE;
+    const int64_t cursor_bottom = (int64_t)cy + CURSOR_SIZE;
+    const int32_t x1 = cursor_right > w ? w : (int32_t)cursor_right;
+    const int32_t y1 = cursor_bottom > h ? h : (int32_t)cursor_bottom;
+    if (x0 >= x1 || y0 >= y1 || (x0 >= SOA_43_BORDER_W && x1 <= rx)) return false;
+
+    for (int32_t py = y0; py < y1; ++py) {
+        uint16_t *row = fb + (size_t)py * (size_t)w;
+        const size_t strip_offset = (size_t)py * SOA_43_BORDER_W;
+        for (int32_t px = x0; px < x1; ++px) {
+            if (px < SOA_43_BORDER_W) {
+                row[px] = g_border_cache.left[strip_offset + (size_t)px];
+            } else if (px >= rx) {
+                row[px] = g_border_cache.right[strip_offset + (size_t)(px - rx)];
+            }
+        }
+    }
+    return true;
+}
+
+static void compose_borders_impl(
+    SoaUiState *ui,
+    const SoaPakMapping *pak,
+    const SoaCoreState *st,
+    uint16_t *fb_rgb565,
+    int32_t canvas_w,
+    int32_t canvas_h,
+    int32_t canvas_mx,
+    int32_t canvas_my,
+    bool do_memmove,
+    bool *out_borders_redrawn)
+{
+    if (out_borders_redrawn) *out_borders_redrawn = false;
+    if (ui && !ui->border_active) {
+        soa_ui_invalidate_border_cache();
+        return;
+    }
+    if (!ui || !pak || !st || !fb_rgb565 || canvas_w != SOA_43_CANVAS_W || canvas_h != SOA_43_GAME_H) {
+        return;
+    }
+
+    if (do_memmove) {
+        for (int32_t y = canvas_h - 1; y >= 0; --y) {
+            memmove(fb_rgb565 + (size_t)y * (size_t)canvas_w + SOA_43_BORDER_W,
+                    fb_rgb565 + (size_t)y * SOA_43_GAME_W,
+                    SOA_43_GAME_W * sizeof(uint16_t));
+        }
+    }
+
+    const uint8_t lang = st->lang;
+    const bool ingame = (st->screen_mode == SOA_SCREEN_IN_GAME);
+    const int32_t rx = SOA_43_BORDER_W + SOA_43_GAME_W;
+    const BorderMode mode = resolve_border_mode(ui, st);
+    int32_t atk = 0, hit = 0, cast = 0, restr = 0;
+    if (ingame) soa_core_get_breakpoints(&atk, &hit, &cast, &restr);
+    (void)restr;
+
+    SoaBorderKey key = {};
+    key.pak_base = pak->base;
+    key.mapping_gen = pak->mapping_gen;
+    key.screen_mode = st->screen_mode;
+    key.border_mode = (uint8_t)mode;
+    key.lang = lang;
+    key.ruleset = st->ruleset;
+    key.doctrine = st->doctrine;
+    key.paused = st->paused;
+    key.combat_on = st->combat_on;
+    key.queued_order_valid = st->queued_order_valid;
+    key.stealth_sync = st->stealth_sync;
+    key.shadow_active = st->shadow_active;
+    key.weapon_swapped = st->weapon_swapped;
+    key.active_panel = ui->active_panel;
+    key.input_source = ui->input_source;
+    key.cnv_vis_count = mode == BORDER_TOUCH_DIALOGUE ? (uint8_t)dialogue_choice_count(ui, st) : ui->cnv_vis_count;
+    key.touch_loot_labels = ui->touch_loot_labels;
+    key.touch_rmb_mode = ui->touch_rmb_mode;
+    key.touch_scout_mode = ui->touch_scout_mode;
+    key.touch_stick_active = ui->touch_stick_active;
+    key.chapter_id = st->chapter_id;
+    key.atk = atk;
+    key.hit = hit;
+    key.cast = cast;
+    key.touch_stick_px = ui->touch_stick_px;
+    key.touch_stick_py = ui->touch_stick_py;
+    key.hover_bits = border_hover_bits(mode, ui, st, canvas_mx, canvas_my);
+
+    bool redrawn = false;
+    const size_t strip_bytes = SOA_43_BORDER_W * sizeof(uint16_t);
+    if (!g_border_cache.valid || memcmp(&key, &g_border_cache.key, sizeof(key)) != 0) {
+        if (!do_memmove && g_border_cache.last_fb == fb_rgb565 && g_border_cache.prev_cursor_valid) {
+            /* Color-keyed border tiles can leave pixels from the previous frame. */
+            (void)restore_border_cursor(fb_rgb565, canvas_w, canvas_h, rx);
+        }
+        if (ingame) {
+            paint_parchment_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, 0, SOA_43_BORDER_W, true);
+            paint_parchment_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, rx, SOA_43_BORDER_W, true);
+        } else {
+            paint_menu_stone_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, 0, SOA_43_BORDER_W);
+            paint_menu_stone_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, rx, SOA_43_BORDER_W);
+        }
+        draw_carved_frame(fb_rgb565, canvas_w, canvas_h, rx, ingame);
+
+        switch (mode) {
+            case BORDER_TOUCH_GAME:
+                render_touch_game_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
+                                          canvas_mx, canvas_my, atk, hit, cast);
+                break;
+            case BORDER_TOUCH_DIALOGUE:
+                render_touch_dialogue_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
+                                              canvas_mx, canvas_my);
+                break;
+            case BORDER_TOUCH_PANEL:
+                render_touch_panel_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
+                                           canvas_mx, canvas_my);
+                break;
+            case BORDER_FOLIO:
+                render_folio_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
+                                     canvas_mx, canvas_my, atk, hit, cast);
+                break;
+        }
+
+        for (int32_t y = 0; y < canvas_h; ++y) {
+            const uint16_t *row = fb_rgb565 + (size_t)y * (size_t)canvas_w;
+            const size_t offset = (size_t)y * SOA_43_BORDER_W;
+            memcpy(g_border_cache.left + offset, row, strip_bytes);
+            memcpy(g_border_cache.right + offset, row + rx, strip_bytes);
+        }
+        memcpy(&g_border_cache.key, &key, sizeof(key));
+        g_border_cache.valid = true;
+        g_border_cache.last_fb = fb_rgb565;
+        g_border_cache.prev_cursor_valid = false;
+        redrawn = true;
+    } else if (do_memmove || g_border_cache.last_fb != fb_rgb565) {
+        /* The packed game frame can overwrite both strips before the legacy call. */
+        for (int32_t y = 0; y < canvas_h; ++y) {
+            uint16_t *row = fb_rgb565 + (size_t)y * (size_t)canvas_w;
+            const size_t offset = (size_t)y * SOA_43_BORDER_W;
+            memcpy(row, g_border_cache.left + offset, strip_bytes);
+            memcpy(row + rx, g_border_cache.right + offset, strip_bytes);
+        }
+        g_border_cache.last_fb = fb_rgb565;
+        g_border_cache.prev_cursor_valid = false;
+        redrawn = true;
+    } else if (g_border_cache.prev_cursor_valid) {
+        redrawn = restore_border_cursor(fb_rgb565, canvas_w, canvas_h, rx);
+    }
+
+    if (!ui->hide_sw_cursor) {
+        if (!soa_bmp_blit_subrect(pak, "interface/siegecursorsheet.bmp", 0, 0, CURSOR_SIZE, CURSOR_SIZE,
+                                  canvas_mx, canvas_my, fb_rgb565, canvas_w, canvas_h,
+                                  0, 0, canvas_w, canvas_h, false, 0xF81F)) {
+            soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, canvas_mx, canvas_my, 9, 2, 0xFFE0u);
+            soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, canvas_mx, canvas_my, 2, 9, 0xFFE0u);
+        }
+        g_border_cache.prev_cursor_valid = true;
+        g_border_cache.prev_cx = canvas_mx;
+        g_border_cache.prev_cy = canvas_my;
+        const int64_t cursor_right = (int64_t)canvas_mx + CURSOR_SIZE;
+        const int64_t cursor_bottom = (int64_t)canvas_my + CURSOR_SIZE;
+        if (canvas_my < canvas_h && cursor_bottom > 0 &&
+            ((canvas_mx < SOA_43_BORDER_W && cursor_right > 0) ||
+             (canvas_mx < canvas_w && cursor_right > rx))) {
+            redrawn = true;
+        }
+    } else {
+        g_border_cache.prev_cursor_valid = false;
+    }
+    if (out_borders_redrawn) *out_borders_redrawn = redrawn;
+}
+
 void soa_ui_compose_43_borders(
     SoaUiState *ui,
     const SoaPakMapping *pak,
@@ -823,56 +1082,21 @@ void soa_ui_compose_43_borders(
     int32_t canvas_mx,
     int32_t canvas_my)
 {
-    if (!ui || !pak || !st || !fb_rgb565 || canvas_w != SOA_43_CANVAS_W || canvas_h != SOA_43_GAME_H) {
-        return;
-    }
+    compose_borders_impl(ui, pak, st, fb_rgb565, canvas_w, canvas_h, canvas_mx, canvas_my, true, NULL);
+    soa_ui_invalidate_hud_cache();
+}
 
-    for (int32_t y = canvas_h - 1; y >= 0; --y) {
-        memmove(fb_rgb565 + (size_t)y * (size_t)canvas_w + SOA_43_BORDER_W,
-                fb_rgb565 + (size_t)y * SOA_43_GAME_W,
-                SOA_43_GAME_W * sizeof(uint16_t));
-    }
-
-    const uint8_t lang = st->lang;
-    const bool ingame = (st->screen_mode == SOA_SCREEN_IN_GAME);
-    const int32_t rx = SOA_43_BORDER_W + SOA_43_GAME_W;
-    int32_t atk = 0, hit = 0, cast = 0, restr = 0;
-    if (ingame) soa_core_get_breakpoints(&atk, &hit, &cast, &restr);
-    (void)restr;
-
-    if (ingame) {
-        paint_parchment_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, 0, SOA_43_BORDER_W, true);
-        paint_parchment_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, rx, SOA_43_BORDER_W, true);
-    } else {
-        paint_menu_stone_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, 0, SOA_43_BORDER_W);
-        paint_menu_stone_panel(pak, lang, fb_rgb565, canvas_w, canvas_h, rx, SOA_43_BORDER_W);
-    }
-    draw_carved_frame(fb_rgb565, canvas_w, canvas_h, rx, ingame);
-
-    switch (resolve_border_mode(ui, st)) {
-        case BORDER_TOUCH_GAME:
-            render_touch_game_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
-                                      canvas_mx, canvas_my, atk, hit, cast);
-            break;
-        case BORDER_TOUCH_DIALOGUE:
-            render_touch_dialogue_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
-                                          canvas_mx, canvas_my);
-            break;
-        case BORDER_TOUCH_PANEL:
-            render_touch_panel_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h,
-                                       canvas_mx, canvas_my);
-            break;
-        case BORDER_FOLIO:
-            render_folio_borders(ui, pak, st, fb_rgb565, canvas_w, canvas_h, canvas_mx, canvas_my, atk, hit, cast);
-            break;
-    }
-
-    if (!ui->hide_sw_cursor) {
-        if (!soa_bmp_blit_subrect(pak, "interface/siegecursorsheet.bmp", 0, 0, 32, 32,
-                                  canvas_mx, canvas_my, fb_rgb565, canvas_w, canvas_h,
-                                  0, 0, canvas_w, canvas_h, false, 0xF81F)) {
-            soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, canvas_mx, canvas_my, 9, 2, 0xFFE0u);
-            soa_fill_rect_rgb565(fb_rgb565, canvas_w, canvas_h, canvas_mx, canvas_my, 2, 9, 0xFFE0u);
-        }
-    }
+void soa_ui_compose_43_borders_inplace(
+    SoaUiState *ui,
+    const SoaPakMapping *pak,
+    const SoaCoreState *st,
+    uint16_t *fb_rgb565,
+    int32_t canvas_w,
+    int32_t canvas_h,
+    int32_t canvas_mx,
+    int32_t canvas_my,
+    bool *out_borders_redrawn)
+{
+    compose_borders_impl(ui, pak, st, fb_rgb565, canvas_w, canvas_h, canvas_mx, canvas_my,
+                         false, out_borders_redrawn);
 }

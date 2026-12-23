@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "input_touch.h"
+#include "platform_gles.h"
 
 typedef enum SoaVisualMode : uint8_t {
     SOA_VISUAL_LINEAR = 0, SOA_VISUAL_SHARP = 1,
@@ -80,6 +81,7 @@ typedef struct SoaSdlPlatform {
     uint32_t nav_repeat_next_ms;
     uint8_t nav_dir_held;
     bool pad_cursor_active;
+    bool pad_cursor_precision;
     bool quick_heal_key_edge;
     bool quick_heal_pad_edge;
     bool lb_pending_nav;
@@ -126,6 +128,7 @@ void soa_sdl_controller_axis(SoaSdlPlatform *p, const SDL_ControllerAxisEvent *e
                              uint32_t *pressed_edge_mask);
 void soa_sdl_rumble(SoaSdlPlatform *p, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms);
 bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565);
+bool soa_sdl_present_dirty(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaGlesRect *dirty_rect);
 void soa_sdl_shutdown(SoaSdlPlatform *p);
 
 /* Return the byte length of a valid UTF-8 code point other than ASCII controls. */

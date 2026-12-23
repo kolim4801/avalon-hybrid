@@ -29,6 +29,8 @@ bool soa_ui_handle_border_input(
     const SoaCoreState *st,
     bool *out_want_quit);
 
+void soa_ui_invalidate_border_cache(void);
+
 void soa_ui_compose_43_borders(
     SoaUiState *ui,
     const SoaPakMapping *pak,
@@ -38,6 +40,17 @@ void soa_ui_compose_43_borders(
     int32_t canvas_h,
     int32_t canvas_mx,
     int32_t canvas_my);
+
+void soa_ui_compose_43_borders_inplace(
+    SoaUiState *ui,
+    const SoaPakMapping *pak,
+    const SoaCoreState *st,
+    uint16_t *fb_rgb565,
+    int32_t canvas_w,
+    int32_t canvas_h,
+    int32_t canvas_mx,
+    int32_t canvas_my,
+    bool *out_borders_redrawn);
 
 #ifdef __cplusplus
 }

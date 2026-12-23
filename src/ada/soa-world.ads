@@ -1,5 +1,4 @@
 with System;
-with Interfaces.C.Extensions;
 with SoA.Types;    use SoA.Types;
 with SoA.Items;    use SoA.Items;
 with SoA.Combat;   use SoA.Combat;
@@ -8,7 +7,7 @@ with SoA.Campaign; use SoA.Campaign;
 
 package SoA.World is
 
-   function Core_Init (Ctx_Ptr : System.Address) return Interfaces.C.Extensions.bool
+   function Core_Init (Ctx_Ptr : System.Address) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_init";
 
    procedure Core_Tick (Ctx_Ptr : System.Address; Input_Ptr : System.Address)
@@ -43,10 +42,10 @@ package SoA.World is
    function C_Get_Hud_Dirty_Gen return U16
      with Export => True, Convention => C, External_Name => "soa_core_get_hud_dirty_gen";
 
-   function C_Is_Paused return Interfaces.C.Extensions.bool
+   function C_Is_Paused return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_is_paused";
 
-   procedure C_Set_Paused (Paused : Interfaces.C.Extensions.bool)
+   procedure C_Set_Paused (Paused : C_Bool)
      with Export => True, Convention => C, External_Name => "soa_core_set_paused";
 
    function C_Get_Doctrine return U8
@@ -68,13 +67,13 @@ package SoA.World is
       Out_Restr    : System.Address)
      with Export => True, Convention => C, External_Name => "soa_core_get_breakpoints";
 
-   function C_Run_Phase2_Selftest return Interfaces.C.Extensions.bool
+   function C_Run_Phase2_Selftest return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_run_phase2_selftest";
 
-   function C_Run_Phase3_Selftest return Interfaces.C.Extensions.bool
+   function C_Run_Phase3_Selftest return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_run_phase3_selftest";
 
-   function C_Run_Phase5_Selftest return Interfaces.C.Extensions.bool
+   function C_Run_Phase5_Selftest return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_run_phase5_selftest";
 
    procedure C_Get_State (Out_Ptr : System.Address)
@@ -105,7 +104,7 @@ package SoA.World is
    procedure C_Set_Screen (Screen : U8)
      with Export => True, Convention => C, External_Name => "soa_core_set_screen";
 
-   function C_Toggle_Combat return Interfaces.C.Extensions.bool
+   function C_Toggle_Combat return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_toggle_combat";
 
    procedure C_Start_New_Game
@@ -146,25 +145,25 @@ package SoA.World is
    procedure C_Move_Dir (DX : I8; DY : I8)
      with Export => True, Convention => C, External_Name => "soa_core_move_dir";
 
-   procedure C_Set_Auto_Pickup (Enabled : Interfaces.C.Extensions.bool)
+   procedure C_Set_Auto_Pickup (Enabled : C_Bool)
      with Export => True, Convention => C, External_Name => "soa_core_set_auto_pickup";
 
-   function C_Get_Auto_Pickup return Interfaces.C.Extensions.bool
+   function C_Get_Auto_Pickup return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_get_auto_pickup";
 
    function C_Pop_Fx (Out_Arr : System.Address; Cap : U32) return U32
      with Export => True, Convention => C, External_Name => "soa_core_pop_fx";
 
-   function C_Interact_Nearest return Interfaces.C.Extensions.bool
+   function C_Interact_Nearest return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_interact_nearest";
 
-   function C_Attack_Nearest return Interfaces.C.Extensions.bool
+   function C_Attack_Nearest return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_attack_nearest";
 
-   function C_Quick_Heal return Interfaces.C.Extensions.bool
+   function C_Quick_Heal return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_quick_heal";
 
-   function C_Cnv_Choose (Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Cnv_Choose (Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_cnv_choose";
 
    procedure C_Cnv_Close
@@ -174,7 +173,7 @@ package SoA.World is
      with Export => True, Convention => C, External_Name => "soa_core_get_journal";
    function C_Get_Merchant_Text (Lang : U8; Out_Buf : System.Address; Cap : U32) return U32
      with Export => True, Convention => C, External_Name => "soa_core_get_merchant_text";
-   function C_Buy_Merchant_Item (Slot_Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Buy_Merchant_Item (Slot_Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_buy_merchant_item";
    function C_Is_Merchant_Open return U8
      with Export => True, Convention => C, External_Name => "soa_core_is_merchant_open";
@@ -183,39 +182,39 @@ package SoA.World is
    function C_Get_Door_Mask return U64
      with Export => True, Convention => C, External_Name => "soa_core_get_door_mask";
 
-   function C_Spend_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Spend_TP (Stat_Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_spend_tp";
 
-   function C_Refund_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Refund_TP (Stat_Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_refund_tp";
 
    procedure C_Weapon_Swap;
    pragma Export (C, C_Weapon_Swap, "soa_core_weapon_swap");
 
-   function C_Socket_Oathword (Which_Oath : U8) return Interfaces.C.Extensions.bool
+   function C_Socket_Oathword (Which_Oath : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_socket_oathword";
 
-   function C_Crucible_Craft (Recipe_Id : U8) return Interfaces.C.Extensions.bool
+   function C_Crucible_Craft (Recipe_Id : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_crucible_craft";
 
-   function C_Toggle_Reliquary_Charm (Charm_Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Toggle_Reliquary_Charm (Charm_Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_toggle_reliquary_charm";
 
-   function C_Vault_Deposit_First return Interfaces.C.Extensions.bool
+   function C_Vault_Deposit_First return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_vault_deposit_first";
 
-   function C_Vault_Withdraw_Last return Interfaces.C.Extensions.bool
+   function C_Vault_Withdraw_Last return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_vault_withdraw_last";
 
    function C_Gamble_Once
      (Out_Base_Id : System.Address;
       Out_Rarity  : System.Address;
-      Out_Tint    : System.Address) return Interfaces.C.Extensions.bool
+      Out_Tint    : System.Address) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_gamble_once";
 
    function C_Trigger_Campaign_Action
      (Act_Id : U8;
-      Arg    : U32) return Interfaces.C.Extensions.bool
+      Arg    : U32) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_trigger_campaign_action";
 
    function C_Get_Status_Msg
@@ -243,7 +242,7 @@ package SoA.World is
      with Export => True, Convention => C, External_Name => "soa_core_get_ground_items";
 
    function C_Get_Item_Effective_Stats
-     (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return Interfaces.C.Extensions.bool
+     (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_get_item_effective_stats";
 
    function C_Is_Container_Open return U8
@@ -255,37 +254,37 @@ package SoA.World is
    function C_Get_Container_Items (Out_Arr : System.Address; Cap : U32) return U32
      with Export => True, Convention => C, External_Name => "soa_core_get_container_items";
 
-   function C_Container_Take (Slot_Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Container_Take (Slot_Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_container_take";
 
-   function C_Container_Take_All return Interfaces.C.Extensions.bool
+   function C_Container_Take_All return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_container_take_all";
 
    procedure C_Get_Container_Grid (Out_W : System.Address; Out_H : System.Address)
      with Export => True, Convention => C, External_Name => "soa_core_get_container_grid";
 
-   function C_Container_Put_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Container_Put_Backpack (Bp_Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_container_put_backpack";
 
-   function C_Container_Put_All return Interfaces.C.Extensions.bool
+   function C_Container_Put_All return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_container_put_all";
 
-   function C_Inv_Equip_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Inv_Equip_Backpack (Bp_Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_inv_equip_backpack";
 
-   function C_Inv_Unequip_Slot (Equip_Slot : U8) return Interfaces.C.Extensions.bool
+   function C_Inv_Unequip_Slot (Equip_Slot : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_inv_unequip_slot";
 
-   function C_Inv_Drop_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Inv_Drop_Backpack (Bp_Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_inv_drop_backpack";
 
-   function C_Inv_Move_Backpack (Bp_Idx : U8; GX : U8; GY : U8) return Interfaces.C.Extensions.bool
+   function C_Inv_Move_Backpack (Bp_Idx : U8; GX : U8; GY : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_inv_move_backpack";
 
-   function C_Pickup_Ground_Idx (Idx : U8) return Interfaces.C.Extensions.bool
+   function C_Pickup_Ground_Idx (Idx : U8) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_pickup_ground_idx";
 
-   function C_Interact_At (World_X : I32; World_Y : I32) return Interfaces.C.Extensions.bool
+   function C_Interact_At (World_X : I32; World_Y : I32) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_interact_at";
 
    procedure C_Get_Vault_Span (Out_Ptr : System.Address; Out_Bytes : System.Address)
@@ -294,10 +293,10 @@ package SoA.World is
    procedure C_Get_Save_Span (Out_Ptr : System.Address; Out_Bytes : System.Address)
      with Export => True, Convention => C, External_Name => "soa_core_get_save_span";
 
-   function C_Validate_Save_Buffer (Buf : System.Address; Byte_Len : U32) return Interfaces.C.Extensions.bool
+   function C_Validate_Save_Buffer (Buf : System.Address; Byte_Len : U32) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_validate_save_buffer";
 
-   function C_Validate_Vault_Buffer (Buf : System.Address; Byte_Len : U32) return Interfaces.C.Extensions.bool
+   function C_Validate_Vault_Buffer (Buf : System.Address; Byte_Len : U32) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_validate_vault_buffer";
 
    function C_Get_Legacy_Save_Bytes return U32

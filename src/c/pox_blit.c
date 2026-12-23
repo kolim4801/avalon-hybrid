@@ -195,6 +195,7 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
 
     int32_t draw_y0 = soa_max_i32(oy, cy0);
     int32_t draw_y1 = soa_min_i32(oy + (int32_t)fh->height, cy1);
+    if (draw_y0 >= draw_y1 || min_lx >= max_lx) return true;
 
     alignas(16) uint16_t span_buf[128];
     uint64_t pixels_drawn_local = 0;

@@ -47,6 +47,7 @@ package body SoA.World is
 
    Containers : array (0 .. Max_Containers - 1) of Container_Slot_Rec;
    Live_Blockers : SoA.Pathfinding.Blocker_Arr := SoA.Pathfinding.Empty_Blockers;
+   Door_Auto_Cd : array (0 .. 63) of U8 := (others => 0);
    Door_Triggers : array (0 .. 63) of U16 := (others => Invalid_Idx_U16);
    Last_Fog_Bytes : U64 := 0;
 
@@ -788,21 +789,99 @@ package body SoA.World is
 
    procedure Step_Toward
      (Ctx : SoA_Shared_Context; S : Save_World_Record;
-      E : in out Entity_Record; X, Y, Speed : I32; Collide : Boolean := True)
+      E : in out Entity_Record; X, Y, Speed : I32; Collide : Boolean := True;
+      Allow_Nudge : Boolean := False; Sticky_Facing : Boolean := False)
    is
       RDX : constant Integer_64 := Integer_64 (X) - Integer_64 (E.X_Px);
       RDY : constant Integer_64 := Integer_64 (Y) - Integer_64 (E.Y_Px);
+      --  Scale only extreme deltas so squaring and the I32 square root fit.
+      Limit : constant Integer_64 := 1_000_000_000;
+      Scale : constant Integer_64 := (Integer_64'Max (abs RDX, abs RDY) + Limit - 1) / Limit;
+      DX64 : constant Integer_64 := RDX / Integer_64'Max (1, Scale);
+      DY64 : constant Integer_64 := RDY / Integer_64'Max (1, Scale);
+      AX : constant Integer_64 := abs DX64;
+      AY : constant Integer_64 := abs DY64;
+      Diagonal_Cone : constant Boolean := AX * 1000 >= AY * 240 and then AY * 1000 >= AX * 240;
+
+      procedure Nudge_Around_Blocker (SX, SY : I32) is
+         PX, PY : I32;
+
+         function Try_Move (CX, CY : I32) return Boolean is
+         begin
+            if not Is_Walkable_Px (Ctx, S, E.X_Px + CX, E.Y_Px + CY, E.X_Px, E.Y_Px) then
+               return False;
+            end if;
+            E.X_Px := E.X_Px + CX;
+            E.Y_Px := E.Y_Px + CY;
+            return True;
+         end Try_Move;
+      begin
+         if (abs Integer_64 (SX) >= 2 or else abs Integer_64 (SY) >= 2)
+           and then Try_Move (SX / 2, SY / 2)
+         then
+            return;
+         end if;
+         if SX = 0 then
+            if Try_Move (2, SY) or else Try_Move (-2, SY)
+              or else Try_Move (1, SY) or else Try_Move (-1, SY)
+            then
+               return;
+            end if;
+         elsif SY = 0 then
+            if Try_Move (SX, 1) or else Try_Move (SX, -1)
+              or else Try_Move (SX, 2) or else Try_Move (SX, -2)
+            then
+               return;
+            end if;
+         end if;
+
+         if abs Integer_64 (SX) * 2 < abs Integer_64 (SY) then
+            PX := 2; PY := 0;
+         elsif abs Integer_64 (SY) * 2 < abs Integer_64 (SX) then
+            PX := 0; PY := 1;
+         else
+            PX := (if SY > 0 then -2 else 2);
+            PY := (if SX > 0 then 1 else -1);
+         end if;
+         for D in 1 .. 3 loop
+            declare
+               Offset_X : constant I32 := I32 (D) * PX * 3;
+               Offset_Y : constant I32 := I32 (D) * PY * 3;
+               Plus_Open : constant Boolean := Is_Walkable_Px
+                 (Ctx, S, E.X_Px + Offset_X + SX, E.Y_Px + Offset_Y + SY, E.X_Px, E.Y_Px);
+               Minus_Open : constant Boolean := Is_Walkable_Px
+                 (Ctx, S, E.X_Px - Offset_X + SX, E.Y_Px - Offset_Y + SY, E.X_Px, E.Y_Px);
+            begin
+               if Plus_Open xor Minus_Open then
+                  exit when Try_Move ((if Plus_Open then PX else -PX),
+                                      (if Plus_Open then PY else -PY));
+               end if;
+            end;
+         end loop;
+      end Nudge_Around_Blocker;
 
    begin
-      if RDX /= 0 or else RDY /= 0 then
-         if RDX < 0 and then RDY < 0 then E.Facing := 0;
-         elsif RDX = 0 and then RDY < 0 then E.Facing := 1;
-         elsif RDX > 0 and then RDY < 0 then E.Facing := 2;
-         elsif RDX > 0 and then RDY = 0 then E.Facing := 3;
-         elsif RDX > 0 and then RDY > 0 then E.Facing := 4;
-         elsif RDX = 0 and then RDY > 0 then E.Facing := 5;
-         elsif RDX < 0 and then RDY > 0 then E.Facing := 6;
-         else E.Facing := 7;
+      if (RDX /= 0 or else RDY /= 0)
+        and then not (Sticky_Facing and then
+          (case E.Facing is
+             when 0 => RDX < 0 and then RDY < 0 and then Diagonal_Cone,
+             when 1 => RDY < 0 and then AX * 1000 <= AY * 613,
+             when 2 => RDX > 0 and then RDY < 0 and then Diagonal_Cone,
+             when 3 => RDX > 0 and then AY * 1000 <= AX * 613,
+             when 4 => RDX > 0 and then RDY > 0 and then Diagonal_Cone,
+             when 5 => RDY > 0 and then AX * 1000 <= AY * 613,
+             when 6 => RDX < 0 and then RDY > 0 and then Diagonal_Cone,
+             when 7 => RDX < 0 and then AY * 1000 <= AX * 613,
+             when others => False))
+      then
+         if AX * 1000 < AY * 414 then
+            E.Facing := (if RDY < 0 then 1 else 5);
+         elsif AY * 1000 < AX * 414 then
+            E.Facing := (if RDX > 0 then 3 else 7);
+         elsif RDY < 0 then
+            E.Facing := (if RDX < 0 then 0 else 2);
+         else
+            E.Facing := (if RDX > 0 then 4 else 6);
          end if;
       end if;
       if Speed <= 0 then return; end if;
@@ -813,11 +892,6 @@ package body SoA.World is
          E.Sub_Y := 0;
       end if;
       declare
-         --  Scale only extreme deltas so squaring and the I32 square root fit.
-         Limit : constant Integer_64 := 1_000_000_000;
-         Scale : constant Integer_64 := (Integer_64'Max (abs RDX, abs RDY) + Limit - 1) / Limit;
-         DX64 : constant Integer_64 := RDX / Integer_64'Max (1, Scale);
-         DY64 : constant Integer_64 := RDY / Integer_64'Max (1, Scale);
          D2 : constant Integer_64 := DX64 * DX64 + DY64 * DY64;
          Dist : constant I32 := Isqrt (D2);
          SX, SY : I32;
@@ -864,6 +938,9 @@ package body SoA.World is
             E.Sub_X := 0; E.Sub_Y := Rem_Y;
          else
             E.Sub_X := 0; E.Sub_Y := 0;
+            if Collide and then Allow_Nudge then
+               Nudge_Around_Blocker (SX, SY);
+            end if;
          end if;
       end;
    end Step_Toward;
@@ -876,6 +953,8 @@ package body SoA.World is
       Col_Bytes, Los_Bytes : U64;
       Is_Mask16 : Boolean;
       Path : SoA.Pathfinding.Path_Result;
+      RDX : constant Integer_64 := Integer_64 (X) - Integer_64 (E.X_Px);
+      RDY : constant Integer_64 := Integer_64 (Y) - Integer_64 (E.Y_Px);
    begin
       Get_Map_Masks (Ctx, S, Col_Addr, Col_Bytes, Los_Addr, Los_Bytes, Is_Mask16);
       E.Target_X := X; E.Target_Y := Y; S.Path_Len := 0; S.Path_Idx := 0;
@@ -883,6 +962,35 @@ package body SoA.World is
          return;
       end if;
       Rebuild_Blockers (Ctx, S);
+      if abs RDX <= 640 and then abs RDY <= 640 and then RDX * RDX + RDY * RDY <= 640 * 640 then
+         declare
+            Dist : constant I32 := Isqrt (RDX * RDX + RDY * RDY);
+            Steps : constant I32 := (Dist + 7) / 8;
+            Prev_X : I32 := E.X_Px;
+            Prev_Y : I32 := E.Y_Px;
+            Clear : Boolean := True;
+         begin
+            for K in 1 .. Steps loop
+               declare
+                  NX : constant I32 := E.X_Px + I32 ((RDX * Integer_64 (K)) / Integer_64 (Steps));
+                  NY : constant I32 := E.Y_Px + I32 ((RDY * Integer_64 (K)) / Integer_64 (Steps));
+               begin
+                  if not Is_Walkable_Px (Ctx, S, NX, NY, Prev_X, Prev_Y) then
+                     Clear := False;
+                     exit;
+                  end if;
+                  Prev_X := NX;
+                  Prev_Y := NY;
+               end;
+            end loop;
+            if Clear and then Dist > 0 then
+               S.Path_Len := 1;
+               S.Path_X (0) := X;
+               S.Path_Y (0) := Y;
+               return;
+            end if;
+         end;
+      end if;
       SoA.Pathfinding.Find_Path_Px (E.X_Px, E.Y_Px, X, Y, 10, S.Cur_Map_W, S.Cur_Map_H, Col_Addr, Col_Bytes, Is_Mask16, Live_Blockers, Path);
       if Path.Found and then Path.Count > 0 then
          S.Path_Len := U8 (U16'Min (32, Path.Count));
@@ -1210,6 +1318,7 @@ package body SoA.World is
 
       S.Cur_Map_Name_Str := 0;
       S.Door_Open_Mask := 0;
+      Door_Auto_Cd := (others => 0);
       Door_Triggers := (others => Invalid_Idx_U16);
       S.Path_Len := 0;
       S.Path_Idx := 0;
@@ -1642,7 +1751,7 @@ package body SoA.World is
       end if;
    end Equip_Starter_Gear;
 
-   function Core_Init (Ctx_Ptr : System.Address) return Interfaces.C.Extensions.bool is
+   function Core_Init (Ctx_Ptr : System.Address) return C_Bool is
       Cfg      : SoA_Boot_Config;
       Has_Cfg  : Boolean;
       Lang     : Lang_Kind := Lang_EN;
@@ -1654,7 +1763,7 @@ package body SoA.World is
       Found_M  : Boolean;
    begin
       if Ctx_Ptr = System.Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Ctx_Ptr, Import => True;
@@ -1664,7 +1773,7 @@ package body SoA.World is
             Ctx.Save_Slab, Ctx.Save_Cap,
             Ctx.Level_Arena, Ctx.Level_Cap, Ok);
          if not Ok then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Last_Fog_Bytes := 0;
 
@@ -1745,6 +1854,7 @@ package body SoA.World is
             P0 : Entity_Record;
          begin
             S := (others => <>);
+            Door_Auto_Cd := (others => 0);
             S.Auto_Pickup := True;
             Init_Campaign (S.Campaign, Lang, Chap, Rules, Diff);
             S.Campaign.Training_Pts := 10;
@@ -1778,7 +1888,7 @@ package body SoA.World is
             S.Has_Oathword := False;
             S.Active_Charm_Mask := 0;
             S.Player_Pox_Id := Resolve_Hero_Pox (Ctx);
-            Set_Status (S, "Siege of Avalon v1.0.6 Ready", "Belagerung von Avalon v1.0.6 Bereit");
+            Set_Status (S, "Siege of Avalon v1.0.7 Ready", "Belagerung von Avalon v1.0.7 Bereit");
 
             if Has_Cfg and then Cfg.Start_Map_Hash /= 0 and then Ctx.Pak_Base /= System.Null_Address and then Has_Pak_Cache then
                Find_Map_By_Hash32 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cfg.Start_Map_Hash, Start_M, Found_M);
@@ -1798,9 +1908,9 @@ package body SoA.World is
             Recalculate_Stats (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, P0, S.Gear, S.Combat_On, S.Combat);
             Load_Map_Internal (Ctx, S, Start_M);
             Ctx.Hud_Dirty_Gen := S.Hud_Dirty;
-            Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (True);
+            Ctx.World_Idle_Can_Sleep := C_Bool'(True);
          end;
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end Core_Init;
 
@@ -1980,6 +2090,9 @@ package body SoA.World is
       for I in S.Spell_Cd'Range loop
          if S.Spell_Cd (I) > 0 then S.Spell_Cd (I) := S.Spell_Cd (I) - 1; Dirty := True; end if;
       end loop;
+      for I in Door_Auto_Cd'Range loop
+         if Door_Auto_Cd (I) > 0 then Door_Auto_Cd (I) := Door_Auto_Cd (I) - 1; end if;
+      end loop;
 
       if (S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0)
         and then Hero.Recovery_Ticks = 0 and then Hero.CC_Ticks = 0
@@ -1998,7 +2111,43 @@ package body SoA.World is
             X := Hero.X_Px + I32 (DX_64) * 2;
             Y := Hero.Y_Px + I32 (DY_64) * 2;
             Hero.Target_X := X; Hero.Target_Y := Y;
-            Step_Toward (Ctx, S, Hero, X, Y, Spd);
+            Step_Toward (Ctx, S, Hero, X, Y, Spd, Allow_Nudge => True, Sticky_Facing => True);
+            for I in Door_Auto_Cd'Range loop
+               exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
+               declare
+                  Door_Bit : constant U64 := Shift_Left (U64'(1), I);
+                  DCX, DCY : I32;
+               begin
+                  if Trig.Kind = 2 and then (S.Door_Open_Mask and Door_Bit) = 0
+                    and then Door_Auto_Cd (I) = 0
+                  then
+                     Door_Center_Px (Trig, DCX, DCY);
+                     if Near (Hero.X_Px, Hero.Y_Px, DCX, DCY, 56)
+                       and then (Integer_64 (DCX) - Integer_64 (Hero.X_Px)) * DX_64
+                         + (Integer_64 (DCY) - Integer_64 (Hero.Y_Px)) * DY_64 > 0
+                     then
+                        if Trig.Req_Title_Id /= 0 and then not Has_Title_Bit (S, U32 (Trig.Req_Title_Id)) then
+                           Door_Auto_Cd (I) := 50;
+                           Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
+                        else
+                           if Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Trig.Set_Title_Id)); end if;
+                           S.Door_Open_Mask := S.Door_Open_Mask or Door_Bit;
+                           Door_Auto_Cd (I) := 25;
+                           Rebuild_Blockers (Ctx, S);
+                           Set_Entity (Player_Ent, Hero, Ok);
+                           Refresh_Fog (Ctx, S);
+                           Enqueue_Audio (Ctx, Sfx_Door_Id, 200, Stereo_Pan (Hero.X_Px, DCX), 0);
+                           Set_Status (S, "Door opened", "Tür geöffnet");
+                           if Hero.X_Px = Old_X and then Hero.Y_Px = Old_Y then
+                              Step_Toward (Ctx, S, Hero, X, Y, Spd, Allow_Nudge => True, Sticky_Facing => True);
+                           end if;
+                        end if;
+                        Dirty := True;
+                        exit;
+                     end if;
+                  end if;
+               end;
+            end loop;
          end;
          Stop := True;
          Dirty := True;
@@ -2123,6 +2272,8 @@ package body SoA.World is
       then
          declare
             DCX, DCY : I32;
+            Door_Idx : constant Natural := Natural (S.Target_Door_Idx);
+            Door_Bit : constant U64 := Shift_Left (U64'(1), Door_Idx);
          begin
             Door_Center_Px (Trig, DCX, DCY);
             if Near (Hero.X_Px, Hero.Y_Px, DCX, DCY, 72) then
@@ -2130,7 +2281,8 @@ package body SoA.World is
                   Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
                else
                   if Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Trig.Set_Title_Id)); end if;
-                  S.Door_Open_Mask := S.Door_Open_Mask xor Shift_Left (U64 (1), Natural (S.Target_Door_Idx));
+                  S.Door_Open_Mask := S.Door_Open_Mask xor Door_Bit;
+                  if (S.Door_Open_Mask and Door_Bit) = 0 then Door_Auto_Cd (Door_Idx) := 50; end if;
                   Set_Entity (Player_Ent, Hero, Ok);
                   Refresh_Fog (Ctx, S);
                   Enqueue_Audio (Ctx, Sfx_Door_Id, 200, Stereo_Pan (Hero.X_Px, DCX), 0);
@@ -2592,7 +2744,7 @@ package body SoA.World is
             S.Hud_Dirty := S.Hud_Dirty + 1;
          end if;
          Ctx.Hud_Dirty_Gen := S.Hud_Dirty;
-         Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (not Dirty);
+         Ctx.World_Idle_Can_Sleep := C_Bool (not Dirty);
       end;
    end Core_Tick;
 
@@ -2944,9 +3096,9 @@ package body SoA.World is
       return Current_Hud_Dirty_Gen;
    end C_Get_Hud_Dirty_Gen;
 
-   function C_Is_Paused return Interfaces.C.Extensions.bool is
+   function C_Is_Paused return C_Bool is
    begin
-      return Interfaces.C.Extensions.bool (Current_Paused);
+      return C_Bool (Current_Paused);
    end C_Is_Paused;
 
    function C_Get_Doctrine return U8 is
@@ -3026,7 +3178,7 @@ package body SoA.World is
       end if;
    end C_Get_Breakpoints;
 
-   function C_Run_Phase2_Selftest return Interfaces.C.Extensions.bool is
+   function C_Run_Phase2_Selftest return C_Bool is
       Weap_Id      : U16;
       Best_D       : Dmg_Index;
       Armor_Id     : U16;
@@ -3072,10 +3224,10 @@ package body SoA.World is
         or else SoA.Arenas.Level_Addr = System.Null_Address
         or else SoA.Arenas.Vault_Addr = System.Null_Address
       then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       if Item_Instance'Size /= 160 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       declare
@@ -3083,17 +3235,17 @@ package body SoA.World is
          S   : Save_World_Record  with Address => Save_Ptr, Import => True;
       begin
          if Ctx.Pak_Base = System.Null_Address then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Find_Test_Gear_Ids (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Weap_Id, Best_D, Armor_Id, Best_R, Ok);
          if not Ok then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Reset_Level_Items;
          if Level_Item_Count /= 0 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          It_Classic := Roll_Item (Weap_Id, 10, Classic_Purist);
@@ -3103,26 +3255,26 @@ package body SoA.World is
            or else It_Classic.Affix_Prefix /= 0
            or else It_Classic.Affix_Suffix /= 0
          then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          It_Magic := Roll_Item (Weap_Id, 10, ARPG_D2);
          if Get_Rarity (It_Magic) /= Rarity_Magic or else It_Magic.Affix_Prefix = 0 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          It_Rare := Roll_Item (Weap_Id, 40, ARPG_D2, Min_Rarity => Rarity_Rare);
          if Get_Rarity (It_Rare) /= Rarity_Rare or else It_Rare.Affix_Extra1 = 0 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Spawn_Level_Item (It_Magic, Pool_Idx, Ok);
          if not Ok or else Level_Item_Count /= 1 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Get_Level_Item (Pool_Idx, Pool_Out, Ok);
          if not Ok or else Pool_Out.Base_Id /= Weap_Id or else Pool_Out.Roll_Seed /= It_Magic.Roll_Seed then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Weap_Norm := Roll_Item (Weap_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Ethereal => False);
@@ -3130,16 +3282,16 @@ package body SoA.World is
          Arm_Norm  := Roll_Item (Armor_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Ethereal => False);
          Arm_Eth   := Roll_Item (Armor_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Ethereal => True);
          if Is_Ethereal (Weap_Norm) or else not Is_Ethereal (Weap_Eth) or else not Is_Ethereal (Arm_Eth) then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Repair_Item (Weap_Eth, Non_Ok);
          if Non_Ok then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Repair_Item (Weap_Norm, Ok);
          if not Ok then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Init_Hero_Gear (G_Norm);
@@ -3159,26 +3311,26 @@ package body SoA.World is
          if Tot_Eth.Dmg_Max (Best_D) <= Tot_Norm.Dmg_Max (Best_D)
            or else Tot_Eth.Res_Inv (Best_R) <= Tot_Norm.Res_Inv (Best_R)
          then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  Thance Runes (16, 4, 6 = Jah+El+Sol) -> Oathword 1 (Grants_Shadow)
          Chest := Roll_Item (Armor_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Sockets => 3);
          Insert_Socket (Chest, 16, 2, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          Insert_Socket (Chest, 4, 2, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          Insert_Socket (Chest, 6, 2, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          if Get_Oathword_Id (Chest) /= 1 or else Get_Rarity (Chest) /= Rarity_Oathword then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Init_Hero_Gear (G_Norm);
          G_Norm.Equip (Slot_Chest1) := Chest;
          G_Norm.Equip_Present (Slot_Chest1) := True;
          Compute_Gear_Totals (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, G_Norm, True, Tot_Oath);
          if not Tot_Oath.Grants_Shadow then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  All 5 Crucible_Recipe variants
@@ -3187,52 +3339,52 @@ package body SoA.World is
          G_Norm.Runes_Count (2) := 0;
          Crucible_Transmute (G_Norm, Recipe_Upgrade_3_Runes, Weap_Norm, 1, 1, Ok);
          if not Ok or else G_Norm.Runes_Count (1) /= 0 or else G_Norm.Runes_Count (2) /= 1 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          G_Norm.Crowns := 1000;
          Crucible_Transmute (G_Norm, Recipe_Punch_Socket_Rare, It_Rare, 0, 1, Ok);
          if not Ok or else Get_Socket_Count (It_Rare) /= 1 or else G_Norm.Crowns /= 500 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Old_Seed := It_Magic.Roll_Seed;
          Crucible_Transmute (G_Norm, Recipe_Reroll_Magic, It_Magic, 2, 1, Ok);
          if not Ok or else It_Magic.Roll_Seed = Old_Seed or else Get_Rarity (It_Magic) /= Rarity_Magic then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          G_Norm.Monster_Trophies := 2;
          Craft1 := Roll_Item (Weap_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal);
          Crucible_Transmute (G_Norm, Recipe_Blood_Craft, Craft1, 0, 1, Ok);
          if not Ok or else Get_Rarity (Craft1) /= Rarity_Crafted or else Craft1.Affix_Prefix /= 11 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Craft2 := Roll_Item (Armor_Id, 90, ARPG_D2, Min_Rarity => Rarity_Normal);
          Crucible_Transmute (G_Norm, Recipe_Mystic_Craft, Craft2, 0, 2, Ok);
          if not Ok or else Get_Rarity (Craft2) /= Rarity_Crafted or else Craft2.Affix_Prefix /= 15 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  Charm in Backpack vs Reliquary (6x4)
          Init_Hero_Gear (G_Norm);
          Charm := Roll_Item (0, 5, ARPG_D2, Is_Charm_Item => True);
          Add_To_Backpack (G_Norm, Charm, 1, 2, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          Compute_Gear_Totals (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, G_Norm, True, Tot_Bp);
          if Tot_Bp.Stat_Mods (4) /= 0 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Place_In_Reliquary (G_Norm, Weap_Norm, 1, 1, Non_Ok);
          if Non_Ok then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Place_In_Reliquary (G_Norm, Charm, 1, 2, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          Compute_Gear_Totals (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, G_Norm, True, Tot_Rel);
          if Tot_Rel.Stat_Mods (4) <= 0 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  1,000-slot Shared Citadel Vault persists across Init_Hero_Gear
@@ -3256,7 +3408,7 @@ package body SoA.World is
             Ok := Vault_Ok;
          end;
          if not Ok then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  Real Ch 1 bilingual .cnv check (EN + DE UTF-8 on same active node)
@@ -3277,7 +3429,7 @@ package body SoA.World is
             end loop;
          end if;
          if not Cnv_Ok then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  Find_Path around obstacle grid (using Level_Map_Off for grid, Level_Path_Off for A* work)
@@ -3298,18 +3450,18 @@ package body SoA.World is
            or else Path_Res.X (Natural (Path_Res.Count) - 1) /= 5
            or else Path_Res.Y (Natural (Path_Res.Count) - 1) /= 2
          then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          for K in 0 .. Natural (Path_Res.Count) - 1 loop
             if Path_Res.X (K) = 3 and then Path_Res.Y (K) <= 5 then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
          end loop;
 
          --  50 Reset_Level_Arena resets invalidate stale Entity_Handle
          Alloc_Entity (Kind_Enemy, Stale_H, Ok);
          if not Ok or else not Is_Valid (Stale_H) then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Gen0 := SoA.Arenas.Current_Level_Gen;
          Rst0 := SoA.Arenas.Reset_Count;
@@ -3322,19 +3474,19 @@ package body SoA.World is
            or else SoA.Arenas.Current_Level_Gen = Gen0
            or else SoA.Arenas.Reset_Count /= Rst0 + 50
          then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Alloc_Entity (Kind_Player, Fresh_H, Ok);
          if not Ok or else not Is_Valid (Fresh_H) or else Is_Valid (Stale_H) then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Load_Map_Internal (Ctx, S, S.Cur_Map_Idx);
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end C_Run_Phase2_Selftest;
 
-   function C_Run_Phase3_Selftest return Interfaces.C.Extensions.bool is
+   function C_Run_Phase3_Selftest return C_Bool is
       Orig_Crowns  : U32;
       Orig_Doc     : Companion_Doctrine;
       Orig_Paused  : Boolean;
@@ -3373,7 +3525,7 @@ package body SoA.World is
         or else not Has_Pak_Cache
         or else SoA.Arenas.Level_Addr = System.Null_Address
       then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       declare
@@ -3401,7 +3553,7 @@ package body SoA.World is
          end Restore_World;
       begin
          if Ctx.Pak_Base = System.Null_Address then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Orig_Crowns  := S.Gear.Crowns;
@@ -3424,7 +3576,7 @@ package body SoA.World is
          Core_Tick (Last_Ctx_Addr, Inp'Address);
          if not S.Paused then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Inp.Pressed_Edge_Mask := In_Mouse_R;
@@ -3436,14 +3588,14 @@ package body SoA.World is
            or else P_Rec.Queued_Order_Y /= 333
          then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Inp.Pressed_Edge_Mask := In_Pause;
          Core_Tick (Last_Ctx_Addr, Inp'Address);
          if S.Paused then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Inp.Pressed_Edge_Mask := 0;
@@ -3455,7 +3607,7 @@ package body SoA.World is
            or else P_Rec.Target_Y /= 333
          then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  25 Hz Breakpoint changes before/after -Attack_Recovery & -Restriction gear
@@ -3488,7 +3640,7 @@ package body SoA.World is
            or else BP1.Restriction_Total >= BP0.Restriction_Total
          then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  1-action stun/buckle input buffer (unit + live Core_Tick decrement & execution)
@@ -3497,20 +3649,20 @@ package body SoA.World is
          Buffer_Action_During_Stun (Stun_Ent, In_Cast);
          if Consume_Buffered_Action (Stun_Ent) /= 0 then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Stun_Ent.Recovery_Ticks := 0;
          if Consume_Buffered_Action (Stun_Ent) /= In_Cast
            or else Consume_Buffered_Action (Stun_Ent) /= 0
          then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Get_Entity (Player_Ent, P_Rec, Ok);
          if not Ok then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          P_Rec.Recovery_Ticks := 2;
          P_Rec.Cast_Cooldown_Ticks := 0;
@@ -3521,7 +3673,7 @@ package body SoA.World is
          Get_Entity (Player_Ent, P_Rec, Ok);
          if not Ok or else P_Rec.Recovery_Ticks /= 1 or else P_Rec.Buffered_Input /= In_Cast then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Inp.Pressed_Edge_Mask := 0;
          Core_Tick (Last_Ctx_Addr, Inp'Address);
@@ -3532,7 +3684,7 @@ package body SoA.World is
            or else P_Rec.Cast_Cooldown_Ticks /= 25
          then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  W swap (Toggle_Weapon_Swap)
@@ -3546,12 +3698,12 @@ package body SoA.World is
            or else G3.Alt_Weapon.Base_Id /= Fast_Weap.Base_Id
          then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Toggle_Weapon_Swap (G3);
          if G3.Using_Alt_Set or else G3.Equip (Slot_Weapon).Base_Id /= Fast_Weap.Base_Id then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  4 Companion Doctrines cycling + Stealth Sync
@@ -3559,29 +3711,29 @@ package body SoA.World is
          Cycle_Companion_Doctrine;
          if Current_Doctrine /= Kite_Max_Range then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Cycle_Companion_Doctrine;
          if Current_Doctrine /= Peel_For_Player then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Cycle_Companion_Doctrine;
          if Current_Doctrine /= Cast_Threshold then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Cycle_Companion_Doctrine;
          if Current_Doctrine /= Hold_And_Ambush then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Inp.Pressed_Edge_Mask := In_Stealth_Sync;
          Core_Tick (Last_Ctx_Addr, Inp'Address);
          if not S.Stealth_Sync then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  Shadow melee alert decay, Boss diminishing CC returns (20->10->5->0), Classic_Purist gating
@@ -3601,31 +3753,31 @@ package body SoA.World is
          Apply_Hit (Classic_Purist, Att_Stat, 1, Att, Def, 10, 20, True, FDmg, TCC);
          if FDmg /= 10 or else Att.Hp /= 10 or else Def.Alert_Cone_Ticks = 0 or else TCC /= 20 then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Apply_Hit (ARPG_D2, Att_Stat, 1, Att, Def, 10, 20, False, FDmg, TCC);
          if FDmg <= 10 or else Att.Hp <= 10 or else TCC /= 10 then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Apply_Hit (ARPG_D2, Att_Stat, 1, Att, Def, 10, 20, False, FDmg, TCC);
          if TCC /= 5 then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Apply_Hit (ARPG_D2, Att_Stat, 1, Att, Def, 10, 20, False, FDmg, TCC);
          if TCC /= 0 then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  Champion Pack hardware rarity tint
          if SoA.Affixes.Rarity_Tint_Rgb565 (Rarity_Unique, False, True, False) = 16#FFFF# then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          for I in 0 .. Max_Entities - 1 loop
             if Slot_Is_Valid (U16 (I)) then
@@ -3642,7 +3794,7 @@ package body SoA.World is
          end loop;
          if not Found_Champ then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  Quartermaster Black-Market Spoils gamble
@@ -3650,12 +3802,12 @@ package body SoA.World is
          Quartermaster_Gamble (42, Gamb_It, Ok);
          if not Ok or else Gamb_It.Base_Id /= 12 or else S.Gear.Crowns /= 10 then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Quartermaster_Gamble (43, Gamb_It, Non_Ok);
          if Non_Ok then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          --  Regression checks: CC blocks buffered action, dead leech never revives, Jah->Gem & charm Crucible guards
@@ -3665,12 +3817,12 @@ package body SoA.World is
          Buffer_Action_During_Stun (Stun_Ent, In_Cast);
          if Consume_Buffered_Action (Stun_Ent) /= 0 then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Stun_Ent.CC_Ticks := 0;
          if Consume_Buffered_Action (Stun_Ent) /= In_Cast then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Att := (others => <>);
@@ -3684,7 +3836,7 @@ package body SoA.World is
          Apply_Hit (ARPG_D2, Att_Stat, 1, Att, Def, 10, 0, False, FDmg, TCC);
          if Att.Hp /= 0 then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Init_Hero_Gear (G3);
@@ -3693,21 +3845,21 @@ package body SoA.World is
          Crucible_Transmute (G3, Recipe_Upgrade_3_Runes, Gamb_It, 16, 1, Non_Ok);
          if Non_Ok or else G3.Runes_Count (16) /= 3 or else G3.Runes_Count (17) /= 0 then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Gamb_It.Rarity_Flags := Pack_Rarity_Flags (Rarity_Magic, True, False, True, 0, 1);
          Crucible_Transmute (G3, Recipe_Reroll_Magic, Gamb_It, 1, 1, Non_Ok);
          if Non_Ok then
             Restore_World;
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Restore_World;
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end C_Run_Phase3_Selftest;
 
-   function C_Run_Phase5_Selftest return Interfaces.C.Extensions.bool is
+   function C_Run_Phase5_Selftest return C_Bool is
       C         : Campaign_State;
       G         : Hero_Gear_State;
       Weap_Id   : U16 := 19;
@@ -3734,14 +3886,14 @@ package body SoA.World is
         or else not Has_Pak_Cache
         or else SoA.Arenas.Vault_Addr = System.Null_Address
       then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
       begin
          if Ctx.Pak_Base = System.Null_Address then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Find_Test_Gear_Ids (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Weap_Id, Dummy_D, Armor_Id, Dummy_R, Ok);
          if not Ok then
@@ -3755,21 +3907,21 @@ package body SoA.World is
       --  Tier 1 Switch_Class + Dynamic_TP_Scaling
       Init_Campaign (C, Lang_EN, 1, ARPG_D2, Siege);
       if C.Hero_Class /= 0 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Switch_Class (C, 2);
       if C.Hero_Class /= 2 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Switch_Class (C, 1);
       if C.Hero_Class /= 1 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       HP0 := Dynamic_TP_Scaling (C, 100);
       C.Training_Pts := 200;
       HP1 := Dynamic_TP_Scaling (C, 100);
       if HP1 <= HP0 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       --  Tier 2 Bridge_Imprisonment_Transition -> partial & full Recover_From_Imprisonment_Vault
@@ -3784,29 +3936,29 @@ package body SoA.World is
         or else G.Equip_Present (Slot_Weapon)
         or else C.Chapter_Id < 7
       then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       for Fill in 1 .. Max_Backpack_Items - 1 loop
          pragma Unreferenced (Fill);
          Add_To_Backpack (G, Roll_Item (Weap_Id, 90, Classic_Purist), 1, 1, Ok);
          if not Ok then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
       end loop;
       Recover_From_Imprisonment_Vault (C, G);
       if not C.Imprisonment_Trauma or else C.Recovery_Count /= 1 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Init_Hero_Gear (G);
       Recover_From_Imprisonment_Vault (C, G);
       if C.Imprisonment_Trauma or else C.Recovery_Count /= 0 or else not G.Backpack_Used (0) then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       --  Tier 3 Enter_Library_Chronicle -> Parent_Hero + Rig_Dwarf/Rig_ShaAhoul -> Exit_Library_Chronicle
       Enter_Library_Chronicle (C, P_Stats, Rig_Dwarf);
       if not C.In_Chronicle or else not C.Parent_Hero.Valid or else C.Rig_Override /= Rig_Dwarf then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Exit_Library_Chronicle (C, Out_Stats);
       if C.In_Chronicle
@@ -3815,15 +3967,15 @@ package body SoA.World is
         or else Out_Stats (0) /= 15
         or else Out_Stats (3) /= 12
       then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Enter_Library_Chronicle (C, P_Stats, Rig_ShaAhoul);
       if C.Rig_Override /= Rig_ShaAhoul then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Exit_Library_Chronicle (C, Out_Stats);
       if C.Rig_Override /= Rig_Human then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       --  v1.2 Rotate_Overrun_Sector + Is_Overrun_Map
@@ -3831,59 +3983,59 @@ package body SoA.World is
       Rotate_Overrun_Sector (C, 1);
       M1 := C.Overrun_Sector_Map;
       if not Is_Overrun_Map (C, M1) then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Rotate_Overrun_Sector (C, 2);
       M2 := C.Overrun_Sector_Map;
       if M2 = M1 or else not Is_Overrun_Map (C, M2) or else Is_Overrun_Map (C, M1) then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       C.Ruleset := Classic_Purist;
       if Is_Overrun_Map (C, M2) then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       C.Ruleset := ARPG_D2;
 
       --  Collect_Ward_Sigil x3 -> Open_Uber_Raid (Uber_Astral_Mithras & Uber_Thance_Lich_Council)
       Open_Uber_Raid (C, Uber_Astral_Mithras, Non_Ok);
       if Non_Ok then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Collect_Ward_Sigil (C);
       Collect_Ward_Sigil (C);
       Collect_Ward_Sigil (C);
       if C.Ward_Sigils /= 3 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Open_Uber_Raid (C, Uber_Astral_Mithras, Ok);
       if not Ok or else C.Active_Uber /= Uber_Astral_Mithras or else C.Ward_Sigils /= 0 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Collect_Ward_Sigil (C);
       Collect_Ward_Sigil (C);
       Collect_Ward_Sigil (C);
       Open_Uber_Raid (C, Uber_Thance_Lich_Council, Ok);
       if not Ok or else C.Active_Uber /= Uber_Thance_Lich_Council or else C.Ward_Sigils /= 0 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       --  Advance_Difficulty (Siege -> Blood_Siege -> Doom_Of_Avalon)
       Advance_Difficulty (C, Ok);
       if not Ok or else C.Difficulty /= Blood_Siege then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       HP_Blood := Dynamic_TP_Scaling (C, 100);
       Advance_Difficulty (C, Ok);
       if not Ok or else C.Difficulty /= Doom_Of_Avalon then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       HP_Doom := Dynamic_TP_Scaling (C, 100);
       if HP_Doom <= HP_Blood then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Advance_Difficulty (C, Non_Ok);
       if Non_Ok then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       --  Shared Vault cross-char transfer (Battlemage deposits, reset hero as Scout withdraws)
@@ -3892,7 +4044,7 @@ package body SoA.World is
       Bow_It := Roll_Item (Weap_Id, 35, ARPG_D2, Min_Rarity => Rarity_Unique);
       Add_To_Backpack (G, Bow_It, 1, 1, Ok);
       if not Ok then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          --  The vault pool stores one used byte and one Item_Instance per slot.
@@ -3915,41 +4067,41 @@ package body SoA.World is
         or else Bow_Out.Roll_Seed /= Bow_It.Roll_Seed
         or else Get_Rarity (Bow_Out) /= Rarity_Unique
       then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       --  Bilingual EN & DE labels
       Get_Difficulty_Name (Doom_Of_Avalon, Lang_EN, EN_B);
       Get_Difficulty_Name (Doom_Of_Avalon, Lang_DE, DE_B);
       if not BStr_Distinct (EN_B, DE_B) then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       Get_Overrun_Label (C, Lang_EN, EN_B);
       Get_Overrun_Label (C, Lang_DE, DE_B);
       if not BStr_Distinct (EN_B, DE_B) or else not BStr_Has_Non_Ascii (DE_B) then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       Get_Uber_Name (Uber_Astral_Mithras, Lang_EN, EN_B);
       Get_Uber_Name (Uber_Astral_Mithras, Lang_DE, DE_B);
       if not BStr_Distinct (EN_B, DE_B) then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       Get_Uber_Name (Uber_Thance_Lich_Council, Lang_EN, EN_B);
       Get_Uber_Name (Uber_Thance_Lich_Council, Lang_DE, DE_B);
       if not BStr_Distinct (EN_B, DE_B) then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
       Get_Rig_Name (Rig_Dwarf, Lang_EN, EN_B);
       Get_Rig_Name (Rig_Dwarf, Lang_DE, DE_B);
       if not BStr_Distinct (EN_B, DE_B) then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
 
-      return Interfaces.C.Extensions.bool (True);
+      return C_Bool'(True);
    end C_Run_Phase5_Selftest;
 
    procedure Touch_Hud (S : in out Save_World_Record) is
@@ -3964,7 +4116,7 @@ package body SoA.World is
       end if;
    end Touch_Hud;
 
-   procedure C_Set_Paused (Paused : Interfaces.C.Extensions.bool) is
+   procedure C_Set_Paused (Paused : C_Bool) is
    begin
       if Save_Ptr /= Null_Address then
          declare
@@ -4308,7 +4460,7 @@ package body SoA.World is
       return Copy_Buf_To_C (EN, EN'Length, Out_Buf, Cap);
    end C_Get_Merchant_Text;
 
-   function C_Buy_Merchant_Item (Slot_Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Buy_Merchant_Item (Slot_Idx : U8) return C_Bool is
       Cost : U32;
       E : Entity_Record;
       Ok : Boolean;
@@ -4316,38 +4468,38 @@ package body SoA.World is
       IW, IH : U16;
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address or else Slot_Idx > 3 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          S : Save_World_Record with Address => Save_Ptr, Import => True;
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
       begin
          Cost := (case Slot_Idx is when 0 | 1 => 10, when 2 => 25, when others => 20);
-         if not S.Merchant_Open or else S.Gear.Crowns < Cost then return Interfaces.C.Extensions.bool (False); end if;
+         if not S.Merchant_Open or else S.Gear.Crowns < Cost then return C_Bool'(False); end if;
          Get_Entity (Player_Ent, E, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          case Slot_Idx is
             when 0 =>
-               if E.Hp >= E.Max_Hp then return Interfaces.C.Extensions.bool (False); end if;
+               if E.Hp >= E.Max_Hp then return C_Bool'(False); end if;
                Push_Fx (S, E.X_Px, E.Y_Px, E.Max_Hp - E.Hp, Kind => 3);
                E.Hp := E.Max_Hp;
                Enqueue_Audio (Ctx, Sfx_Heal_Id, 200, 0, 0);
             when 1 =>
-               if E.Mana >= E.Max_Mana then return Interfaces.C.Extensions.bool (False); end if;
+               if E.Mana >= E.Max_Mana then return C_Bool'(False); end if;
                E.Mana := E.Max_Mana;
             when 2 =>
                if S.Campaign.Ruleset /= ARPG_D2 or else S.Gear.Runes_Count (1) = U16'Last then
-                  return Interfaces.C.Extensions.bool (False);
+                  return C_Bool'(False);
                end if;
                S.Gear.Runes_Count (1) := S.Gear.Runes_Count (1) + 1;
             when others =>
                if not Has_Pak_Cache or else Pak_Header_Cache.Items_Count = 0 then
-                  return Interfaces.C.Extensions.bool (False);
+                  return C_Bool'(False);
                end if;
                Item := Roll_Item (0, S.Rng_Seed, S.Campaign.Ruleset);
                Item_Box (Ctx, Item.Base_Id, IW, IH);
                Add_To_Backpack (S.Gear, Item, IW, IH, Ok);
-               if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+               if not Ok then return C_Bool'(False); end if;
          end case;
          S.Gear.Crowns := S.Gear.Crowns - Cost;
          S.Rng_Seed := S.Rng_Seed + 17;
@@ -4355,7 +4507,7 @@ package body SoA.World is
          Set_Status (S, "Purchase complete", "Kauf abgeschlossen");
          Touch_Hud (S);
       end;
-      return Interfaces.C.Extensions.bool (True);
+      return C_Bool'(True);
    end C_Buy_Merchant_Item;
 
    function C_Is_Merchant_Open return U8 is
@@ -4669,7 +4821,7 @@ package body SoA.World is
       end if;
    end C_Set_Screen;
 
-   function C_Toggle_Combat return Interfaces.C.Extensions.bool is
+   function C_Toggle_Combat return C_Bool is
       Rec   : Entity_Record;
       Has_P : Boolean;
    begin
@@ -4686,12 +4838,12 @@ package body SoA.World is
                   S.Combat_On := not S.Combat_On;
                   Refresh_Hero_Stats (Ctx, S);
                   Touch_Hud (S);
-                  return Interfaces.C.Extensions.bool (True);
+                  return C_Bool'(True);
                end if;
             end if;
          end;
       end if;
-      return Interfaces.C.Extensions.bool (False);
+      return C_Bool'(False);
    end C_Toggle_Combat;
 
    procedure C_Start_New_Game
@@ -4978,7 +5130,7 @@ package body SoA.World is
       end;
    end C_Move_Dir;
 
-   function C_Attack_Nearest return Interfaces.C.Extensions.bool is
+   function C_Attack_Nearest return C_Bool is
       Search_Radius : constant := 360;
       Score_Penalty : constant := Search_Radius ** 2 + 1;
       Hero, E, Best_E : Entity_Record;
@@ -4993,18 +5145,18 @@ package body SoA.World is
       Radius, FDmg, TCC : I32;
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
          S   : Save_World_Record  with Address => Save_Ptr, Import => True;
       begin
          if S.Screen_Mode /= 2 or else S.Paused then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Get_Entity (Player_Ent, Hero, Ok);
          if not Ok or else Hero.Hp <= 0 or else Hero.Recovery_Ticks > 0 or else Hero.CC_Ticks > 0 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          Get_Map_Masks (Ctx, S, Col_Addr, Col_Bytes, Los_Addr, Los_Bytes, Is_Mask16);
@@ -5045,7 +5197,7 @@ package body SoA.World is
             end if;
          end loop;
          if Best_Slot = Invalid_Idx_U16 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          if not S.Combat_On then
@@ -5053,7 +5205,7 @@ package body SoA.World is
             Refresh_Hero_Stats (Ctx, S);
             Get_Entity (Player_Ent, Hero, Ok);
             if not Ok then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
          end if;
          S.Target_Door_Idx := Invalid_Idx_U16;
@@ -5092,13 +5244,13 @@ package body SoA.World is
             Plan_Path (Ctx, S, Hero, Best_E.X_Px, Best_E.Y_Px);
          end if;
          Set_Entity (Player_Ent, Hero, Ok);
-         Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
+         Ctx.World_Idle_Can_Sleep := C_Bool'(False);
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end C_Attack_Nearest;
 
-   procedure C_Set_Auto_Pickup (Enabled : Interfaces.C.Extensions.bool) is
+   procedure C_Set_Auto_Pickup (Enabled : C_Bool) is
    begin
       if Save_Ptr = Null_Address then return; end if;
       declare
@@ -5108,13 +5260,13 @@ package body SoA.World is
       end;
    end C_Set_Auto_Pickup;
 
-   function C_Get_Auto_Pickup return Interfaces.C.Extensions.bool is
+   function C_Get_Auto_Pickup return C_Bool is
    begin
-      if Save_Ptr = Null_Address then return Interfaces.C.Extensions.bool (True); end if;
+      if Save_Ptr = Null_Address then return C_Bool'(True); end if;
       declare
          S : Save_World_Record with Address => Save_Ptr, Import => True;
       begin
-         return Interfaces.C.Extensions.bool (S.Auto_Pickup);
+         return C_Bool (S.Auto_Pickup);
       end;
    end C_Get_Auto_Pickup;
 
@@ -5225,7 +5377,7 @@ package body SoA.World is
                      end loop;
                   end if;
                   Plan_Path (Ctx, S, Rec, TX, TY);
-                  Ctx.World_Idle_Can_Sleep := Interfaces.C.Extensions.bool (False);
+                  Ctx.World_Idle_Can_Sleep := C_Bool'(False);
                end;
             else
                Rec.Target_X := TX; Rec.Target_Y := TY;
@@ -5248,25 +5400,25 @@ package body SoA.World is
       function Get_Backpack_Items (Out_Arr : System.Address; Cap : U32) return U32;
       function Get_Ground_Items (Out_Arr : System.Address; Cap : U32) return U32;
       function Get_Item_Effective_Stats
-        (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return Interfaces.C.Extensions.bool;
+        (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return C_Bool;
       function Is_Container_Open return U8;
       procedure Close_Container;
       function Get_Container_Items (Out_Arr : System.Address; Cap : U32) return U32;
-      function Container_Take (Slot_Idx : U8) return Interfaces.C.Extensions.bool;
-      function Container_Take_All return Interfaces.C.Extensions.bool;
+      function Container_Take (Slot_Idx : U8) return C_Bool;
+      function Container_Take_All return C_Bool;
       procedure Get_Container_Grid (Out_W, Out_H : System.Address);
-      function Container_Put_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool;
-      function Container_Put_All return Interfaces.C.Extensions.bool;
-      function Inv_Equip_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool;
-      function Inv_Unequip_Slot (Equip_Slot_U8 : U8) return Interfaces.C.Extensions.bool;
-      function Inv_Drop_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool;
-      function Inv_Move_Backpack (Bp_Idx, GX, GY : U8) return Interfaces.C.Extensions.bool;
-      function Pickup_Ground_Idx (Idx : U8) return Interfaces.C.Extensions.bool;
-      function Interact_At (World_X, World_Y : I32) return Interfaces.C.Extensions.bool;
+      function Container_Put_Backpack (Bp_Idx : U8) return C_Bool;
+      function Container_Put_All return C_Bool;
+      function Inv_Equip_Backpack (Bp_Idx : U8) return C_Bool;
+      function Inv_Unequip_Slot (Equip_Slot_U8 : U8) return C_Bool;
+      function Inv_Drop_Backpack (Bp_Idx : U8) return C_Bool;
+      function Inv_Move_Backpack (Bp_Idx, GX, GY : U8) return C_Bool;
+      function Pickup_Ground_Idx (Idx : U8) return C_Bool;
+      function Interact_At (World_X, World_Y : I32) return C_Bool;
    end Parity_Api;
    package body Parity_Api is separate;
 
-   function C_Interact_Nearest return Interfaces.C.Extensions.bool is
+   function C_Interact_Nearest return C_Bool is
       P_Rec    : Entity_Record;
       N_Rec    : Entity_Record;
       H        : Entity_Handle;
@@ -5277,10 +5429,10 @@ package body SoA.World is
       Trig     : Lvl_Trigger;
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address or else not Has_Pak_Cache then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       Get_Entity (Player_Ent, P_Rec, Ok);
-      if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+      if not Ok then return C_Bool'(False); end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
          S   : Save_World_Record  with Address => Save_Ptr, Import => True;
@@ -5296,7 +5448,12 @@ package body SoA.World is
                      Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
                   else
                      if Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Trig.Set_Title_Id)); end if;
-                     S.Door_Open_Mask := S.Door_Open_Mask xor Shift_Left (U64 (1), I);
+                     declare
+                        Door_Bit : constant U64 := Shift_Left (U64'(1), I);
+                     begin
+                        S.Door_Open_Mask := S.Door_Open_Mask xor Door_Bit;
+                        if (S.Door_Open_Mask and Door_Bit) = 0 then Door_Auto_Cd (I) := 50; end if;
+                     end;
                      Refresh_Fog (Ctx, S);
                      Enqueue_Audio (Ctx, Sfx_Door_Id, 200, Stereo_Pan (P_Rec.X_Px, DCX), 0);
                      Set_Status (S, "Door toggled", "Tür umgeschaltet");
@@ -5306,12 +5463,12 @@ package body SoA.World is
                   S.Path_Len := 0; S.Path_Idx := 0;
                   Set_Entity (Player_Ent, P_Rec, Ok);
                   Touch_Hud (S);
-                  return Interfaces.C.Extensions.bool (True);
+                  return C_Bool'(True);
                end if;
             end;
          end loop;
          if Parity_Api.Try_Interact_Nearby (Ctx, S, P_Rec) then
-            return Interfaces.C.Extensions.bool (True);
+            return C_Bool'(True);
          end if;
          for Slot in 0 .. Max_Entities - 1 loop
             if Slot_Is_Valid (U16 (Slot)) then
@@ -5340,22 +5497,22 @@ package body SoA.World is
          else
             Set_Status (S, "No one nearby to speak to", "Niemand in der Nähe");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Open_Conversation_By_Id_With_Titles (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Best_Cnv), Cnv_State, S.Campaign.Chapter_Id, 0, S.Title_Bits, Ok);
          Apply_Cnv_Effects (Ctx, S);
          if Ok and then Cnv_State.Active then
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (True);
+            return C_Bool'(True);
          end if;
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end;
    end C_Interact_Nearest;
 
-   function C_Quick_Heal return Interfaces.C.Extensions.bool is
+   function C_Quick_Heal return C_Bool is
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address or else not Has_Pak_Cache then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          S : Save_World_Record with Address => Save_Ptr, Import => True;
@@ -5364,45 +5521,45 @@ package body SoA.World is
          Ok : Boolean;
          Applied : I32;
       begin
-         if S.Screen_Mode /= 2 or else S.Paused then return Interfaces.C.Extensions.bool (False); end if;
+         if S.Screen_Mode /= 2 or else S.Paused then return C_Bool'(False); end if;
          Get_Entity (Player_Ent, Hero, Ok);
-         if not Ok or else Hero.Hp <= 0 or else Hero.CC_Ticks > 0 then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok or else Hero.Hp <= 0 or else Hero.CC_Ticks > 0 then return C_Bool'(False); end if;
 
          if Hero.Hp >= Hero.Max_Hp then
             Set_Status (S, "Already at full Health", "Bereits volle Lebenspunkte");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          if Hero.Mana < 5 then
             Set_Status (S, "Quick-Heal: not enough mana", "Schnellheilung: zu wenig Mana");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          if S.Spell_Cd (3) /= 0 or else Hero.Cast_Cooldown_Ticks /= 0 then
             Set_Status (S, "Quick-Heal cooling down", "Schnellheilung lädt noch auf");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Applied := I32'Min (Hero.Max_Hp - Hero.Hp, I32'Max (1, 12 + S.Combat.Mysticism));
          Hero.Hp := Hero.Hp + Applied;
          Hero.Mana := Hero.Mana - 5;
          Hero.Cast_Cooldown_Ticks := Skill_Hotkey_Cooldown;
          Set_Entity (Player_Ent, Hero, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          S.Spell_Cd (3) := U16 (Skill_Hotkey_Cooldown);
          Set_Status (S, "Quick-Heal cast", "Schnellheilung gewirkt");
          Push_Fx (S, Hero.X_Px, Hero.Y_Px, Applied, Kind => 3);
          Enqueue_Audio (Ctx, Sfx_Heal_Id, 200, 0, 0);
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end C_Quick_Heal;
 
-   function C_Cnv_Choose (Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Cnv_Choose (Idx : U8) return C_Bool is
       Ok : Boolean := False;
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address or else not Has_Pak_Cache then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -5419,7 +5576,7 @@ package body SoA.World is
             Cnv_State.Party_Removed := False;
          end if;
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (Ok);
+         return C_Bool (Ok);
       end;
    end C_Cnv_Choose;
 
@@ -5443,13 +5600,13 @@ package body SoA.World is
          when 6 => 4,
          when others => 5);
 
-   function C_Spend_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Spend_TP (Stat_Idx : U8) return C_Bool is
       Rec  : Entity_Record;
       Ok   : Boolean;
       Slot : constant Stat_Index := Training_Stat_Slot (Stat_Idx);
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address or else Stat_Idx > 7 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -5457,14 +5614,14 @@ package body SoA.World is
       begin
          if S.Campaign.Training_Pts = 0 then
             Set_Status (S, "Not enough Training Points", "Nicht genug Trainingspunkte");
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Get_Entity (Player_Ent, Rec, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          if Rec.Base_Stats (Slot) >= 999 then
             Set_Status (S, "Attribute at maximum", "Attribut am Maximum");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Rec.Base_Stats (Slot) := Rec.Base_Stats (Slot) + 1;
          S.Hero_Base := Rec.Base_Stats; S.Has_Hero_Base := True;
@@ -5473,30 +5630,30 @@ package body SoA.World is
          Refresh_Hero_Stats (Ctx, S);
          Set_Status (S, "Trained Attribute (+1 TP spent)", "Attribut gesteigert (-1 TP)");
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end C_Spend_TP;
 
-   function C_Refund_TP (Stat_Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Refund_TP (Stat_Idx : U8) return C_Bool is
       Rec : Entity_Record;
       Ok : Boolean;
       Slot : constant Stat_Index := Training_Stat_Slot (Stat_Idx);
       Class_Min : Stat_Mod_Array;
    begin
       if Save_Ptr = Null_Address or else Last_Ctx_Addr = Null_Address or else Stat_Idx > 7 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
          S   : Save_World_Record  with Address => Save_Ptr, Import => True;
       begin
          Get_Entity (Player_Ent, Rec, Ok);
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          Apply_Class_Base_Stats (Class_Min, S.Campaign.Hero_Class);
          if Rec.Base_Stats (Slot) <= Class_Min (Slot) then
             Set_Status (S, "Minimum class attribute", "Klassenminimum erreicht");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Rec.Base_Stats (Slot) := Rec.Base_Stats (Slot) - 1;
          S.Hero_Base := Rec.Base_Stats; S.Has_Hero_Base := True;
@@ -5505,7 +5662,7 @@ package body SoA.World is
          Refresh_Hero_Stats (Ctx, S);
          Set_Status (S, "Refunded Attribute (+1 TP)", "Attribut zurückgesetzt (+1 TP)");
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end C_Refund_TP;
 
@@ -5527,7 +5684,7 @@ package body SoA.World is
 
    function Has_Backpack_Space (Gear : Hero_Gear_State; W, H : U16) return Boolean;
 
-   function C_Socket_Oathword (Which_Oath : U8) return Interfaces.C.Extensions.bool is
+   function C_Socket_Oathword (Which_Oath : U8) return C_Bool is
       Weap_Id, Arm_Id : U16;
       Dummy_D         : Dmg_Index;
       Dummy_R         : Res_Index;
@@ -5538,7 +5695,7 @@ package body SoA.World is
       Armor           : Item_Record;
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -5551,13 +5708,13 @@ package body SoA.World is
                   or else S.Gear.Runes_Count (6) < 1)
          then
             Set_Status (S, "Need Runes for Oathword", "Runen für Eidwort nötig");
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          if S.Gear.Equip_Present (Slot_Chest1) then
             Item_Box (Ctx, S.Gear.Equip (Slot_Chest1).Base_Id, Old_W, Old_H);
             if not Has_Backpack_Space (S.Gear, Old_W, Old_H) then
                Set_Status (S, "Backpack full for old armor", "Rucksack voll für alte Rüstung");
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
          end if;
          Find_Test_Gear_Ids (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Weap_Id, Dummy_D, Arm_Id, Dummy_R, Ok);
@@ -5565,7 +5722,7 @@ package body SoA.World is
          Read_Item_Record (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, U32 (Arm_Id), Armor, Ok);
          if not Ok or else (Armor.Slots_Mask and 16#0001#) = 0 then
             Set_Status (S, "No compatible armor for Oathword", "Keine passende Rüstung für Eidwort");
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          if Which_Oath = 2 then
             Chest := Roll_Item (Arm_Id, S.Rng_Seed, ARPG_D2, Min_Rarity => Rarity_Normal, Force_Sockets => 2);
@@ -5586,14 +5743,14 @@ package body SoA.World is
            or else Get_Oathword_Id (Chest) /= (if Which_Oath = 2 then 2 else 1)
          then
             Set_Status (S, "Oathword forging failed", "Eidwort schmieden fehlgeschlagen");
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          if S.Gear.Equip_Present (Slot_Chest1) then
             declare
                Old_Chest : constant Item_Instance := S.Gear.Equip (Slot_Chest1);
             begin
                Add_To_Backpack (S.Gear, Old_Chest, Old_W, Old_H, Ok);
-               if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+               if not Ok then return C_Bool'(False); end if;
             end;
          end if;
          if Which_Oath = 2 then
@@ -5612,7 +5769,7 @@ package body SoA.World is
          S.Has_Oathword := True;
          Refresh_Hero_Stats (Ctx, S);
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end C_Socket_Oathword;
 
@@ -5649,14 +5806,14 @@ package body SoA.World is
       return False;
    end Has_Backpack_Space;
 
-   function C_Crucible_Craft (Recipe_Id : U8) return Interfaces.C.Extensions.bool is
+   function C_Crucible_Craft (Recipe_Id : U8) return C_Bool is
       Target : Item_Instance;
       Rec    : Crucible_Recipe := Recipe_Upgrade_3_Runes;
       Ok     : Boolean := False;
       IW, IH : U16;
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -5683,7 +5840,7 @@ package body SoA.World is
          if Rec /= Recipe_Upgrade_3_Runes and then not Has_Backpack_Space (S.Gear, IW, IH) then
             Set_Status (S, "Backpack Full - Craft Cancelled", "Rucksack voll - Schmieden abgebrochen");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          Crucible_Transmute (S.Gear, Rec, Target, 1, 1, Ok);
          if Ok and then Rec /= Recipe_Upgrade_3_Runes then
@@ -5696,11 +5853,11 @@ package body SoA.World is
          end if;
          Refresh_Hero_Stats (Ctx, S);
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (Ok);
+         return C_Bool (Ok);
       end;
    end C_Crucible_Craft;
 
-   function C_Toggle_Reliquary_Charm (Charm_Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Toggle_Reliquary_Charm (Charm_Idx : U8) return C_Bool is
       C_Item : Item_Instance;
       Ok     : Boolean := False;
       W      : constant U16 := 1;
@@ -5708,10 +5865,10 @@ package body SoA.World is
       Mask   : constant U8 := (case Charm_Idx is when 1 => 2, when 2 => 4, when others => 1);
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       if Charm_Idx > 2 then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -5745,20 +5902,20 @@ package body SoA.World is
          end if;
          Refresh_Hero_Stats (Ctx, S);
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (Ok);
+         return C_Bool (Ok);
       end;
    end C_Toggle_Reliquary_Charm;
 
-   function C_Vault_Deposit_First return Interfaces.C.Extensions.bool is
+   function C_Vault_Deposit_First return C_Bool is
       Ok  : Boolean := False;
       Dst : U16 := 0;
    begin
-      if Save_Ptr = System.Null_Address then return Interfaces.C.Extensions.bool (False); end if;
+      if Save_Ptr = System.Null_Address then return C_Bool'(False); end if;
       declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
          for I in 0 .. Max_Vault_Items - 1 loop
             if not Vault_Slot_Used (U16 (I)) then Dst := U16 (I); Ok := True; exit; end if;
          end loop;
-         if not Ok then return Interfaces.C.Extensions.bool (False); end if;
+         if not Ok then return C_Bool'(False); end if;
          for B in 0 .. Max_Backpack_Items - 1 loop
             if S.Gear.Backpack_Used (B) then
                Vault_Deposit (Dst, S.Gear.Backpack (B), Ok);
@@ -5773,21 +5930,21 @@ package body SoA.World is
                   end loop;
                   Set_Status (S, "Deposited Item into Citadel Vault", "Gegenstand im Zitadellen-Tresor gelagert");
                   Touch_Hud (S);
-                  return Interfaces.C.Extensions.bool (True);
+                  return C_Bool'(True);
                end if;
             end if;
          end loop;
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end;
    end C_Vault_Deposit_First;
 
-   function C_Vault_Withdraw_Last return Interfaces.C.Extensions.bool is
+   function C_Vault_Withdraw_Last return C_Bool is
       Item : Item_Instance;
       Ok   : Boolean := False;
       IW, IH : U16;
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          S : Save_World_Record with Address => Save_Ptr, Import => True;
@@ -5817,45 +5974,45 @@ package body SoA.World is
                   if Ok then
                      Set_Status (S, "Withdrew Item from Citadel Vault", "Gegenstand aus Zitadellen-Tresor entnommen");
                      Touch_Hud (S);
-                     return Interfaces.C.Extensions.bool (True);
+                     return C_Bool'(True);
                   else
                      Vault_Deposit (U16 (I), Item, Ok);
                      Set_Status (S,
                        (if Ok then "Backpack Full - Vault Item Preserved" else "Vault Withdraw Failed"),
                        (if Ok then "Rucksack voll - Gegenstand bleibt im Tresor" else "Entnahme fehlgeschlagen"));
                      Touch_Hud (S);
-                     return Interfaces.C.Extensions.bool (False);
+                     return C_Bool'(False);
                   end if;
                end if;
             end if;
          end loop;
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end;
    end C_Vault_Withdraw_Last;
 
    function C_Gamble_Once
      (Out_Base_Id : System.Address;
       Out_Rarity  : System.Address;
-      Out_Tint    : System.Address) return Interfaces.C.Extensions.bool
+      Out_Tint    : System.Address) return C_Bool
    is
       It : Item_Instance;
       Ok : Boolean := False;
       R  : Rarity_Kind;
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
          if not Has_Backpack_Space (S.Gear, 1, 1) then
             Set_Status (S, "Backpack Full - Need Room to Gamble", "Rucksack voll - Kein Platz für Beute");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          S.Rng_Seed := S.Rng_Seed + 31;
          Quartermaster_Gamble (S.Rng_Seed, It, Ok);
          if not Ok then
             Set_Status (S, "Need 25 Crowns to Gamble", "25 Kronen für Glücksspiel nötig");
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          declare
             Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -5868,7 +6025,7 @@ package body SoA.World is
             S.Gear.Crowns := S.Gear.Crowns + 25;
             Set_Status (S, "Backpack Full - Roll Aborted", "Rucksack voll - Beute abgebrochen");
             Touch_Hud (S);
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
          R := Get_Rarity (It);
          if Out_Base_Id /= System.Null_Address then
@@ -5884,13 +6041,13 @@ package body SoA.World is
          end if;
          Set_Status (S, "Quartermaster Spoils Rolled!", "Quartiermeister-Beute erwürfelt!");
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end C_Gamble_Once;
 
    function C_Trigger_Campaign_Action
      (Act_Id : U8;
-      Arg    : U32) return Interfaces.C.Extensions.bool
+      Arg    : U32) return C_Bool
    is
       Ok    : Boolean := True;
       Found : Boolean;
@@ -5903,7 +6060,7 @@ package body SoA.World is
       Tmp_S : Stat_Mod_Array;
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
@@ -6070,7 +6227,7 @@ package body SoA.World is
                Ok := False;
          end case;
          Touch_Hud (S);
-         return Interfaces.C.Extensions.bool (Ok);
+         return C_Bool (Ok);
       end;
    end C_Trigger_Campaign_Action;
 
@@ -6116,7 +6273,7 @@ package body SoA.World is
    end C_Get_Ground_Items;
 
    function C_Get_Item_Effective_Stats
-     (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return Interfaces.C.Extensions.bool is
+     (Zone, Idx : U8; Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm : System.Address) return C_Bool is
    begin
       return Parity_Api.Get_Item_Effective_Stats (Zone, Idx, Out_Min, Out_Max, Out_Def, Out_Res_Pct, Out_Charm);
    end C_Get_Item_Effective_Stats;
@@ -6136,12 +6293,12 @@ package body SoA.World is
       return Parity_Api.Get_Container_Items (Out_Arr, Cap);
    end C_Get_Container_Items;
 
-   function C_Container_Take (Slot_Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Container_Take (Slot_Idx : U8) return C_Bool is
    begin
       return Parity_Api.Container_Take (Slot_Idx);
    end C_Container_Take;
 
-   function C_Container_Take_All return Interfaces.C.Extensions.bool is
+   function C_Container_Take_All return C_Bool is
    begin
       return Parity_Api.Container_Take_All;
    end C_Container_Take_All;
@@ -6151,42 +6308,42 @@ package body SoA.World is
       Parity_Api.Get_Container_Grid (Out_W, Out_H);
    end C_Get_Container_Grid;
 
-   function C_Container_Put_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Container_Put_Backpack (Bp_Idx : U8) return C_Bool is
    begin
       return Parity_Api.Container_Put_Backpack (Bp_Idx);
    end C_Container_Put_Backpack;
 
-   function C_Container_Put_All return Interfaces.C.Extensions.bool is
+   function C_Container_Put_All return C_Bool is
    begin
       return Parity_Api.Container_Put_All;
    end C_Container_Put_All;
 
-   function C_Inv_Equip_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Inv_Equip_Backpack (Bp_Idx : U8) return C_Bool is
    begin
       return Parity_Api.Inv_Equip_Backpack (Bp_Idx);
    end C_Inv_Equip_Backpack;
 
-   function C_Inv_Unequip_Slot (Equip_Slot : U8) return Interfaces.C.Extensions.bool is
+   function C_Inv_Unequip_Slot (Equip_Slot : U8) return C_Bool is
    begin
       return Parity_Api.Inv_Unequip_Slot (Equip_Slot);
    end C_Inv_Unequip_Slot;
 
-   function C_Inv_Drop_Backpack (Bp_Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Inv_Drop_Backpack (Bp_Idx : U8) return C_Bool is
    begin
       return Parity_Api.Inv_Drop_Backpack (Bp_Idx);
    end C_Inv_Drop_Backpack;
 
-   function C_Inv_Move_Backpack (Bp_Idx, GX, GY : U8) return Interfaces.C.Extensions.bool is
+   function C_Inv_Move_Backpack (Bp_Idx, GX, GY : U8) return C_Bool is
    begin
       return Parity_Api.Inv_Move_Backpack (Bp_Idx, GX, GY);
    end C_Inv_Move_Backpack;
 
-   function C_Pickup_Ground_Idx (Idx : U8) return Interfaces.C.Extensions.bool is
+   function C_Pickup_Ground_Idx (Idx : U8) return C_Bool is
    begin
       return Parity_Api.Pickup_Ground_Idx (Idx);
    end C_Pickup_Ground_Idx;
 
-   function C_Interact_At (World_X : I32; World_Y : I32) return Interfaces.C.Extensions.bool is
+   function C_Interact_At (World_X : I32; World_Y : I32) return C_Bool is
    begin
       return Parity_Api.Interact_At (World_X, World_Y);
    end C_Interact_At;
@@ -6211,13 +6368,13 @@ package body SoA.World is
       end if;
    end C_Get_Save_Span;
 
-   function C_Validate_Save_Buffer (Buf : System.Address; Byte_Len : U32) return Interfaces.C.Extensions.bool is
+   function C_Validate_Save_Buffer (Buf : System.Address; Byte_Len : U32) return C_Bool is
    begin
       if Buf = System.Null_Address
         or else Byte_Len /= U32 (Save_World_Record'Size / 8)
         or else To_Integer (Buf) mod Integer_Address (Save_World_Record'Alignment) /= 0
       then
-         return Interfaces.C.Extensions.bool (False);
+         return C_Bool'(False);
       end if;
       declare
          S : Save_World_Record with Address => Buf, Import => True;
@@ -6275,7 +6432,7 @@ package body SoA.World is
             and then S.Hero_Hair_Color <= 3 and then S.Hero_Hair_Style <= 3
             and then S.Hero_Beard <= 1 and then S.Hero_Name_Len <= S.Hero_Name'Length)
          then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          if Last_Ctx_Addr /= System.Null_Address then
@@ -6312,23 +6469,23 @@ package body SoA.World is
                         if not Check_Map (Candidate_1)
                           and then (Candidate_2 = Candidate_1 or else not Check_Map (Candidate_2))
                         then
-                           return Interfaces.C.Extensions.bool (False);
+                           return C_Bool'(False);
                         end if;
                   end;
                elsif S.Cur_Lvl_Asset /= Invalid_Asset_Id and then S.Cur_Lvl_Asset /= 0
                then
-                  return Interfaces.C.Extensions.bool (False);
+                  return C_Bool'(False);
                end if;
             end;
          elsif S.Cur_Lvl_Asset /= Invalid_Asset_Id and then S.Cur_Lvl_Asset /= 0 then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          if (S.Gear.Alt_Weapon_Present and then not Valid_Equipped_Slot (S.Gear.Alt_Weapon, Slot_Weapon))
            or else (S.Gear.Alt_Shield_Present and then not Valid_Equipped_Slot (S.Gear.Alt_Shield, Slot_Shield))
            or else (S.Has_Oathword and then not Valid_Item (S.Oathword_Item))
          then
-            return Interfaces.C.Extensions.bool (False);
+            return C_Bool'(False);
          end if;
 
          for Slot in Equip_Slot loop
@@ -6336,7 +6493,7 @@ package body SoA.World is
               or else (S.Gear.Equip_Present (Slot)
                 and then not Valid_Equipped_Slot (S.Gear.Equip (Slot), Slot))
             then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
          end loop;
          for I in S.Gear.Backpack_Used'Range loop
@@ -6346,7 +6503,7 @@ package body SoA.World is
                   or else S.Gear.Bp_X (I) >= U8 (SoA.Items.Backpack_W)
                   or else S.Gear.Bp_Y (I) >= U8 (SoA.Items.Backpack_H)))
             then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
 
             if S.Gear.Backpack_Used (I) then
@@ -6373,7 +6530,7 @@ package body SoA.World is
                     or else Min_Y /= Natural (S.Gear.Bp_Y (I))
                     or else Count /= (Max_X - Min_X + 1) * (Max_Y - Min_Y + 1)
                   then
-                     return Interfaces.C.Extensions.bool (False);
+                     return C_Bool'(False);
                   end if;
                   if Is_Charm (S.Gear.Backpack (I)) then
                      declare
@@ -6396,7 +6553,7 @@ package body SoA.World is
                                 or else (Box_W = Natural (Def.Width) and then Box_H = Natural (Def.Height))
                                 or else Legacy_Match)
                         then
-                           return Interfaces.C.Extensions.bool (False);
+                           return C_Bool'(False);
                         end if;
                      end;
                   elsif Has_Pak_Cache and then Pak_Base /= Null_Address then
@@ -6407,7 +6564,7 @@ package body SoA.World is
                         Item_Box (Ctx, S.Gear.Backpack (I).Base_Id, W, H,
                                   Fallback => 0);
                         if Natural (W) /= Max_X - Min_X + 1 or else Natural (H) /= Max_Y - Min_Y + 1 then
-                           return Interfaces.C.Extensions.bool (False);
+                           return C_Bool'(False);
                         end if;
                      end;
                   end if;
@@ -6416,12 +6573,12 @@ package body SoA.World is
          end loop;
          for I in S.Gear.Reliquary_Used'Range loop
             if not S.Gear.Reliquary_Used (I)'Valid then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
 
             if S.Gear.Reliquary_Used (I) then
                if not Is_Charm (S.Gear.Reliquary (I)) or else not Valid_Item (S.Gear.Reliquary (I)) then
-                  return Interfaces.C.Extensions.bool (False);
+                  return C_Bool'(False);
                end if;
                declare
                   Def : constant SoA.Affixes.Charm_Def :=
@@ -6448,7 +6605,7 @@ package body SoA.World is
                     or else Max_Y - Min_Y + 1 /= Natural (Def.Height)
                     or else Count /= (Max_X - Min_X + 1) * (Max_Y - Min_Y + 1)
                   then
-                     return Interfaces.C.Extensions.bool (False);
+                     return C_Bool'(False);
                   end if;
                end;
             end if;
@@ -6462,7 +6619,7 @@ package body SoA.World is
                     and then (Cell >= U16 (SoA.Items.Max_Backpack_Items)
                       or else not S.Gear.Backpack_Used (Natural (Cell)))
                   then
-                     return Interfaces.C.Extensions.bool (False);
+                     return C_Bool'(False);
                   end if;
                end;
             end loop;
@@ -6476,24 +6633,24 @@ package body SoA.World is
                     and then (RCell >= U8 (SoA.Items.Max_Reliquary)
                       or else not S.Gear.Reliquary_Used (Natural (RCell)))
                   then
-                     return Interfaces.C.Extensions.bool (False);
+                     return C_Bool'(False);
                   end if;
                end;
             end loop;
          end loop;
          for I in 0 .. Natural (S.Campaign.Recovery_Count) - 1 loop
             if not Valid_Item (S.Campaign.Recovery_Vault (I)) then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
          end loop;
 
          for I in 0 .. Natural (S.Active_Quest_Count) - 1 loop
             if S.Active_Quests (I) = 0 then
-               return Interfaces.C.Extensions.bool (False);
+               return C_Bool'(False);
             end if;
             for J in 0 .. I - 1 loop
                if S.Active_Quests (J) = S.Active_Quests (I) then
-                  return Interfaces.C.Extensions.bool (False);
+                  return C_Bool'(False);
                end if;
             end loop;
          end loop;
@@ -6620,13 +6777,13 @@ package body SoA.World is
                   if S.Saved_Containers (K).Spawn_Ordinal = Saved.Spawn_Ordinal
                     and then S.Saved_Containers (K).Map_Idx = Saved.Map_Idx
                   then
-                     return Interfaces.C.Extensions.bool (False);
+                     return C_Bool'(False);
                   end if;
                end loop;
                if Saved.Spawn_Ordinal >= 200
                  or else not Saved.Opened'Valid or else Saved.Item_Count > Max_Container_Items
                then
-                  return Interfaces.C.Extensions.bool (False);
+                  return C_Bool'(False);
                end if;
                if Has_Pak_Cache and then Pak_Base /= Null_Address and then Pak_Header_Cache.Maps_Count > 0 then
                   declare
@@ -6682,7 +6839,7 @@ package body SoA.World is
                   Cand_Map (I, 0) := Saved.Map_Idx;
                end if;
                if not Cand_Ok (I, 0) and then not Cand_Ok (I, 1) then
-                  return Interfaces.C.Extensions.bool (False);
+                  return C_Bool'(False);
                end if;
             end;
          end loop;
@@ -6736,7 +6893,7 @@ package body SoA.World is
                   end;
                end loop;
                if Found_End = -1 then
-                  return Interfaces.C.Extensions.bool (False);
+                  return C_Bool'(False);
                end if;
                declare
                   Cur : Integer := Found_End;
@@ -6756,21 +6913,21 @@ package body SoA.World is
             end;
          end loop;
          end;
-         return Interfaces.C.Extensions.bool (True);
+         return C_Bool'(True);
       end;
    end C_Validate_Save_Buffer;
 
-   function C_Validate_Vault_Buffer (Buf : System.Address; Byte_Len : U32) return Interfaces.C.Extensions.bool is
+   function C_Validate_Vault_Buffer (Buf : System.Address; Byte_Len : U32) return C_Bool is
    begin
       if Last_Ctx_Addr /= Null_Address then
          declare
             Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
          begin
-            return Interfaces.C.Extensions.bool
+            return C_Bool
               (Validate_Vault_Buffer (Buf, Byte_Len, Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Has_Pak_Cache));
          end;
       end if;
-      return Interfaces.C.Extensions.bool
+      return C_Bool
         (Validate_Vault_Buffer (Buf, Byte_Len, Null_Address, 0, Pak_Header_Cache, False));
    end C_Validate_Vault_Buffer;
 

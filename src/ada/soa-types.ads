@@ -3,6 +3,9 @@ with Interfaces; use Interfaces;
 package SoA.Types is
    pragma Pure;
 
+   type C_Bool is new Boolean;
+   pragma Convention (C, C_Bool);
+
    subtype U8  is Unsigned_8;
    subtype U16 is Unsigned_16;
    subtype U32 is Unsigned_32;

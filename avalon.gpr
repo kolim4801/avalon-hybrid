@@ -5,7 +5,26 @@ project Avalon is
    Arch : Arch_Kind := external ("ARCH", "x86_64");
 
    for Languages use ("Ada");
-   for Source_Dirs use ("src/ada");
+   case Mode is
+      when "debug" =>
+         for Source_Dirs use ("src/ada");
+         for Library_Interface use
+           ("SoA",
+            "SoA.Types",
+            "SoA.ABI",
+            "SoA.Arenas",
+            "SoA.Affixes",
+            "SoA.Items",
+            "SoA.Entities",
+            "SoA.Animation",
+            "SoA.Pathfinding",
+            "SoA.Cnv_VM",
+            "SoA.Combat",
+            "SoA.World",
+            "SoA.Campaign");
+      when "release" =>
+         for Source_Dirs use ("src/ada", "src/ada/release_init");
+   end case;
    case Arch is
       when "x86_64" =>
          for Object_Dir use "build/" & Mode & "/obj";
@@ -18,21 +37,6 @@ project Avalon is
    end case;
    for Library_Name use "soa_core";
    for Library_Kind use "static";
-   for Library_Interface use
-     ("SoA",
-      "SoA.Types",
-      "SoA.ABI",
-      "SoA.Arenas",
-      "SoA.Affixes",
-      "SoA.Items",
-      "SoA.Entities",
-      "SoA.Animation",
-      "SoA.Pathfinding",
-      "SoA.Cnv_VM",
-      "SoA.Combat",
-      "SoA.World",
-      "SoA.Campaign");
-
    package Compiler is
       Common_Ada := ("-gnat2022", "-gnatwa", "-gnatwJ", "-gnatwe", "-gnatec=gnat.adc");
       case Mode is

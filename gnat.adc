@@ -3,6 +3,7 @@ pragma Restrictions (No_Allocators);
 pragma Restrictions (No_Local_Allocators);
 pragma Restrictions (No_Anonymous_Allocators);
 pragma Restrictions (No_Exception_Propagation);
+pragma Restrictions (No_Exception_Registration);
 pragma Restrictions (No_Tasking);
 pragma Restrictions (No_Protected_Types);
 pragma Restrictions (No_Finalization);

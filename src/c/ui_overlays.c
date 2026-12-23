@@ -860,7 +860,7 @@ void soa_ui_render_panel_overlay(
         }
 
         case SOA_PANEL_STATS: {
-            int32_t stat_clip_x = fb_w >= 800 ? fb_w - 97 : fb_w;
+            int32_t stat_clip_x = ui->fb_w >= 800 ? ui->fb_w - 97 : ui->fb_w;
             int32_t stat_clip_y = fb_h >= 600 ? 511 : fb_h;
             soa_ui_draw_bmp_bilingual(pak, st->lang, "statistics.bmp", pan_x, 0, fb_rgb565, fb_w, fb_h, stat_clip_x, stat_clip_y);
 
@@ -1302,13 +1302,13 @@ void soa_ui_render_panel_overlay(
         case SOA_PANEL_CREDITS: {
             static const char *const paths[3] = {"interface/creditsscreen_001.bmp", "interface/creditsscreen_002.bmp", "interface/creditsscreen_003.bmp"};
             unsigned page = ui->credits_page % 3u;
-            int32_t x = fb_w > 800 ? (fb_w - 800) / 2 : 0;
-            int32_t right = fb_w > 800 ? x + 800 : fb_w;
-            if (!soa_bmp_blit(pak, paths[page], x, 0, fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h, false, -1))
+            int32_t x = vp_w > 800 ? (vp_w - 800) / 2 : 0;
+            int32_t right = vp_w > 800 ? x + 800 : vp_w;
+            if (!soa_bmp_blit(pak, paths[page], x, 0, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h, false, -1))
                 draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h, "Credits", "Mitwirkende");
             snprintf(line, sizeof(line), "[%u/3]", page + 1);
-            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_13, x, right, vp_h - 48, line, 0xFEA0u, fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h);
-            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_13, x, right, vp_h - 28, "[Click/A: Next | Left: Prev | B/Esc: Close]", 0xFEA0u, fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_13, x, right, vp_h - 48, line, 0xFEA0u, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_13, x, right, vp_h - 28, "[Click/A: Next | Left: Prev | B/Esc: Close]", 0xFEA0u, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
             break;
         }
     }

@@ -163,7 +163,8 @@ static bool ui_hover(const SoaUiState *ui, int32_t x, int32_t y, int32_t w, int3
 }
 
 static void draw_hud_flank(const SoaUiState *ui, const SoaPakMapping *pak, uint8_t lang,
-                           uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t width) {
+                           uint16_t *fb, int32_t w, int32_t h, int32_t x, int32_t width,
+                           bool seam_probe) {
     if (width <= 0) return;
     for (int32_t tx = x; tx < x + width; tx += 34) {
         int32_t slice_w = x + width - tx < 34 ? x + width - tx : 34;
@@ -178,7 +179,7 @@ static void draw_hud_flank(const SoaUiState *ui, const SoaPakMapping *pak, uint8
             break;
         }
     }
-    if (width >= 100) {
+    if (width >= 100 && !seam_probe) {
         static const char *const sources_en[3] = {"Mouse", "Pad", "Touch"};
         static const char *const sources_de[3] = {"Maus", "Pad", "Touch"};
         const char *const *sources = (lang == 1) ? sources_de : sources_en;
@@ -1962,15 +1963,255 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
     return false;
 }
 
-void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, const SoaEntitySnap *entities, uint32_t entity_count, void *scratch_mem, size_t scratch_bytes, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h) {
-    if (!ui || !pak || !st || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) return;
-    ui->fb_w = fb_w;
+static void draw_hud(const SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st,
+                     int32_t sb_x, int32_t bb_x, uint16_t *fb_rgb565, int32_t fb_stride,
+                     int32_t game_w, int32_t fb_h, unsigned spell, const char *msg,
+                     uint8_t tab_hover_mask, bool seam_probe) {
+    const bool de = st->lang == 1;
+    draw_hud_flank(ui, pak, st->lang, fb_rgb565, fb_stride, fb_h, 0, bb_x, seam_probe);
+    soa_ui_draw_bmp_bilingual(pak, st->lang, "sidebar.bmp", sb_x, 0, fb_rgb565, fb_stride, fb_h, game_w, fb_h);
+    soa_ui_draw_bmp_bilingual(pak, st->lang, "bottombar.bmp", bb_x, 486, fb_rgb565, fb_stride, fb_h, game_w, fb_h);
+
+    soa_lvl_draw_hero_portrait(pak, st, sb_x + 63, 66, sb_x + 19, 0, sb_x + 107, 118, fb_rgb565, fb_stride, fb_h);
+    if (!seam_probe) {
+        soa_bmp_font_set_alpha(170);
+        soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, sb_x + 24, 108,
+                          ui->hero_name[0] ? ui->hero_name : (de ? "Held" : "Hero"), 0xFFFF,
+                          fb_rgb565, fb_stride, fb_h, sb_x + 24, 108, sb_x + 107, 134);
+        soa_bmp_font_set_alpha(255);
+    }
+    if (st->combat_on != 0) {
+        soa_bmp_blit(pak, "interface/combat.bmp", sb_x + 21, 0, fb_rgb565, fb_stride, fb_h,
+                     sb_x, 0, game_w, 486, false, -1);
+    }
+    if (st->max_mana > 0 && st->mana < st->max_mana) {
+        int64_t empty = 80 * ((int64_t)st->max_mana - st->mana) / st->max_mana;
+        int32_t drain_h = empty < 0 ? 0 : empty > 80 ? 80 : (int32_t)empty;
+        soa_bmp_blit_subrect(pak, "interface/mana.bmp", 0, 0, 78, drain_h, sb_x + 16, 134,
+                             fb_rgb565, fb_stride, fb_h, sb_x, 0, game_w, 486, false, -1);
+    }
+    if (st->max_hp > 0 && st->hp < st->max_hp) {
+        int64_t empty = 107 * ((int64_t)st->max_hp - st->hp) / st->max_hp;
+        int32_t wound_h = empty < 0 ? 0 : empty > 107 ? 107 : (int32_t)empty;
+        soa_bmp_blit_subrect(pak, "interface/health.bmp", 0, 0, 52, wound_h, sb_x + 26, 248,
+                             fb_rgb565, fb_stride, fb_h, sb_x, 0, game_w, 486, false, -1);
+    }
+    if (seam_probe) return;
+
+    static const char *const spells_en[4] = {"Frost", "Fire", "Heal", "Shad."};
+    static const char *const spells_de[4] = {"Eis", "Feuer", "Heil", "Schat."};
+    soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_MEGA_TINY, bb_x + 332, bb_x + 378, 550,
+                               de ? spells_de[spell - 1] : spells_en[spell - 1], 0xFFFF,
+                               fb_rgb565, fb_stride, fb_h, bb_x + 332, 550, bb_x + 378, 570);
+    soa_bmp_font_set_alpha(170);
+    soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13, bb_x + 402, bb_x + 590, 514, 580, msg,
+                             0xFFFF, fb_rgb565, fb_stride, fb_h, bb_x + 396, 504, bb_x + 596, 582);
+    soa_bmp_font_set_alpha(255);
+    if (st->ruleset != 0) {
+        static const char *const tabs_en[8] = {
+            "Rel", "Cru", "Vlt", "Gmb",
+            "Mod", "End", "Save", "Load"
+        };
+        static const char *const tabs_de[8] = {
+            "Rel", "Cru", "Vlt", "Gmb",
+            "Mod", "End", "Sp.", "Lad."
+        };
+        const char *const *tabs = (st->lang == 1) ? tabs_de : tabs_en;
+        static const uint8_t panels[8] = {
+            SOA_PANEL_RELIQUARY, SOA_PANEL_CRUCIBLE, SOA_PANEL_VAULT,
+            SOA_PANEL_GAMBLE, SOA_PANEL_MODS, SOA_PANEL_ENDGAME,
+            SOA_PANEL_NONE, SOA_PANEL_NONE
+        };
+        for (int32_t i = 0; i < 8; ++i) {
+            int32_t x = bb_x + 140 + (i % 4) * 44;
+            int32_t y = 514 + (i / 4) * 32;
+            bool active = panels[i] != SOA_PANEL_NONE && ui->active_panel == panels[i];
+            ui_outline(fb_rgb565, fb_stride, fb_h, x, y, 42, 26,
+                       active || (tab_hover_mask & (1u << i)) ? 0xFFE0 : 0x5288);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_MEGA_TINY, x + 1, x + 41, y + 6,
+                                      tabs[i], 0x5288, fb_rgb565, fb_stride, fb_h, x + 1, y + 1, x + 41, y + 25);
+        }
+    }
+}
+
+enum {
+    HUD_SEAM_Y = 486,
+    HUD_RIGHT_SEAM_MAX_W = 20,
+    HUD_BOTTOM_SEAM_MAX_H = 25,
+    HUD_CACHE_MAX_W = 1064,
+    HUD_SEAM_COLORKEY = 0xF81F
+};
+
+static uint16_t g_hud_right_seam[HUD_SEAM_Y * HUD_RIGHT_SEAM_MAX_W];
+static uint16_t g_hud_bot_seam[HUD_BOTTOM_SEAM_MAX_H * HUD_CACHE_MAX_W];
+static uint16_t g_hud_world_right[HUD_SEAM_Y * HUD_RIGHT_SEAM_MAX_W];
+static uint16_t g_hud_world_bot[HUD_BOTTOM_SEAM_MAX_H * HUD_CACHE_MAX_W];
+
+typedef struct {
+    const uint8_t *pak_base;
+    uint64_t mapping_gen;
+    int32_t fb_stride, game_w, fb_h;
+    uint8_t lang, hero_class, combat_on;
+    int32_t hp, max_hp, mana, max_mana;
+    uint8_t active_spell;
+    uint16_t chapter_id;
+    uint32_t cur_map_idx, cur_map_name_str_id;
+    uint8_t ruleset, active_panel, input_source, disp_aspect, weapon_swapped;
+    uint16_t player_tint;
+    uint8_t tab_hover_mask;
+    SoaHeroAppearance app;
+    uint32_t rig_layers[17];
+    char hero_name[25], status_buf[160], ui_notice[128];
+} SoaHudKey;
+
+static struct {
+    bool valid;
+    bool prev_cursor_dirty;
+    uint16_t *last_fb;
+    SoaHudKey key;
+} g_hud_cache;
+
+void soa_ui_invalidate_hud_cache(void) {
+    g_hud_cache.valid = false;
+}
+
+static bool render_hud(const SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st,
+                       UiLayout layout, uint16_t *fb_rgb565, int32_t fb_stride,
+                       int32_t game_w, int32_t fb_h) {
+    unsigned spell = soa_core_get_active_spell();
+    if (spell < 1) spell = 1;
+    if (spell > 4) spell = 4;
+
+    SoaHudKey key;
+    memset(&key, 0, sizeof(key));
+    soa_core_get_status_msg(st->lang, key.status_buf, sizeof(key.status_buf));
+    char chapter[128];
+    uint32_t map_len = 0;
+    const char *map = soa_pak_string_ptr(pak, st->cur_map_name_str_id,
+                                        st->lang == 1 ? SOA_LANG_DE : SOA_LANG_EN, &map_len);
+    if (map && map_len) {
+        int name_len = map_len > 96u ? 96 : (int)map_len;
+        snprintf(chapter, sizeof(chapter), "Ch.%u %.*s", (unsigned)st->chapter_id, name_len, map);
+    } else {
+        snprintf(chapter, sizeof(chapter), "Ch.%u Map %u",
+                 (unsigned)st->chapter_id, (unsigned)st->cur_map_idx);
+    }
+    const char *msg = ui->ui_notice[0] ? ui->ui_notice : key.status_buf[0] ? key.status_buf : chapter;
+
+    uint8_t tab_hover_mask = 0;
+    if (st->ruleset != 0) {
+        for (int32_t i = 0; i < 8; ++i) {
+            int32_t x = layout.bb_x + 140 + (i % 4) * 44;
+            int32_t y = 514 + (i / 4) * 32;
+            if (ui_hover(ui, x, y, 42, 26)) tab_hover_mask |= (uint8_t)(1u << i);
+        }
+    }
+
+    const int32_t right_w = layout.world_w - layout.sb_x;
+    const int32_t bottom_h = layout.world_h - HUD_SEAM_Y;
+    if (game_w > HUD_CACHE_MAX_W || fb_h < 600 ||
+        right_w <= 0 || right_w > HUD_RIGHT_SEAM_MAX_W ||
+        bottom_h <= 0 || bottom_h > HUD_BOTTOM_SEAM_MAX_H) {
+        soa_ui_invalidate_hud_cache();
+        draw_hud(ui, pak, st, layout.sb_x, layout.bb_x, fb_rgb565, fb_stride, game_w, fb_h,
+                 spell, msg, tab_hover_mask, false);
+        return true;
+    }
+
+    key.pak_base = pak->base;
+    key.mapping_gen = pak->mapping_gen;
+    key.fb_stride = fb_stride;
+    key.game_w = game_w;
+    key.fb_h = fb_h;
+    key.lang = st->lang;
+    key.hero_class = st->hero_class;
+    key.combat_on = st->combat_on;
+    key.hp = st->hp;
+    key.max_hp = st->max_hp;
+    key.mana = st->mana;
+    key.max_mana = st->max_mana;
+    key.active_spell = (uint8_t)spell;
+    key.chapter_id = st->chapter_id;
+    key.cur_map_idx = st->cur_map_idx;
+    key.cur_map_name_str_id = st->cur_map_name_str_id;
+    key.ruleset = st->ruleset;
+    key.active_panel = ui->active_panel;
+    key.input_source = ui->input_source;
+    key.disp_aspect = ui->disp_aspect;
+    key.weapon_swapped = st->weapon_swapped;
+    key.player_tint = st->player_tint;
+    key.tab_hover_mask = tab_hover_mask;
+    soa_lvl_get_hero_appearance(&key.app);
+    soa_core_get_hero_rig_layers(key.rig_layers);
+    memcpy(key.hero_name, ui->hero_name, strnlen(ui->hero_name, sizeof(key.hero_name)));
+    memcpy(key.ui_notice, ui->ui_notice, strnlen(ui->ui_notice, sizeof(key.ui_notice)));
+
+    const struct {
+        uint16_t *fb, *seam, *world;
+        size_t width, height;
+    } strips[] = {
+        {fb_rgb565 + layout.sb_x, g_hud_right_seam, g_hud_world_right, (size_t)right_w, HUD_SEAM_Y},
+        {fb_rgb565 + (size_t)HUD_SEAM_Y * fb_stride, g_hud_bot_seam, g_hud_world_bot,
+         (size_t)game_w, (size_t)bottom_h}
+    };
+    const bool hit = g_hud_cache.valid && !g_hud_cache.prev_cursor_dirty &&
+                     g_hud_cache.last_fb == fb_rgb565 &&
+                     memcmp(&key, &g_hud_cache.key, sizeof(key)) == 0;
+    if (hit) {
+        for (size_t i = 0; i < sizeof(strips) / sizeof(strips[0]); ++i) {
+            for (size_t y = 0; y < strips[i].height; ++y) {
+                uint16_t *row = strips[i].fb + y * fb_stride;
+                const uint16_t *seam = strips[i].seam + y * strips[i].width;
+                for (size_t x = 0; x < strips[i].width; ++x) {
+                    if (seam[x] != HUD_SEAM_COLORKEY) row[x] = seam[x];
+                }
+            }
+        }
+        return false;
+    }
+
+    /* Mark the world overlap before drawing, then restore pixels left transparent. */
+    for (size_t i = 0; i < sizeof(strips) / sizeof(strips[0]); ++i) {
+        for (size_t y = 0; y < strips[i].height; ++y) {
+            uint16_t *row = strips[i].fb + y * fb_stride;
+            uint16_t *world = strips[i].world + y * strips[i].width;
+            memcpy(world, row, strips[i].width * sizeof(*row));
+            for (size_t x = 0; x < strips[i].width; ++x) row[x] = HUD_SEAM_COLORKEY;
+        }
+    }
+    draw_hud(ui, pak, st, layout.sb_x, layout.bb_x, fb_rgb565, fb_stride, game_w, fb_h,
+             spell, msg, tab_hover_mask, false);
+    for (size_t i = 0; i < sizeof(strips) / sizeof(strips[0]); ++i) {
+        for (size_t y = 0; y < strips[i].height; ++y) {
+            uint16_t *row = strips[i].fb + y * fb_stride;
+            uint16_t *seam = strips[i].seam + y * strips[i].width;
+            const uint16_t *world = strips[i].world + y * strips[i].width;
+            memcpy(seam, row, strips[i].width * sizeof(*row));
+            for (size_t x = 0; x < strips[i].width; ++x) {
+                if (seam[x] == HUD_SEAM_COLORKEY) row[x] = world[x];
+            }
+        }
+    }
+
+    memcpy(&g_hud_cache.key, &key, sizeof(key));
+    g_hud_cache.valid = true;
+    g_hud_cache.prev_cursor_dirty = false;
+    g_hud_cache.last_fb = fb_rgb565;
+    return true;
+}
+
+void soa_ui_render_strided(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, const SoaEntitySnap *entities, uint32_t entity_count, void *scratch_mem, size_t scratch_bytes, uint16_t *fb_rgb565, int32_t fb_stride, int32_t game_w, int32_t fb_h) {
+    if (!ui || !pak || !st || !fb_rgb565 || game_w <= 0 || fb_h <= 0) return;
+    ui->fb_w = game_w;
     ui->fb_h = fb_h;
     ui->frame_counter++;
     if (ui->ui_notice_ticks > 0 && --ui->ui_notice_ticks == 0) ui->ui_notice[0] = '\0';
     ui->cnv_vis_count = 0;
+    ui->hud_redrawn = false;
+    const UiLayout layout = in_game_layout(game_w, fb_h);
+    if (st->screen_mode != SOA_SCREEN_IN_GAME || !layout.hud_vis) soa_ui_invalidate_hud_cache();
     if (st->screen_mode != SOA_SCREEN_IN_GAME) {
-        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h, 0x0000);
+        soa_fill_rect_rgb565(fb_rgb565, fb_stride, fb_h, 0, 0, game_w, fb_h, 0x0000);
     }
 
     static bool ids_loaded = false;
@@ -1995,18 +2236,18 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
     const int32_t ox = menu_ox(ui);
 
     if (st->screen_mode == SOA_SCREEN_MAIN_MENU) {
-        soa_ui_draw_bmp_bilingual(pak, st->lang, "gmainmenublank.bmp", ox, 0, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
-        soa_ui_draw_bmp_bilingual(pak, st->lang, "gmainmenutext.bmp", ox + 106, 41, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "gmainmenublank.bmp", ox, 0, fb_rgb565, fb_stride, fb_h, game_w, fb_h);
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "gmainmenutext.bmp", ox + 106, 41, fb_rgb565, fb_stride, fb_h, game_w, fb_h);
         for (int32_t r = 0; r < 8; ++r) {
             int32_t y = 41 + r * 52;
             if ((ui_hover(ui, ox + 106, y, 582, 52) || ((ui->menu_keyboard_focus || ui->input_source == 1) && r == ui->menu_focus)) &&
                 !soa_bmp_blit_subrect(pak, de ? "interface/german/gmainmenutextbttns.bmp"
                                             : "interface/english/gmainmenutextbttns.bmp",
                                       0, r * 52, 582, 52, ox + 106, y,
-                                      fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h, false, 0xF81F)) {
+                                      fb_rgb565, fb_stride, fb_h, 0, 0, game_w, fb_h, false, 0xF81F)) {
                 soa_bmp_blit_subrect(pak, "interface/english/gmainmenutextbttns.bmp",
                                      0, r * 52, 582, 52, ox + 106, y,
-                                     fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h, false, 0xF81F);
+                                     fb_rgb565, fb_stride, fb_h, 0, 0, game_w, fb_h, false, 0xF81F);
             }
         }
         static const char *const slot_tags[4] = {"1", "2", "3", "Auto"};
@@ -2016,9 +2257,9 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
         for (int i = 0; i < (ui->has_active_game ? 2 : 1); ++i) {
             int32_t x = ox + 590, y = 41 + (i + 1) * 52 + 14;
             bool hover = ui_hover(ui, x, y, 98, 24);
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, y, 98, 24, hover ? 0xE6D3u : 0x5A26u, 0xFEA0u);
+            soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, x, y, 98, 24, hover ? 0xE6D3u : 0x5A26u, 0xFEA0u);
             snprintf(slot_line, sizeof(slot_line), "[< %s >]", i && ui->save_slot_unassigned ? "?" : slot_tags[i ? ss : ls]);
-            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, x, x + 98, y + 6, slot_line, 0xFFFF, fb_rgb565, fb_w, fb_h, x, y, x + 98, y + 24);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, x, x + 98, y + 6, slot_line, 0xFFFF, fb_rgb565, fb_stride, fb_h, x, y, x + 98, y + 24);
         }
         for (int i = 0; i < (ui->has_active_game ? 2 : 1); ++i) {
             int32_t x, width;
@@ -2037,30 +2278,30 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
                 label = de ? "Speichern" : "Save";
             }
             bool hover = ui_hover(ui, x, 504, width, 30);
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, 504, width, 30, hover ? 0x8C6Bu : 0x4184u, 0xFEA0u);
+            soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, x, 504, width, 30, hover ? 0x8C6Bu : 0x4184u, 0xFEA0u);
             bool unassigned = i != 0 && ui->save_slot_unassigned;
             snprintf(slot_line, sizeof(slot_line), "<  %s [%s]%s  >", label, unassigned ? "?" : slot_tags[slot], !unassigned && (ui->slot_valid_mask & (1u << slot)) != 0 ? "*" : "");
-            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, x, x + width, 512, slot_line, 0xFFFF, fb_rgb565, fb_w, fb_h, x, 504, x + width, 534);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, x, x + width, 512, slot_line, 0xFFFF, fb_rgb565, fb_stride, fb_h, x, 504, x + width, 534);
         }
         soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 200, ox + 600, 564,
                                   de ? "L: DE/EN    F10: Anzeige    M: Mods" : "L: DE/EN    F10: Display    M: Mods", 0xFFFF,
-                                  fb_rgb565, fb_w, fb_h, ox, 556, fb_w, 588);
-        if (ui->input_source == 1) soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 200, ox + 600, 540, "Pad: Up/Down  A: Select  X: Display", 0xFFFF, fb_rgb565, fb_w, fb_h, ox, 530, fb_w, 556);
+                                  fb_rgb565, fb_stride, fb_h, ox, 556, game_w, 588);
+        if (ui->input_source == 1) soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 200, ox + 600, 540, "Pad: Up/Down  A: Select  X: Display", 0xFFFF, fb_rgb565, fb_stride, fb_h, ox, 530, game_w, 556);
         if (ui->active_panel == SOA_PANEL_MODS || ui->active_panel == SOA_PANEL_DISPLAY || ui->active_panel == SOA_PANEL_HISTORY || ui->active_panel == SOA_PANEL_CREDITS) {
-            soa_ui_render_panel_overlay(ui, pak, st, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+            soa_ui_render_panel_overlay(ui, pak, st, fb_rgb565, fb_stride, fb_h, game_w, fb_h);
         }
         goto draw_cursor;
     }
 
     if (st->screen_mode == SOA_SCREEN_CHAR_CREATE) {
-        soa_ui_draw_bmp_bilingual(pak, st->lang, "charcreate.bmp", ox + 0, 0, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "charcreate.bmp", ox + 0, 0, fb_rgb565, fb_stride, fb_h, game_w, fb_h);
         SoaCoreState prev = *st;
         prev.hero_class = ui->sel_class;
         prev.ruleset = ui->sel_ruleset;
         prev.difficulty = ui->sel_diff;
         prev.combat_on = 0;
         sync_appearance(ui);
-        soa_lvl_draw_hero_portrait(pak, &prev, ox + 188, 158, ox + 114, 93, ox + 262, 223, fb_rgb565, fb_w, fb_h);
+        soa_lvl_draw_hero_portrait(pak, &prev, ox + 188, 158, ox + 114, 93, ox + 262, 223, fb_rgb565, fb_stride, fb_h);
         static const uint8_t base_stats[3][8] = {
             {11, 9, 9, 7, 9, 2, 15, 5},
             {8, 12, 8, 12, 9, 4, 10, 14},
@@ -2070,199 +2311,122 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
         char tp_text[8];
         snprintf(tp_text, sizeof(tp_text), "%u", (unsigned)ui->create_tp);
         soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_GOLD, ox + 416, ox + 456, 214,
-                                  tp_text, 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 416, 214, ox + 456, 240);
+                                  tp_text, 0xFFFF, fb_rgb565, fb_stride, fb_h, ox + 416, 214, ox + 456, 240);
         for (int32_t row = 0; row < 8; ++row) {
             char value[8];
             snprintf(value, sizeof(value), "%u", (unsigned)base_stats[cls][row] + (unsigned)ui->create_bonus[row]);
             int32_t y = 240 + row * 24;
             soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_GOLD, ox + 416, ox + 456, y,
-                                      value, 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 416, y, ox + 456, y + 24);
+                                      value, 0xFFFF, fb_rgb565, fb_stride, fb_h, ox + 416, y, ox + 456, y + 24);
         }
         const char *cls_en[3] = { "1: Fighter", "2: Scout", "3: Magician" };
         const char *cls_de[3] = { "1: Kämpfer", "2: Kundschafter", "3: Magier" };
         char name[sizeof(ui->hero_name) + 2];
         snprintf(name, sizeof(name), "%s%s", ui->hero_name[0] ? ui->hero_name : (de ? "Held" : "Hero"), ui->char_name_editing ? "_" : "");
-        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, ox + 301, 92, 147, 28, 0x0000);
+        soa_fill_rect_rgb565(fb_rgb565, fb_stride, fb_h, ox + 301, 92, 147, 28, 0x0000);
         soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_GOLD, ox + 301, ox + 448, 96,
                                   name, 0xFFFF,
-                                  fb_rgb565, fb_w, fb_h, ox + 301, 92, ox + 448, 120);
-        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, ox + 300, 132, 148, 28, 0x0000);
+                                  fb_rgb565, fb_stride, fb_h, ox + 301, 92, ox + 448, 120);
+        soa_fill_rect_rgb565(fb_rgb565, fb_stride, fb_h, ox + 300, 132, 148, 28, 0x0000);
         soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_GOLD, ox + 300, ox + 448, 135,
                                   (de ? cls_de[cls] : cls_en[cls]) + 3, 0xFFFF,
-                                  fb_rgb565, fb_w, fb_h, ox + 300, 132, ox + 448, 160);
+                                  fb_rgb565, fb_stride, fb_h, ox + 300, 132, ox + 448, 160);
         for (int32_t i = 0; i < 3; ++i) {
             int32_t y = 172 + i * 34;
             uint16_t border = (ui->sel_class == (uint8_t)i || ui_hover(ui, ox + 496, y, 181, 28) || (ui->char_col == 2 && ui->char_row[2] == i)) ? 0xFFE0 : 0x0000;
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox + 496, y, 181, 28, 0x0000, border);
+            soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, ox + 496, y, 181, 28, 0x0000, border);
             soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 498, ox + 675, y + 3,
                                       de ? cls_de[i] : cls_en[i], 0xFFFF,
-                                      fb_rgb565, fb_w, fb_h, ox + 498, y + 1, ox + 675, y + 27);
+                                      fb_rgb565, fb_stride, fb_h, ox + 498, y + 1, ox + 675, y + 27);
         }
 
         const char *rule_lbl = ui->sel_ruleset
             ? "4: ARPG+D2" : (de ? "4: Klassisch 2000" : "4: Classic 2000");
-        soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox + 496, 286, 181, 32, 0x0000,
+        soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, ox + 496, 286, 181, 32, 0x0000,
                                  (ui_hover(ui, ox + 496, 286, 181, 32) || (ui->char_col == 2 && ui->char_row[2] == 3)) ? 0xFFE0 : 0x0000);
         soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 498, ox + 675, 291,
-                                  rule_lbl, 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 498, 287, ox + 675, 317);
+                                  rule_lbl, 0xFFFF, fb_rgb565, fb_stride, fb_h, ox + 498, 287, ox + 675, 317);
 
         const char *diff_en[3] = { "5: Siege", "5: Blood Siege", "5: Doom" };
         const char *diff_de[3] = { "5: Belagerung", "5: Blutbelagerung", "5: Untergang" };
         uint8_t d_idx = (ui->sel_diff < 3) ? ui->sel_diff : 0;
-        soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox + 496, 328, 181, 32, 0x0000,
+        soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, ox + 496, 328, 181, 32, 0x0000,
                                  (ui_hover(ui, ox + 496, 328, 181, 32) || (ui->char_col == 2 && ui->char_row[2] == 4)) ? 0xFFE0 : 0x0000);
         soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 498, ox + 675, 333,
                                   de ? diff_de[d_idx] : diff_en[d_idx], 0xFFFF,
-                                  fb_rgb565, fb_w, fb_h, ox + 498, 329, ox + 675, 359);
-        soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox + 496, 374, 181, 34, 0x0000,
+                                  fb_rgb565, fb_stride, fb_h, ox + 498, 329, ox + 675, 359);
+        soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, ox + 496, 374, 181, 34, 0x0000,
                                  (ui_hover(ui, ox + 496, 374, 181, 34) || (ui->char_col == 2 && ui->char_row[2] == 5)) ? 0xFFE0 : 0x0000);
         soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 498, ox + 675, 380,
-                                  "Enter: Start", 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 498, 375, ox + 675, 407);
+                                  "Enter: Start", 0xFFFF, fb_rgb565, fb_stride, fb_h, ox + 498, 375, ox + 675, 407);
         static const int ay[5] = {240, 278, 318, 358, 400};
         static const int ah[5] = {35, 37, 37, 39, 39};
         static const uint16_t cloth_colors[6] = {0x001Fu, 0x6200u, 0x2104u, 0x0400u, 0xEF7Du, 0xFFE0u};
         static const uint16_t hair_colors[4] = {0xDE88u, 0x3143u, 0xA202u, 0x8410u};
         uint8_t shades[3] = {ui->shirt_color, ui->pants_color, ui->hair_color};
         for (int i = 0; i < 5; ++i) {
-            if (i < 3) soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, ox + 114, ay[i] + 9, 10, 18, (i == 2 ? hair_colors[shades[i] % 4] : cloth_colors[shades[i] % 6]));
+            if (i < 3) soa_fill_rect_rgb565(fb_rgb565, fb_stride, fb_h, ox + 114, ay[i] + 9, 10, 18, (i == 2 ? hair_colors[shades[i] % 4] : cloth_colors[shades[i] % 6]));
             if (ui_hover(ui, ox + 106, ay[i], 183, ah[i]) || (ui->char_col == 0 && ui->char_row[0] == i + 1))
-                ui_outline(fb_rgb565, fb_w, fb_h, ox + 106, ay[i], 183, ah[i], 0xFFE0);
+                ui_outline(fb_rgb565, fb_stride, fb_h, ox + 106, ay[i], 183, ah[i], 0xFFE0);
         }
         for (int i = 0; i < 2; ++i) {
             int x = ox + (i ? 266 : 90);
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, 146, 22, 24, 0x0000,
+            soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, x, 146, 22, 24, 0x0000,
                 (ui_hover(ui, x, 146, 22, 24) || (ui->char_col == 0 && ui->char_row[0] == 0)) ? 0xFFE0 : 0x5288);
-            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, x, x + 22, 149, i ? ">" : "<", 0xFFFF, fb_rgb565, fb_w, fb_h, x, 146, x + 22, 170);
+            soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, x, x + 22, 149, i ? ">" : "<", 0xFFFF, fb_rgb565, fb_stride, fb_h, x, 146, x + 22, 170);
         }
         for (int i = 0; i < 2; ++i) {
             int y = i ? 130 : 90;
             if (ui_hover(ui, ox + 298, y, 173, 35) || (ui->char_col == 1 && ui->char_row[1] == i))
-                ui_outline(fb_rgb565, fb_w, fb_h, ox + 298, y, 173, 35, 0xFFE0);
+                ui_outline(fb_rgb565, fb_stride, fb_h, ox + 298, y, 173, 35, 0xFFE0);
         }
         for (int i = 0; i < 8; ++i) {
             int y = 240 + i * 24;
             for (int j = 0; j < 2; ++j) {
                 int x = ox + (j ? 407 : 378), w = j ? 50 : 29;
                 if (ui_hover(ui, x, y, w, 24) || (ui->char_col == 1 && ui->char_row[1] == i + 2))
-                    ui_outline(fb_rgb565, fb_w, fb_h, x, y, w, 24, 0xFFE0);
+                    ui_outline(fb_rgb565, fb_stride, fb_h, x, y, w, 24, 0xFFE0);
             }
         }
         if (ui_hover(ui, ox + 115, 445, 201, 61) || (ui->char_col == 0 && ui->char_row[0] == 6))
-            ui_outline(fb_rgb565, fb_w, fb_h, ox + 115, 445, 201, 61, 0xFFE0);
+            ui_outline(fb_rgb565, fb_stride, fb_h, ox + 115, 445, 201, 61, 0xFFE0);
         if (ui_hover(ui, ox + 485, 445, 201, 61) || (ui->char_col == 2 && ui->char_row[2] == 5))
-            ui_outline(fb_rgb565, fb_w, fb_h, ox + 485, 445, 201, 61, 0xFFE0);
+            ui_outline(fb_rgb565, fb_stride, fb_h, ox + 485, 445, 201, 61, 0xFFE0);
         static const char *const cloth[2][6] = {{"Blue", "Brown", "Dark", "Green", "White", "Yellow"}, {"Blau", "Braun", "Dunkel", "Grün", "Weiß", "Gelb"}};
         static const char *const hair[2][4] = {{"Light", "Dark", "Red", "Grey"}, {"Hell", "Dunkel", "Rot", "Grau"}};
         static const char *const style[2][4] = {{"Short", "Long", "Braid", "Bald"}, {"Kurz", "Lang", "Zopf", "Glatze"}};
         static const char *const beard[2][2] = {{"No", "Yes"}, {"Ohne", "Mit"}};
         char summary[160];
         snprintf(summary, sizeof(summary), de ? "Hemd %s  Hose %s  Haar %s  %s  Bart %s" : "Shirt %s  Pants %s  Hair %s  %s  Beard %s", cloth[de][ui->shirt_color % 6], cloth[de][ui->pants_color % 6], hair[de][ui->hair_color % 4], style[de][ui->hair_style % 4], beard[de][ui->beard % 2]);
-        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 40, ox + 760, 516, summary, 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 40, 516, ox + 760, 540);
-        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 40, ox + 760, 548, de ? "Pad: LB/RB Spalte  Steuerkreuz Auswahl  A ändern" : "Pad: LB/RB column  D-pad select  A change", 0xFFFF, fb_rgb565, fb_w, fb_h, ox + 40, 548, ox + 760, 572);
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 40, ox + 760, 516, summary, 0xFFFF, fb_rgb565, fb_stride, fb_h, ox + 40, 516, ox + 760, 540);
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, ox + 40, ox + 760, 548, de ? "Pad: LB/RB Spalte  Steuerkreuz Auswahl  A ändern" : "Pad: LB/RB column  D-pad select  A change", 0xFFFF, fb_rgb565, fb_stride, fb_h, ox + 40, 548, ox + 760, 572);
         if (ui->active_panel == SOA_PANEL_DISPLAY)
-            soa_ui_render_panel_overlay(ui, pak, st, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
+            soa_ui_render_panel_overlay(ui, pak, st, fb_rgb565, fb_stride, fb_h, game_w, fb_h);
         goto draw_cursor;
     }
 
-    const UiLayout layout = in_game_layout(fb_w, fb_h);
     const int32_t vp_w = layout.vp_w, vp_h = layout.vp_h;
     const int32_t world_w = layout.world_w, world_h = layout.world_h;
-    const int32_t sb_x = layout.sb_x, bb_x = layout.bb_x;
     uint32_t armor_id = (st->hero_class == 0) ? armor_plate : ((st->hero_class == 1) ? armor_tunic : SOA_INVALID_ASSET_ID);
     if (ui->render_view) {
-        soa_lvl_render_world_ex(pak, st, entities, entity_count, sword_id, bow_id, shield_id, armor_id, scratch_mem, scratch_bytes, fb_rgb565, fb_w, fb_h, world_w, world_h, ui->render_view);
+        soa_lvl_render_world_ex(pak, st, entities, entity_count, sword_id, bow_id, shield_id, armor_id, scratch_mem, scratch_bytes, fb_rgb565, fb_stride, fb_h, world_w, world_h, ui->render_view);
     } else {
-        soa_lvl_render_world(pak, st, entities, entity_count, sword_id, bow_id, shield_id, armor_id, scratch_mem, scratch_bytes, fb_rgb565, fb_w, fb_h, world_w, world_h);
+        soa_lvl_render_world(pak, st, entities, entity_count, sword_id, bow_id, shield_id, armor_id, scratch_mem, scratch_bytes, fb_rgb565, fb_stride, fb_h, world_w, world_h);
     }
 
     if (layout.hud_vis) {
-        draw_hud_flank(ui, pak, st->lang, fb_rgb565, fb_w, fb_h, 0, bb_x);
-        soa_ui_draw_bmp_bilingual(pak, st->lang, "sidebar.bmp", sb_x, 0, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
-        soa_ui_draw_bmp_bilingual(pak, st->lang, "bottombar.bmp", bb_x, 486, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
-
-        soa_lvl_draw_hero_portrait(pak, st, sb_x + 63, 66, sb_x + 19, 0, sb_x + 107, 118, fb_rgb565, fb_w, fb_h);
-        soa_bmp_font_set_alpha(170);
-        soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, sb_x + 24, 108,
-                          ui->hero_name[0] ? ui->hero_name : (de ? "Held" : "Hero"), 0xFFFF,
-                          fb_rgb565, fb_w, fb_h, sb_x + 24, 108, sb_x + 107, 134);
-        soa_bmp_font_set_alpha(255);
-        if (st->combat_on != 0) {
-            soa_bmp_blit(pak, "interface/combat.bmp", sb_x + 21, 0, fb_rgb565, fb_w, fb_h,
-                         sb_x, 0, fb_w, 486, false, -1);
-        }
-        if (st->max_mana > 0 && st->mana < st->max_mana) {
-            int64_t empty = 80 * ((int64_t)st->max_mana - st->mana) / st->max_mana;
-            int32_t drain_h = empty < 0 ? 0 : empty > 80 ? 80 : (int32_t)empty;
-            soa_bmp_blit_subrect(pak, "interface/mana.bmp", 0, 0, 78, drain_h, sb_x + 16, 134,
-                                 fb_rgb565, fb_w, fb_h, sb_x, 0, fb_w, 486, false, -1);
-        }
-        if (st->max_hp > 0 && st->hp < st->max_hp) {
-            int64_t empty = 107 * ((int64_t)st->max_hp - st->hp) / st->max_hp;
-            int32_t wound_h = empty < 0 ? 0 : empty > 107 ? 107 : (int32_t)empty;
-            soa_bmp_blit_subrect(pak, "interface/health.bmp", 0, 0, 52, wound_h, sb_x + 26, 248,
-                                 fb_rgb565, fb_w, fb_h, sb_x, 0, fb_w, 486, false, -1);
-        }
-        static const char *const spells_en[4] = {"Frost", "Fire", "Heal", "Shad."};
-        static const char *const spells_de[4] = {"Eis", "Feuer", "Heil", "Schat."};
-        unsigned spell = soa_core_get_active_spell();
-        if (spell < 1 || spell > 4) spell = 1;
-        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_MEGA_TINY, bb_x + 332, bb_x + 378, 550,
-                                   de ? spells_de[spell - 1] : spells_en[spell - 1], 0xFFFF,
-                                   fb_rgb565, fb_w, fb_h, bb_x + 332, 550, bb_x + 378, 570);
-        char status_buf[160];
-        status_buf[0] = '\0';
-        soa_core_get_status_msg(st->lang, status_buf, sizeof(status_buf));
-        char chapter[128];
-        uint32_t map_len = 0;
-        const char *map = soa_pak_string_ptr(pak, st->cur_map_name_str_id,
-                                            de ? SOA_LANG_DE : SOA_LANG_EN, &map_len);
-        if (map && map_len) {
-            int name_len = map_len > 96u ? 96 : (int)map_len;
-            snprintf(chapter, sizeof(chapter), "Ch.%u %.*s", (unsigned)st->chapter_id, name_len, map);
-        } else {
-            snprintf(chapter, sizeof(chapter), "Ch.%u Map %u", (unsigned)st->chapter_id, (unsigned)st->cur_map_idx);
-        }
-        const char *msg = ui->ui_notice[0] ? ui->ui_notice : status_buf[0] ? status_buf : chapter;
-        soa_bmp_font_set_alpha(170);
-        soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13, bb_x + 402, bb_x + 590, 514, 580, msg,
-                                 0xFFFF, fb_rgb565, fb_w, fb_h, bb_x + 396, 504, bb_x + 596, 582);
-        soa_bmp_font_set_alpha(255);
-        if (st->ruleset != 0) {
-            static const char *const tabs_en[8] = {
-                "Rel", "Cru", "Vlt", "Gmb",
-                "Mod", "End", "Save", "Load"
-            };
-            static const char *const tabs_de[8] = {
-                "Rel", "Cru", "Vlt", "Gmb",
-                "Mod", "End", "Sp.", "Lad."
-            };
-            const char *const *tabs = (st->lang == 1) ? tabs_de : tabs_en;
-            static const uint8_t panels[8] = {
-                SOA_PANEL_RELIQUARY, SOA_PANEL_CRUCIBLE, SOA_PANEL_VAULT,
-                SOA_PANEL_GAMBLE, SOA_PANEL_MODS, SOA_PANEL_ENDGAME,
-                SOA_PANEL_NONE, SOA_PANEL_NONE
-            };
-            for (int32_t i = 0; i < 8; ++i) {
-                int32_t x = bb_x + 140 + (i % 4) * 44;
-                int32_t y = 514 + (i / 4) * 32;
-                bool active = panels[i] != SOA_PANEL_NONE && ui->active_panel == panels[i];
-                ui_outline(fb_rgb565, fb_w, fb_h, x, y, 42, 26,
-                           active || ui_hover(ui, x, y, 42, 26) ? 0xFFE0 : 0x5288);
-                soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_MEGA_TINY, x + 1, x + 41, y + 6,
-                                          tabs[i], 0x5288, fb_rgb565, fb_w, fb_h, x + 1, y + 1, x + 41, y + 25);
-            }
-        }
+        ui->hud_redrawn = render_hud(ui, pak, st, layout, fb_rgb565, fb_stride, game_w, fb_h);
     }
 
     if (!ui->border_active && ui->touch_bar_visible && ui->active_panel == SOA_PANEL_NONE && !st->cnv_active &&
-        fb_w >= 640 && fb_h >= 480) {
+        game_w >= 640 && fb_h >= 480) {
         static const char *const labels[7] = {"Pause", "Cbt", "Swap", "Act", "Cast", "Inv", "Disp"};
         for (int32_t i = 0; i < 7; ++i) {
             int32_t x = (vp_w - (7 * 56 + 6 * 6)) / 2 + i * 62;
             int32_t y = vp_h - 32;
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, y, 56, 26, 0x1082,
+            soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, x, y, 56, 26, 0x1082,
                                        ui_hover(ui, x, y, 56, 26) ? 0xFFE0 : 0x7BEF);
-            soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h,
+            soa_sdl_draw_utf8(fb_rgb565, fb_stride, fb_h,
                               x + (56 - (int32_t)strlen(labels[i]) * 8) / 2, y + 5,
                               labels[i], 0xFFFF, 0x1082);
         }
@@ -2270,23 +2434,23 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
 
     if (st->paused && ui->active_panel != SOA_PANEL_ESCAPE && ui->active_panel != SOA_PANEL_DISPLAY) {
         int32_t px = (vp_w - 73) / 2;
-        soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, px - 12, 10, 97, 26, 0x1082, 0xFFE0);
-        if (!soa_ui_draw_bmp_bilingual(pak, st->lang, "paused.bmp", px, 14, fb_rgb565, fb_w, fb_h, vp_w, vp_h)) {
-            soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, px, 15, de ? "PAUSE" : "PAUSED", 0xFFE0, 0x1082);
+        soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, px - 12, 10, 97, 26, 0x1082, 0xFFE0);
+        if (!soa_ui_draw_bmp_bilingual(pak, st->lang, "paused.bmp", px, 14, fb_rgb565, fb_stride, fb_h, vp_w, vp_h)) {
+            soa_sdl_draw_utf8(fb_rgb565, fb_stride, fb_h, px, 15, de ? "PAUSE" : "PAUSED", 0xFFE0, 0x1082);
         }
         if (st->queued_order_valid) {
             char qbuf[64];
             snprintf(qbuf, sizeof(qbuf), de ? "Befehl: %u,%u" : "Queued: %u,%u",
                      (unsigned)st->queued_order_x, (unsigned)st->queued_order_y);
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, px - 36, 38, 160, 22, 0x1082, 0xFFE0);
-            soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, px - 30, 41, qbuf, 0xFFE0, 0x1082);
+            soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, px - 36, 38, 160, 22, 0x1082, 0xFFE0);
+            soa_sdl_draw_utf8(fb_rgb565, fb_stride, fb_h, px - 30, 41, qbuf, 0xFFE0, 0x1082);
         }
     }
 
     if (st->cnv_active) {
         int32_t dx = (vp_w > 683 ? (vp_w - 557) / 2 : 65);
         int32_t dy = 40;
-        soa_ui_draw_bmp_bilingual(pak, st->lang, "dialoguebox.bmp", dx, dy, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+        soa_ui_draw_bmp_bilingual(pak, st->lang, "dialoguebox.bmp", dx, dy, fb_rgb565, fb_stride, fb_h, vp_w, vp_h);
 
         char say_buf[640];
         char choices_buf[6 * 128];
@@ -2298,7 +2462,7 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
         soa_bmp_font_set_alpha(240);
         int32_t next_y = parchment_wrapped(pak, st->lang, SOA_BFNT_INV,
                                            dx + 64, dx + 492, dy + 42, dy + 190,
-                                           say_buf, 0xFFFF, fb_rgb565, fb_w, fb_h);
+                                           say_buf, 0xFFFF, fb_rgb565, fb_stride, fb_h);
         int32_t cy = next_y + 10;
         if (cy < dy + 168) cy = dy + 168;
         if (cnt > SOA_MAX_CNV_CHOICES) cnt = SOA_MAX_CNV_CHOICES;
@@ -2312,7 +2476,7 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
             int32_t max_y = dy + 389 - (int32_t)(cnt - i - 1) * (line_h + 4);
             int32_t bottom = soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_INV,
                                                       dx + 64, dx + 492, cy, max_y,
-                                                      c_txt, 0xFFFF, NULL, fb_w, fb_h,
+                                                      c_txt, 0xFFFF, NULL, fb_stride, fb_h,
                                                       dx + 64, cy, dx + 492, max_y);
             if (!bottom) bottom = cy + line_h;
             ui->cnv_y0[i] = (int16_t)cy;
@@ -2320,29 +2484,41 @@ void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState 
             bool hovered = ui->mouse_x >= ui->cnv_x0 && ui->mouse_x <= ui->cnv_x1 &&
                            ui->mouse_y >= ui->cnv_y0[i] && ui->mouse_y <= ui->cnv_y1[i];
             bool focused = hovered || ((ui->input_source == 1 || ui->panel_keyboard_focus) && ui->cnv_focus == i);
-            if (focused) ui_outline(fb_rgb565, fb_w, fb_h, dx + 62, cy, 432, bottom - cy, 0xFFE0);
+            if (focused) ui_outline(fb_rgb565, fb_stride, fb_h, dx + 62, cy, 432, bottom - cy, 0xFFE0);
             soa_bmp_font_set_alpha(focused ? 250 : 120);
             bottom = parchment_wrapped(pak, st->lang, SOA_BFNT_INV,
                                        dx + 64, dx + 492, cy, max_y,
-                                       c_txt, 0xFFFF, fb_rgb565, fb_w, fb_h);
+                                       c_txt, 0xFFFF, fb_rgb565, fb_stride, fb_h);
             ui->cnv_y1[i] = (int16_t)(bottom - 1);
             cy = bottom + 4;
         }
         soa_bmp_font_set_alpha(255);
     } else if (ui->active_panel != SOA_PANEL_NONE) {
-        soa_ui_render_panel_overlay(ui, pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+        soa_ui_render_panel_overlay(ui, pak, st, fb_rgb565, fb_stride, fb_h, vp_w, vp_h);
     }
 
 draw_cursor:
-    if (ui->ui_notice[0] && (st->screen_mode != SOA_SCREEN_IN_GAME || !in_game_layout(fb_w, fb_h).hud_vis)) {
-        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, 0, fb_w, fb_h - 30,
-                                   ui->ui_notice, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, fb_w, fb_h);
+    if (ui->ui_notice[0] && (st->screen_mode != SOA_SCREEN_IN_GAME || !layout.hud_vis)) {
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_TINY_GOLD, 0, game_w, fb_h - 30,
+                                   ui->ui_notice, 0xFFFF, fb_rgb565, fb_stride, fb_h, 0, 0, game_w, fb_h);
     }
     if (ui->hide_sw_cursor || ui->border_active) return;
-    if (!soa_bmp_blit_subrect(pak, "interface/siegecursorsheet.bmp", 0, 0, 32, 32,
-                              ui->mouse_x, ui->mouse_y, fb_rgb565, fb_w, fb_h,
-                              0, 0, fb_w, fb_h, false, 0xF81F)) {
-        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, ui->mouse_x, ui->mouse_y, 9, 2, 0xFFE0);
-        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, ui->mouse_x, ui->mouse_y, 2, 9, 0xFFE0);
+    if (!layout.hud_vis || (int64_t)ui->mouse_x + 32 > layout.world_w ||
+        (int64_t)ui->mouse_y + 32 > layout.world_h) {
+        g_hud_cache.prev_cursor_dirty = true;
     }
+    if (!soa_bmp_blit_subrect(pak, "interface/siegecursorsheet.bmp", 0, 0, 32, 32,
+                              ui->mouse_x, ui->mouse_y, fb_rgb565, fb_stride, fb_h,
+                              0, 0, game_w, fb_h, false, 0xF81F)) {
+        soa_fill_rect_rgb565(fb_rgb565, fb_stride, fb_h, ui->mouse_x, ui->mouse_y, 9, 2, 0xFFE0);
+        soa_fill_rect_rgb565(fb_rgb565, fb_stride, fb_h, ui->mouse_x, ui->mouse_y, 2, 9, 0xFFE0);
+    }
+}
+
+void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st,
+                   const SoaEntitySnap *entities, uint32_t entity_count,
+                   void *scratch_mem, size_t scratch_bytes,
+                   uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h) {
+    soa_ui_render_strided(ui, pak, st, entities, entity_count, scratch_mem, scratch_bytes,
+                          fb_rgb565, fb_w, fb_w, fb_h);
 }

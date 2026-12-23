@@ -85,6 +85,7 @@ typedef struct SoaUiState {
     bool disp_borders_43, disp_stretch, disp_fullscreen, disp_minimap, disp_auto_pickup;
     bool disp_dirty, fs_dirty, minimap_dirty, autopickup_dirty;
     bool border_active;
+    bool hud_redrawn;
     bool touch_loot_labels;
     bool touch_rmb_mode;
     bool touch_scout_mode;
@@ -127,6 +128,9 @@ bool soa_ui_load_slot(SoaUiState *ui, uint8_t slot);
 bool soa_ui_auto_save(SoaUiState *ui);
 bool soa_ui_handle_input(SoaUiState *ui, uint32_t new_edge_mask, bool mouse_clicked, int32_t mx, int32_t my, const SoaCoreState *st, bool *out_want_quit);
 void soa_ui_render(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, const SoaEntitySnap *entities, uint32_t entity_count, void *scratch_mem, size_t scratch_bytes, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h);
+void soa_ui_render_strided(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, const SoaEntitySnap *entities, uint32_t entity_count, void *scratch_mem, size_t scratch_bytes, uint16_t *fb_rgb565, int32_t fb_stride, int32_t game_w, int32_t fb_h);
+/* Call after an external cursor draws into the HUD. */
+void soa_ui_invalidate_hud_cache(void);
 
 bool soa_ui_draw_bmp_bilingual(const SoaPakMapping *pak, uint8_t lang, const char *lower_name, int32_t x, int32_t y, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x1, int32_t clip_y1);
 void soa_ui_render_panel_overlay(SoaUiState *ui, const SoaPakMapping *pak, const SoaCoreState *st, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t vp_w, int32_t vp_h);

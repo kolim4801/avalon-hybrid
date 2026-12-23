@@ -1,6 +1,5 @@
 with System;
 with Interfaces; use Interfaces;
-with Interfaces.C.Extensions;
 with SoA.Types; use SoA.Types;
 
 package SoA.ABI is
@@ -136,7 +135,7 @@ package SoA.ABI is
       Cursor_Frame_Idx      : U16;
       Hud_Dirty_Gen         : U16;
       Prefetch_Map_Asset_Id : U32;
-      World_Idle_Can_Sleep  : Interfaces.C.Extensions.bool;
+      World_Idle_Can_Sleep  : C_Bool;
    end record with Convention => C, Size => 1024, Object_Size => 1024;
    pragma Compile_Time_Error
      (Standard'Address_Size /= 64 or else SoA_Shared_Context'Object_Size /= 1024,

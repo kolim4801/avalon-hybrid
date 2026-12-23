@@ -358,20 +358,25 @@ static void render_headless_frame(
         hv.interp_alpha = 1.0f;
         hv.show_minimap = ui_opt->disp_minimap;
         hv.show_loot_labels = ui_opt->touch_loot_labels;
+        int32_t border_w = ui_opt->border_active ? SOA_43_BORDER_W : 0;
         int32_t game_w = ui_opt->border_active ? SOA_43_GAME_W : fb_w;
+        bool borders_redrawn = false;
         ui_opt->render_view = &hv;
-        soa_ui_render(ui_opt, pak, &st, ent_buf, ecnt, render_scratch,
-                      render_scratch_bytes, fb_rgb565, game_w, fb_h);
+        soa_ui_render_strided(ui_opt, pak, &st, ent_buf, ecnt, render_scratch,
+                              render_scratch_bytes, fb_rgb565 + border_w, fb_w, game_w, fb_h);
         ui_opt->render_view = NULL;
         if (ui_opt->border_active) {
-            soa_ui_compose_43_borders(ui_opt, pak, &st, fb_rgb565, fb_w, fb_h,
-                                      ui_opt->mouse_x, ui_opt->mouse_y);
+            soa_ui_compose_43_borders_inplace(ui_opt, pak, &st, fb_rgb565, fb_w, fb_h,
+                                             ui_opt->mouse_x, ui_opt->mouse_y, &borders_redrawn);
+        } else {
+            soa_ui_invalidate_border_cache();
         }
         soa_kms_commit_damage(kms, 0, 0, fb_w, fb_h);
         soa_sdl_present(sdl, fb_rgb565);
         return;
     }
 
+    soa_ui_invalidate_border_cache();
     soa_lvl_render_world(pak, &st, ent_buf, ecnt, sword_id, bow_id, shield_id, armor_id, render_scratch, render_scratch_bytes, fb_rgb565, fb_w, fb_h, fb_w, fb_h);
 
     if (ctx->world_draw_count > 0) {
@@ -740,6 +745,7 @@ int main(int argc, char **argv)
         int64_t scout_rem_x = 0, scout_rem_y = 0;
         uint32_t hold_move_next_ms = 0;
         bool hold_move_armed = false;
+        int32_t hold_last_wx = 0, hold_last_wy = 0;
         bool fx_active = false, fading = false, camera_settling = false;
         bool interpolating = false;
         SoaRenderView view = {0};
@@ -748,6 +754,9 @@ int main(int argc, char **argv)
         ui.cam_x = (int32_t)cam_fx;
         ui.cam_y = (int32_t)cam_fy;
         bool prev_presented = false;
+        bool prev_cursor_outside_world = true;
+        bool prev_cursor_over_hud = false;
+        bool prev_idle = false;
         while (!quit && (max_frames < 0 || frames_done < (uint64_t)max_frames)) {
             if (kms.scanout_active && stdin_skip_requested()) break;
             int ring_x, ring_y;
@@ -761,9 +770,20 @@ int main(int argc, char **argv)
                 (sdl.prev_buttons_mask & SOA_IN_MOUSE_L) == 0u;
             bool vsync_paced = !sdl.headless && !kms.scanout_active && sdl.gles_ctx != NULL &&
                                SDL_GL_GetSwapInterval() != 0;
-            int wait_ms = idle ? 100 : ((vsync_paced && prev_presented) ? 0 : 8);
+            static int bench_nosleep = -1;
+            if (bench_nosleep < 0) {
+                const char *e = getenv("SOA_HEADLESS_NOSLEEP");
+                bench_nosleep = e && e[0] == '1';
+            }
+            int wait_ms;
+            if (sdl.headless) {
+                wait_ms = bench_nosleep ? 0 : (idle ? 100 : 8);
+            } else {
+                wait_ms = idle ? 100 : ((vsync_paced || prev_idle) ? 0 : (prev_presented ? 1 : 4));
+            }
             SoaInputState input;
             if (!soa_sdl_poll_wait(&sdl, wait_ms, &input, &quit) || quit) break;
+            prev_idle = idle;
             struct timespec ts;
             (void)clock_gettime(CLOCK_MONOTONIC, &ts);
             int64_t elapsed_ns = (int64_t)(ts.tv_sec - last_ts.tv_sec) * INT64_C(1000000000) +
@@ -846,6 +866,7 @@ int main(int argc, char **argv)
                 (input.mouse_x < border_w || input.mouse_x >= border_w + game_w);
             /* UI actions may have moved, loaded, paused or changed screens. */
             soa_core_get_state(&st);
+            sdl.pad_cursor_precision = (ui.active_panel != SOA_PANEL_NONE || st.cnv_active || sdl.lt_held);
             bool can_qh_post = st.screen_mode == SOA_SCREEN_IN_GAME && !st.paused &&
                 ui.active_panel == SOA_PANEL_NONE && !st.cnv_active &&
                 soa_core_is_merchant_open() == 0 && soa_core_is_container_open() == 0;
@@ -914,20 +935,30 @@ int main(int argc, char **argv)
                 ui.touch_scout_mode = false;
             }
             const bool rmb_latch_active = ui.border_active && ui.touch_bar_visible && ui.touch_rmb_mode;
-            if (click_l) hold_move_armed = !ui_consumed && !border_consumed && !rmb_latch_active &&
-                !ui.touch_stick_active && can_steer && in_world;
+            if (click_l) {
+                hold_move_armed = !ui_consumed && !border_consumed && !rmb_latch_active &&
+                    !ui.touch_stick_active && can_steer && in_world;
+                hold_last_wx = ui.cam_x + game_mx;
+                hold_last_wy = ui.cam_y + game_my;
+                hold_move_next_ms = now_ms + 50u;
+            }
             if ((input.buttons_mask & SOA_IN_MOUSE_L) == 0u) hold_move_armed = false;
             bool hold_moved = false;
             if (hold_move_armed && !ui_consumed && !rmb_latch_active && !ui.touch_stick_active && can_steer && in_world &&
                 (input.buttons_mask & SOA_IN_MOUSE_L) != 0u &&
-                (input.pressed_edge_mask & SOA_IN_MOUSE_L) == 0u &&
-                (hold_move_next_ms == 0u || (int32_t)(now_ms - hold_move_next_ms) >= 0)) {
-                soa_core_move_to(ui.cam_x + game_mx, ui.cam_y + game_my);
-                hold_move_next_ms = now_ms + 80u;
-                hold_moved = true;
+                (input.pressed_edge_mask & SOA_IN_MOUSE_L) == 0u) {
+                int32_t twx = ui.cam_x + game_mx, twy = ui.cam_y + game_my;
+                int64_t dx = (int64_t)twx - hold_last_wx, dy = (int64_t)twy - hold_last_wy;
+                bool moved_far = (dx >= 12 || dx <= -12 || dy >= 12 || dy <= -12);
+                uint32_t due_ms = moved_far ? hold_move_next_ms : (hold_move_next_ms + 200u);
+                if (hold_move_next_ms == 0u || (int32_t)(now_ms - due_ms) >= 0) {
+                    soa_core_move_to(twx, twy);
+                    hold_last_wx = twx;
+                    hold_last_wy = twy;
+                    hold_move_next_ms = now_ms + 50u;
+                    hold_moved = true;
+                }
             }
-            if ((input.pressed_edge_mask & SOA_IN_MOUSE_L) != 0u)
-                hold_move_next_ms = now_ms + 80u;
             if ((input.buttons_mask & SOA_IN_MOUSE_L) == 0u) hold_move_next_ms = 0u;
             int8_t move_dx = (ui.touch_stick_active && !ui.touch_scout_mode) ? ui.touch_stick_dx : sdl.move_dx;
             int8_t move_dy = (ui.touch_stick_active && !ui.touch_scout_mode) ? ui.touch_stick_dy : sdl.move_dy;
@@ -1234,13 +1265,40 @@ int main(int argc, char **argv)
                 camera_settling || interpolating || touch_ring || click_ring ||
                 sdl.toast_text[0] != '\0' || ctx.hud_dirty_gen != last_hud_gen ||
                 frames_done == 0 || input.pressed_edge_mask != 0u || ui.touch_stick_latched || sdl.ui_nav_edges != 0u || sdl.needs_redraw) {
-                soa_ui_render(&ui, &pak, &st, ent_buf, ecnt, render_scratch, render_scratch_bytes, fb_rgb565, game_w, fb_h);
+                bool has_hud = game_w >= 800 && fb_h >= 600;
+                int32_t world_w = has_hud ? game_w - 97 : game_w;
+                int32_t world_h = has_hud ? 511 : fb_h;
+                int32_t mx = input.mouse_x;
+                int32_t my = input.mouse_y;
+                int64_t cursor_right = (int64_t)mx + 32;
+                int64_t cursor_bottom = (int64_t)my + 32;
+                bool cursor_over_hud = !ui.hide_sw_cursor && ui.border_active && has_hud &&
+                    mx < border_w + game_w && cursor_right > border_w &&
+                    my < fb_h && cursor_bottom > 0 &&
+                    (cursor_right > border_w + world_w || cursor_bottom > world_h);
+                if (cursor_over_hud || prev_cursor_over_hud) soa_ui_invalidate_hud_cache();
+
+                bool borders_redrawn = false;
+                soa_ui_render_strided(&ui, &pak, &st, ent_buf, ecnt, render_scratch,
+                                      render_scratch_bytes, fb_rgb565 + border_w, fb_w, game_w, fb_h);
                 if (ui.border_active) {
-                    soa_ui_compose_43_borders(&ui, &pak, &st, fb_rgb565, fb_w, fb_h, input.mouse_x, input.mouse_y);
+                    soa_ui_compose_43_borders_inplace(&ui, &pak, &st, fb_rgb565, fb_w, fb_h,
+                                                     mx, my, &borders_redrawn);
+                } else {
+                    soa_ui_invalidate_border_cache();
                 }
-                soa_kms_commit_damage(&kms, 0, 0, fb_w, fb_h);
+                bool cursor_outside_world = !ui.hide_sw_cursor &&
+                    (mx < border_w || cursor_right > border_w + world_w || my < 0 || cursor_bottom > world_h);
+                bool world_only = st.screen_mode == SOA_SCREEN_IN_GAME && ui.active_panel == SOA_PANEL_NONE &&
+                    !st.cnv_active && !st.paused && !ui.hud_redrawn && !borders_redrawn &&
+                    !ui.touch_bar_visible && !ui.ui_notice[0] && !cursor_outside_world && !prev_cursor_outside_world;
+                SoaGlesRect dirty = {border_w, 0, world_w, world_h};
+                soa_kms_commit_damage(&kms, world_only ? dirty.x : 0, world_only ? dirty.y : 0,
+                                      world_only ? dirty.w : fb_w, world_only ? dirty.h : fb_h);
                 if (kms.scanout_active) soa_kms_present(&kms, fb_rgb565, fb_w, fb_h);
-                soa_sdl_present(&sdl, fb_rgb565);
+                soa_sdl_present_dirty(&sdl, fb_rgb565, world_only ? &dirty : NULL);
+                prev_cursor_outside_world = cursor_outside_world;
+                prev_cursor_over_hud = cursor_over_hud;
                 presented = true;
                 sdl.needs_redraw = false;
                 last_hud_gen = ctx.hud_dirty_gen;

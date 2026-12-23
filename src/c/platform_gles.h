@@ -35,6 +35,11 @@ bool soa_gles_present(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w, 
                       const SoaGlesRect *ring_rects, int ring_count,
                       const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
                       int toast_x, int toast_y, int toast_draw_w, bool toast_dirty);
+bool soa_gles_present_dirty(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w, int fb_h,
+                            const SoaGlesRect *dirty_rect,
+                            const SoaGlesRect *ring_rects, int ring_count,
+                            const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
+                            int toast_x, int toast_y, int toast_draw_w, bool toast_dirty);
 
 #ifdef __cplusplus
 }

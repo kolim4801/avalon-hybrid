@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.0.7 — 2026-12-23
+
+- **Auto-door walk-in & wall-slide / doorframe corner-nudge:** Direct movement (WASD, left stick, touch compass) automatically opens unlocked closed doors on bump, with locked-door rejection and a 2s close cooldown across all three manual toggle paths; click-to-move door parity is preserved. Isometric 2:1 wall-sliding and walkable corner-nudging improve navigation.
+- **Direct LOS hold-to-move & stick/cursor precision:** `Plan_Path` skips A* when a straight walkable segment (<= 640 px) is clear; `main.c` throttles stationary hold-to-move re-pathing (>= 12 px cursor delta). Left-stick facing uses eight-direction octants with ±9° angular hysteresis, while the right-stick virtual mouse uses a blended micro-precision cubic curve with `dt` clamping and 0.55× panel/dialogue/LT precision scaling.
+- **Zero-`memmove` cached 4:3 borders & static HUD seam cache:** Strided `soa_ui_render_strided` renders 4:3 directly centered, eliminating the 600-row 960 KB `memmove`. `soa_ui_compose_43_borders_inplace` caches both 132×600 pillars with 32×32 software-cursor restore and borderless-transition invalidation; a zero-heap HUD seam cache preserves curved world cutouts while avoiding redundant static chrome redraws.
+- **GLES2 hotpath & ping-pong dirty-rect upload:** Removed three of four per-frame `glGetError()` sync stalls (pre-upload, post-draw and pre-swap), preserving `glTexSubImage2D` upload recovery and full-texture fallback. Ping-pong-safe `full_upload_mask` dirty-rect upload uses a static `.bss` staging buffer.
+- **Tighter per-band culling, lazy static lighting & visual polish:** Exact `tile_min_dy`/`tile_max_dy` `layer0` row bounds with `tile_dy_clipped` safety and precomputed `SoaSortRenderItem` vertical bounds (`min_y`/`max_y`, matching equipment selection) skip out-of-band items early. `soa_pox_blit_frame` returns early on empty clips; lazy main-thread per-tile/prop static lighting removes full-map load-bake hitches while workers remain read-only. Symmetric `llroundf` interpolation reduces ±1 px walk shimmer, and interactive idle-exit removes the 8 ms first-frame wake delay (`SOA_HEADLESS_NOSLEEP=1` opts in for pure-CPU benchmarking).
+- **Lean zero-SAL Ada release & gamble asset fix:** Replaced `Interfaces.C.Extensions.bool` with `SoA.Types.C_Bool`, added `pragma Restrictions (No_Exception_Registration);` and release-only `SoA.Init` (debug keeps full GNAT SAL), dropping ~140+ KB of unused `libgnat.a` runtime while retaining generic 64 KB-page AArch64 alignment. Stripped sizes: `build/release/avalon` 450,560 B (v1.0.6: 605,336 B; −154,776 B / −25.6%), `build/release/soa-pack` 166,624 B, `build/release/avalon-setup-gui` 43,840 B; `build/aarch64/avalon` 467,040 B (v1.0.6: 600,600 B; −133,560 B / −22.2%), `build/aarch64/soa-pack` 199,392 B, `build/aarch64/avalon-setup-gui` 68,504 B. `Fix_Gamble_Item` skips invalid-icon item records within a bounded 256-probe window.
+- **Tests:** Expanded `test_phase6_smoothness` with Paket A control checks and Paket B 1T-vs-4T bit-exact `memcmp == 0` parity at `4:3`, bordered `4:3` and `16:9`, camera-pan lazy lighting, border/HUD cache parity and invalidation, software-cursor border restore, and symmetric rounding checks (`g_tracked_allocs == 0u`).
+- **Verification & Measured VIM1S Benchmarks:** v1.0.7 built, tested (`make test-all`), and deployed/live-verified on Khadas VIM1S ARM64 (Mali-G31 Panfrost). MSI Claw remains verified on v1.0.6; it was offline during the v1.0.7 rollout and its update is pending the next wakeup. Headless 120-frame medians of 3 runs used `/proc/uptime` at 10 ms precision, with identical thermal state right before/after deploy; deployed v1.0.7 SHA-256 `aa75efdec09075a1b07a8f694363c4f02734e882a4312d7d94bcad018a126664`.
+
+  | Mode | v1.0.6 | v1.0.7 | Change | Speedup |
+  | --- | ---: | ---: | ---: | ---: |
+  | 4:3 1T | 2,770 ms (43.32 FPS) | 2,550 ms (47.06 FPS) | −220 ms / −7.9% | 1.09× |
+  | 4:3 4T | 1,860 ms (64.52 FPS) | 1,520 ms (78.95 FPS) | −340 ms / −18.3% | 1.22× |
+  | 4:3 `--borders` 1T | 3,120 ms (38.46 FPS) | 2,570 ms (46.69 FPS) | −550 ms / −17.6% | 1.21× |
+  | 4:3 `--borders` 4T | 2,290 ms (52.40 FPS) | 1,650 ms (72.73 FPS) | −640 ms / −27.9% | 1.39× |
+  | 16:9 1T | 3,480 ms (34.48 FPS) | 3,210 ms (37.38 FPS) | −270 ms / −7.8% | 1.08× |
+  | 16:9 4T | 2,210 ms (54.30 FPS) | 1,900 ms (63.16 FPS) | −310 ms / −14.0% | 1.16× |
+
+  `SOA_HEADLESS_NOSLEEP=1`, 4T (pure CPU render + startup, v1.0.7 only): 4:3 1,500 ms (80.00 FPS); 4:3 `--borders` 1,650 ms (72.73 FPS); 16:9 1,960 ms (61.22 FPS). Live 4s smoke: `gles2-direct (Mali-G31 (Panfrost); OpenGL ES 3.1 Mesa 25.0.7-2+deb13u1; hw=1; vsync=1)`, `alsa-mmap-hw` `RUNNING`, `PS_AFTER=NONE`, `/mnt/games ro,noatime`.
+
 ## v1.0.6 — 2026-12-22
 
 - **4-thread horizontal-band renderer (`SOA_RENDER_THREADS`):** Persistent zero-heap 3-worker pthread pool (4-row-aligned bands, 1..4 threads), 16-entry static BMP cache, opaque BMP row `memcpy`, cached static tile/prop lighting (with runtime ambient evaluation), and stable bottom-up O(N log N) depth merge sort (with stable insertion-sort fallback above 2048 items).

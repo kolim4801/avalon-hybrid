@@ -1,5 +1,4 @@
 #include "platform_sdl.h"
-#include "platform_gles.h"
 #include <SDL2/SDL.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -698,12 +697,14 @@ static void soa_integrate_pad_cursor(SoaSdlPlatform *p, uint32_t now) {
     if (!SDL_TICKS_PASSED(now, p->last_cursor_ms)) return;
     uint32_t dt = now - p->last_cursor_ms;
     p->last_cursor_ms = now;
+    if (dt > 100u) dt = 100u;
     if (p->input_source != SOA_INPUT_SRC_PAD ||
         (p->rstick_dx == 0.0f && p->rstick_dy == 0.0f)) return;
     int32_t old_x = p->last_mouse_x, old_y = p->last_mouse_y;
     float seconds = (float)dt / 1000.0f;
-    soa_pointer(p, p->cur_fx + p->rstick_dx * 740.0f * seconds,
-                   p->cur_fy + p->rstick_dy * 740.0f * seconds);
+    float speed = p->pad_cursor_precision ? (780.0f * 0.55f) : 780.0f;
+    soa_pointer(p, p->cur_fx + p->rstick_dx * speed * seconds,
+                   p->cur_fy + p->rstick_dy * speed * seconds);
     if (old_x != p->last_mouse_x || old_y != p->last_mouse_y) p->needs_redraw = true;
 }
 
@@ -777,7 +778,15 @@ static void soa_pad_axes(SoaSdlPlatform *p) {
     soa_radial(p->pad_axes[0], p->pad_axes[1], true, &x, &y);
     p->stick_dx = (int8_t)lroundf(x * 127.0f);
     p->stick_dy = (int8_t)lroundf(y * 127.0f);
-    soa_radial(p->pad_axes[2], p->pad_axes[3], true, &p->rstick_dx, &p->rstick_dy);
+    float length = hypotf((float)p->pad_axes[2], (float)p->pad_axes[3]);
+    if (length <= 8000.0f) {
+        p->rstick_dx = p->rstick_dy = 0.0f;
+    } else {
+        float s = fminf(1.0f, (length - 8000.0f) / (32767.0f - 8000.0f));
+        float gain = 0.14f * s + 0.86f * s * s * s;
+        p->rstick_dx = (float)p->pad_axes[2] / length * gain;
+        p->rstick_dy = (float)p->pad_axes[3] / length * gain;
+    }
 }
 
 static void soa_update_nav_dirs(SoaSdlPlatform *p, uint32_t now) {
@@ -1413,6 +1422,10 @@ static bool soa_toast_upload(SoaSdlPlatform *p, int width) {
 }
 
 bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565) {
+    return soa_sdl_present_dirty(p, fb_rgb565, NULL);
+}
+
+bool soa_sdl_present_dirty(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaGlesRect *dirty_rect) {
     if (!p || !p->initialized) return false;
     if (p->headless) return true;
     if (!fb_rgb565) return false;
@@ -1449,9 +1462,9 @@ bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565) {
                 tdirty = true;
             }
         }
-        if (!soa_gles_present((SoaGlesContext *)p->gles_ctx, fb_rgb565, p->width, p->height,
-                              ring_rects, ring_n, toast_vis ? g_toast_px : NULL,
-                              SOA_TOAST_W, SOA_TOAST_H, toast_x, 12, draw_width, tdirty)) {
+        if (!soa_gles_present_dirty((SoaGlesContext *)p->gles_ctx, fb_rgb565, p->width, p->height,
+                                    dirty_rect, ring_rects, ring_n, toast_vis ? g_toast_px : NULL,
+                                    SOA_TOAST_W, SOA_TOAST_H, toast_x, 12, draw_width, tdirty)) {
             return false;
         }
         if (tdirty) p->toast_dirty = false;

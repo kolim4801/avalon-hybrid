@@ -1614,11 +1614,263 @@ static int check_aspect_render_ex(const char *pak_path, const char *avalon_bin,
     return 0;
 }
 
+static int check_paket_a_controls(const char *pak_path) {
+    SoaSdlPlatform platform;
+    CHECK(soa_sdl_init(&platform, 800, 600, true));
+    SDL_ControllerAxisEvent axis = { .type = SDL_CONTROLLERAXISMOTION,
+                                    .axis = SDL_CONTROLLER_AXIS_RIGHTX,
+                                    .value = 14192 };
+    uint32_t edges = 0;
+    soa_sdl_controller_axis(&platform, &axis, &edges);
+    CHECK(platform.rstick_dx > 0.0f && platform.rstick_dx < 0.10f);
+    axis.value = 32767;
+    soa_sdl_controller_axis(&platform, &axis, &edges);
+    CHECK(fabsf(platform.rstick_dx - 1.0f) < 0.001f);
+    soa_sdl_shutdown(&platform);
+
+    SoaPakMapping pak = {0};
+    CHECK(soa_pak_open(&pak, pak_path));
+    uint8_t *slab = mmap(NULL, SOA_SLAB_BYTES, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(slab != MAP_FAILED);
+    const SoaBootConfig boot = { .magic = SOA_BOOT_CONFIG_MAGIC,
+        .initial_lang = SOA_LANG_EN, .initial_chapter = 1u,
+        .flags = SOA_BOOT_RULESET_ARPG_D2 };
+    memcpy(slab, &boot, sizeof(boot));
+    uint8_t *scratch = slab + SOA_STATIC_CAP + SOA_SAVE_CAP + SOA_LEVEL_CAP;
+    SoaSharedContext ctx = {0};
+    ctx.pak_base = pak.base; ctx.pak_size = pak.size;
+    ctx.static_arena = slab; ctx.static_cap = SOA_STATIC_CAP;
+    ctx.save_slab = slab + SOA_STATIC_CAP; ctx.save_cap = SOA_SAVE_CAP;
+    ctx.level_arena = ctx.save_slab + SOA_SAVE_CAP; ctx.level_cap = SOA_LEVEL_CAP;
+    ctx.world_draw_queue = (SoaDrawCmd *)scratch; ctx.world_draw_cap = 2048u;
+    ctx.hud_draw_queue = (SoaDrawCmd *)(scratch + 32768u); ctx.hud_draw_cap = 512u;
+    ctx.audio_queue = (SoaAudioCmd *)(scratch + 40960u); ctx.audio_cap = 128u;
+    soa_init();
+    CHECK(soa_core_init(&ctx));
+    soa_core_start_new_game(1, 1, 0, SOA_LANG_EN);
+    CHECK(soa_core_trigger_campaign_action(1, 1));
+    SoaInputState inp = { .tick_dt_ms = 40u };
+    soa_core_tick(&ctx, &inp);
+    SoaCoreState st;
+    soa_core_get_state(&st);
+    CHECK(st.screen_mode == SOA_SCREEN_IN_GAME);
+    uint32_t lvl_sz = 0;
+    const uint8_t *data = soa_pak_asset_ptr(&pak, st.lvl_asset_id, &lvl_sz);
+    CHECK(data != NULL && lvl_sz >= sizeof(SoaLvlHeader));
+    SoaLvlHeader lvl;
+    memcpy(&lvl, data, sizeof(lvl));
+    CHECK(lvl.width > 0u && lvl.height > 0u && (lvl.map_flags & SOA_LVL_FLAG_MASK16));
+    CHECK(lvl.collision_off <= lvl_sz && (uint64_t)lvl.width * lvl.height * 2u <= lvl_sz - lvl.collision_off);
+    CHECK(lvl.trigger_count > 0u && lvl.triggers_off <= lvl_sz && sizeof(SoaLvlTrigger) <= lvl_sz - lvl.triggers_off);
+    SoaLvlTrigger door;
+    memcpy(&door, data + lvl.triggers_off, sizeof(door));
+    CHECK(door.kind == 2);
+    const int32_t dcx = (int16_t)(door.pad & 0xFFFFu);
+    const int32_t dcy = (int16_t)((door.pad >> 16) & 0xFFFFu);
+    const uint8_t *fog = NULL;
+    uint16_t fw = 0, fh = 0;
+    soa_core_get_fog_grid(&fog, &fw, &fh);
+    const uint32_t hall_x = 3968u / 32u, hall_y = 3832u / 16u;
+    CHECK(fog != NULL && hall_x < fw && hall_y < fh);
+    const size_t hall_idx = (size_t)hall_y * fw + hall_x;
+    CHECK((soa_core_get_door_mask() & 1ULL) == 0 && fog[hall_idx] == 0);
+
+    const int32_t start_x = st.player_x, start_y = st.player_y;
+    soa_core_move_to(3804, 3748);
+    for (int i = 0; i < 60; ++i) {
+        soa_core_tick(&ctx, &inp);
+        soa_core_get_state(&st);
+        const uint32_t x = (uint32_t)(st.player_x / 64), y = (uint32_t)(st.player_y / 32);
+        CHECK(x < lvl.width && y < lvl.height);
+        uint16_t collision;
+        memcpy(&collision, data + lvl.collision_off + ((size_t)y * lvl.width + x) * 2u, sizeof(collision));
+        CHECK(collision != 0xFFFFu);
+    }
+    CHECK(abs(st.player_x - 3804) + abs(st.player_y - 3748) <
+          abs(start_x - 3804) + abs(start_y - 3748));
+
+    soa_core_move_dir(0, -127);
+    for (int i = 0; i < 3; ++i) soa_core_tick(&ctx, &inp);
+    soa_core_get_state(&st);
+    const uint8_t north_facing = st.player_facing;
+    soa_core_move_dir(-20, -125);
+    for (int i = 0; i < 3; ++i) soa_core_tick(&ctx, &inp);
+    soa_core_get_state(&st);
+    CHECK(st.player_facing == north_facing);
+    soa_core_move_dir(-90, -90);
+    for (int i = 0; i < 3; ++i) soa_core_tick(&ctx, &inp);
+    soa_core_get_state(&st);
+    CHECK(st.player_facing != north_facing);
+
+    soa_core_move_dir(0, 0);
+    soa_core_move_to(3744, 3824);
+    for (int i = 0; i < 60; ++i) soa_core_tick(&ctx, &inp);
+    soa_core_move_dir(-90, 90);
+    for (int i = 0; i < 60; ++i) {
+        soa_core_tick(&ctx, &inp);
+        soa_core_get_state(&st);
+        const uint32_t x = (uint32_t)(st.player_x / 64), y = (uint32_t)(st.player_y / 32);
+        CHECK(x < lvl.width && y < lvl.height);
+        uint16_t collision;
+        memcpy(&collision, data + lvl.collision_off + ((size_t)y * lvl.width + x) * 2u, sizeof(collision));
+        CHECK(collision != 0xFFFFu);
+    }
+    soa_core_move_dir(0, 0);
+    soa_core_move_to(3804, 3748);
+    for (int i = 0; i < 60; ++i) {
+        soa_core_tick(&ctx, &inp);
+        soa_core_get_state(&st);
+        if (abs(st.player_x - 3804) <= 10 && abs(st.player_y - 3748) <= 10) break;
+    }
+    for (int i = 0; i < 100 && (soa_core_get_door_mask() & 1ULL) == 0; ++i) {
+        soa_core_get_state(&st);
+        const int32_t dx = dcx - st.player_x, dy = dcy - st.player_y;
+        const int32_t scale = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+        CHECK(scale > 0);
+        soa_core_move_dir((int8_t)(dx * 127 / scale), (int8_t)(dy * 127 / scale));
+        soa_core_tick(&ctx, &inp);
+    }
+    CHECK((soa_core_get_door_mask() & 1ULL) != 0);
+    for (int i = 0; i < 8; ++i) soa_core_tick(&ctx, &inp);
+    soa_core_move_dir(0, 0);
+    for (int i = 0; i < 30; ++i) soa_core_tick(&ctx, &inp);
+    if (fog[hall_idx] == 0) {
+        soa_core_get_state(&st);
+        fprintf(stderr, "door fog: hero=(%d,%d) door=(%d,%d) mask=%llu fog=%u\n",
+                (int)st.player_x, (int)st.player_y, (int)dcx, (int)dcy,
+                (unsigned long long)soa_core_get_door_mask(), (unsigned)fog[hall_idx]);
+    }
+    CHECK(fog[hall_idx] >= 1u);
+    CHECK(soa_core_interact_at(dcx, dcy));
+    CHECK((soa_core_get_door_mask() & 1ULL) == 0);
+    soa_core_get_state(&st);
+    const int32_t dx = dcx - st.player_x, dy = dcy - st.player_y;
+    const int32_t scale = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+    CHECK(scale > 0);
+    soa_core_move_dir((int8_t)(dx * 127 / scale), (int8_t)(dy * 127 / scale));
+    soa_core_tick(&ctx, &inp);
+    CHECK((soa_core_get_door_mask() & 1ULL) == 0);
+    soa_final();
+    CHECK(munmap(slab, SOA_SLAB_BYTES) == 0);
+    soa_pak_close(&pak);
+    return 0;
+}
+
+static int check_paket_b_render_and_caches(const char *pak_path) {
+    static uint16_t fb_a[1064u * 600u], fb_b[1064u * 600u];
+    alignas(16) static uint8_t scratch[2048u * sizeof(SoaSortRenderItem) + 64u];
+    SoaPakMapping pak = {0};
+    CHECK(soa_pak_open(&pak, pak_path));
+    uint8_t *slab = mmap(NULL, SOA_SLAB_BYTES, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(slab != MAP_FAILED);
+    uint8_t *queues = slab + SOA_STATIC_CAP + SOA_SAVE_CAP + SOA_LEVEL_CAP;
+    SoaSharedContext ctx = {0};
+    ctx.pak_base = pak.base; ctx.pak_size = pak.size;
+    ctx.static_arena = slab; ctx.static_cap = SOA_STATIC_CAP;
+    ctx.save_slab = slab + SOA_STATIC_CAP; ctx.save_cap = SOA_SAVE_CAP;
+    ctx.level_arena = ctx.save_slab + SOA_SAVE_CAP; ctx.level_cap = SOA_LEVEL_CAP;
+    ctx.world_draw_queue = (SoaDrawCmd *)queues; ctx.world_draw_cap = 2048u;
+    ctx.hud_draw_queue = (SoaDrawCmd *)(queues + 32768u); ctx.hud_draw_cap = 512u;
+    ctx.audio_queue = (SoaAudioCmd *)(queues + 40960u); ctx.audio_cap = 128u;
+    soa_init();
+    CHECK(soa_core_init(&ctx));
+    soa_core_start_new_game(1, 1, 0, SOA_LANG_EN);
+    CHECK(soa_core_trigger_campaign_action(1, 1));
+    SoaInputState inp = { .tick_dt_ms = 40u };
+    soa_core_tick(&ctx, &inp);
+    SoaCoreState st;
+    SoaEntitySnap ents[256];
+    soa_core_get_state(&st);
+    const uint32_t ecnt = soa_core_get_entities(ents, 256u);
+    SoaUiState ui;
+    soa_ui_init(&ui, "/tmp");
+    ui.hide_sw_cursor = true; ui.disp_borders_43 = false;
+    bool bred = false;
+    const size_t full_bytes = 1064u * 600u * sizeof(uint16_t);
+
+    for (int mode = 0; mode < 4; ++mode) {
+        const int stride = mode == 0 ? 800 : 1064;
+        const int game_w = mode == 2 ? 1064 : 800;
+        ui.border_active = mode == 1;
+        SoaRenderView view = {0};
+        if (mode == 3) {
+            view.has_cam_override = true;
+            view.cam_x = st.player_x - 683 / 2 + 128;
+            view.cam_y = st.player_y - 486 / 2 + 64;
+            view.interp_alpha = 1.0f;
+        }
+        ui.render_view = mode == 3 ? &view : NULL;
+        for (int t = 0; t < 2; ++t) {
+            uint16_t *fb = t ? fb_b : fb_a;
+            memset(fb, 0, full_bytes);
+            soa_lvl_render_pool_init(t ? 4u : 1u);
+            soa_ui_invalidate_hud_cache();
+            g_tracked_allocs = 0u; g_track_allocs = 1;
+            soa_ui_render_strided(&ui, &pak, &st, ents, ecnt, scratch, sizeof(scratch),
+                                  fb + (ui.border_active ? SOA_43_BORDER_W : 0), stride, game_w, 600);
+            if (ui.border_active)
+                soa_ui_compose_43_borders_inplace(&ui, &pak, &st, fb, 1064, 600, 500, 300, &bred);
+            g_track_allocs = 0;
+            CHECK(g_tracked_allocs == 0u);
+        }
+        CHECK(memcmp(fb_a, fb_b, (size_t)stride * 600u * sizeof(uint16_t)) == 0);
+    }
+
+    ui.render_view = NULL; ui.border_active = true;
+    ui.input_source = (uint8_t)(ui.input_source == 0 ? 1 : 0);
+#define RENDER_BORDER(fb, x, y) do { \
+    soa_ui_render_strided(&ui, &pak, &st, ents, ecnt, scratch, sizeof(scratch), \
+                          (fb) + SOA_43_BORDER_W, 1064, 800, 600); \
+    soa_ui_compose_43_borders_inplace(&ui, &pak, &st, (fb), 1064, 600, (x), (y), &bred); \
+} while (0)
+    soa_ui_invalidate_hud_cache();
+    RENDER_BORDER(fb_a, 500, 300);
+    CHECK(ui.hud_redrawn && bred);
+    RENDER_BORDER(fb_a, 500, 300);
+    CHECK(!ui.hud_redrawn && !bred);
+    soa_ui_invalidate_hud_cache();
+    RENDER_BORDER(fb_b, 500, 300);
+    CHECK(memcmp(fb_a, fb_b, full_bytes) == 0);
+    ui.hide_sw_cursor = false;
+    RENDER_BORDER(fb_a, 20, 20);
+    RENDER_BORDER(fb_a, 400, 300);
+    ui.hide_sw_cursor = true;
+    RENDER_BORDER(fb_a, 400, 300);
+    for (size_t y = 20; y < 52; ++y)
+        CHECK(memcmp(fb_a + y * 1064u + 20u, fb_b + y * 1064u + 20u, 32u * sizeof(uint16_t)) == 0);
+    soa_core_set_paused(true);
+    soa_core_get_state(&st);
+    RENDER_BORDER(fb_b, 500, 300);
+    CHECK(bred && memcmp(fb_a, fb_b, full_bytes) != 0);
+#undef RENDER_BORDER
+
+    CHECK(llroundf(1.5f) == -llroundf(-1.5f));
+    SoaRenderView view = { .interp_alpha = 0.5f, .prev_player_x = st.player_x - 3,
+                           .prev_player_y = st.player_y, .prev_entities = ents,
+                           .prev_entity_count = ecnt };
+    for (int t = 0; t < 2; ++t) {
+        uint16_t *fb = t ? fb_b : fb_a;
+        memset(fb, 0, full_bytes);
+        soa_lvl_render_pool_init(t ? 4u : 1u);
+        soa_lvl_render_world_ex(&pak, &st, ents, ecnt, 0, 0, 0, 0, scratch, sizeof(scratch),
+                                fb, 800, 600, 683, 486, &view);
+    }
+    CHECK(memcmp(fb_a, fb_b, 800u * 600u * sizeof(uint16_t)) == 0);
+    soa_lvl_render_pool_shutdown();
+    soa_final();
+    CHECK(munmap(slab, SOA_SLAB_BYTES) == 0);
+    soa_pak_close(&pak);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *pak_path = argc > 1 ? argv[1] : "/srv/storage/tmp/avalon_base_1.pak";
     const char *avalon_bin = argc > 2 ? argv[2] : "build/release/avalon";
     CHECK(check_touch_mapping() == 0);
     CHECK(check_controller_chords() == 0);
+    CHECK(check_paket_a_controls(pak_path) == 0);
     CHECK(check_touch_gestures() == 0);
     CHECK(check_display_config() == 0);
     CHECK(check_rgb565_shading_exact() == 0);
@@ -1662,6 +1914,7 @@ int main(int argc, char **argv) {
     CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "16:9", true, NULL, "P6\n1064 600\n255\n", 1064u * 600u, NULL) == 0);
     CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "16:10", true, "on", "P6\n960 600\n255\n", 960u * 600u, NULL) == 0);
     CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "16:9", true, "on", "P6\n1064 600\n255\n", 1064u * 600u, NULL) == 0);
+    CHECK(check_paket_b_render_and_caches(pak_path) == 0);
     printf("PHASE6_SMOOTHNESS_OK\n");
     return 0;
 }

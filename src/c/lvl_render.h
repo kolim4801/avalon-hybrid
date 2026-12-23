@@ -24,6 +24,8 @@ typedef struct SoaSortRenderItem {
     int32_t  world_y;
     int16_t  screen_x;
     int16_t  screen_y;
+    int16_t  min_y;
+    int16_t  max_y;    /* Exclusive vertical screen bound */
     uint32_t asset_id;
     uint16_t frame_idx;
     uint16_t tint_rgb565;
