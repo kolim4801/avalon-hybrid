@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef GL_UNPACK_ROW_LENGTH
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#endif
+
 typedef struct SoaGlProcs {
     void (GL_APIENTRY *glActiveTexture)(GLenum texture);
     void (GL_APIENTRY *glAttachShader)(GLuint program, GLuint shader);
@@ -29,6 +33,7 @@ typedef struct SoaGlProcs {
     void (GL_APIENTRY *glDrawArrays)(GLenum mode, GLint first, GLsizei count);
     void (GL_APIENTRY *glEnable)(GLenum cap);
     void (GL_APIENTRY *glEnableVertexAttribArray)(GLuint index);
+    void (GL_APIENTRY *glFinish)(void);
     void (GL_APIENTRY *glGenBuffers)(GLsizei n, GLuint *buffers);
     void (GL_APIENTRY *glGenTextures)(GLsizei n, GLuint *textures);
     GLenum (GL_APIENTRY *glGetError)(void);
@@ -62,6 +67,7 @@ struct SoaGlesContext {
     GLint u_src;
     GLint u_tex;
     GLint u_crt;
+    GLint u_world, u_world_clamp, u_fx;
     int log_w;
     int log_h;
     uint8_t tex_idx;
@@ -77,6 +83,7 @@ struct SoaGlesContext {
     bool stretch;
     bool crt;
     bool initialized;
+    bool has_unpack_row_length, vsync, low_latency_sync;
 };
 
 static SoaGlProcs g_gl;
@@ -135,6 +142,9 @@ static bool load_gl_procs(void) {
     LOAD_PROC(glUseProgram);
     LOAD_PROC(glVertexAttribPointer);
     LOAD_PROC(glViewport);
+
+    void *finish = SDL_GL_GetProcAddress("glFinish");
+    memcpy(&g_gl.glFinish, &finish, sizeof(g_gl.glFinish));
 
 #undef LOAD_PROC
     return true;
@@ -218,7 +228,8 @@ static bool upload_fb_slot(SoaGlesContext *ctx, uint8_t idx, const uint16_t *fb_
         dirty_rect->x < 0 || dirty_rect->y < 0 || dirty_rect->w <= 0 || dirty_rect->h <= 0 ||
         dirty_rect->x > fb_w || dirty_rect->y > fb_h ||
         dirty_rect->w > fb_w - dirty_rect->x || dirty_rect->h > fb_h - dirty_rect->y ||
-        (size_t)dirty_rect->w > (sizeof(g_dirty_stage) / sizeof(g_dirty_stage[0])) / (size_t)dirty_rect->h) {
+        (!ctx->has_unpack_row_length && (size_t)dirty_rect->w >
+         (sizeof(g_dirty_stage) / sizeof(g_dirty_stage[0])) / (size_t)dirty_rect->h)) {
         if (recreate) {
             apply_tex_params(ctx->linear);
             GLenum err = g_gl.glGetError();
@@ -237,18 +248,6 @@ static bool upload_fb_slot(SoaGlesContext *ctx, uint8_t idx, const uint16_t *fb_
         } else {
             g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fb_w, fb_h,
                                  GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fb_rgb565);
-            /* Preserve upload recovery while removing three of four per-frame
-               glGetError stalls: pre-upload, post-draw, and pre-swap. */
-            if (g_gl.glGetError() != GL_NO_ERROR) {
-                g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, fb_w, fb_h, 0,
-                                  GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fb_rgb565);
-                if (g_gl.glGetError() != GL_NO_ERROR) {
-                    *cur_tw = *cur_th = 0;
-                    ctx->full_upload_mask |= (uint8_t)slot_bit;
-                    while (g_gl.glGetError() != GL_NO_ERROR) {}
-                    return false;
-                }
-            }
         }
         ctx->full_upload_mask &= (uint8_t)~slot_bit;
         return true;
@@ -256,29 +255,21 @@ static bool upload_fb_slot(SoaGlesContext *ctx, uint8_t idx, const uint16_t *fb_
 
     const uint16_t *pixels = fb_rgb565 + (size_t)dirty_rect->y * (size_t)fb_w + (size_t)dirty_rect->x;
     if (dirty_rect->x != 0 || dirty_rect->w != fb_w) {
-        size_t row_pixels = (size_t)dirty_rect->w;
-        for (size_t y = 0; y < (size_t)dirty_rect->h; ++y) {
-            memcpy(g_dirty_stage + y * row_pixels, pixels + y * (size_t)fb_w,
-                   row_pixels * sizeof(g_dirty_stage[0]));
+        if (ctx->has_unpack_row_length) {
+            g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, fb_w);
+        } else {
+            size_t row_pixels = (size_t)dirty_rect->w;
+            for (size_t y = 0; y < (size_t)dirty_rect->h; ++y) {
+                memcpy(g_dirty_stage + y * row_pixels, pixels + y * (size_t)fb_w,
+                       row_pixels * sizeof(g_dirty_stage[0]));
+            }
+            pixels = g_dirty_stage;
         }
-        pixels = g_dirty_stage;
     }
     g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, dirty_rect->x, dirty_rect->y, dirty_rect->w, dirty_rect->h,
                          GL_RGB, GL_UNSIGNED_SHORT_5_6_5, pixels);
-    if (g_gl.glGetError() != GL_NO_ERROR) {
-        *cur_tw = *cur_th = 0;
-        ctx->full_upload_mask = 0x3u;
-        ctx->has_last_dirty = false;
-        apply_tex_params(ctx->linear);
-        if (g_gl.glGetError() != GL_NO_ERROR) return false;
-        g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, fb_w, fb_h, 0,
-                          GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fb_rgb565);
-        if (g_gl.glGetError() != GL_NO_ERROR) return false;
-        *cur_tw = fb_w;
-        *cur_th = fb_h;
-        ctx->full_upload_mask &= (uint8_t)~slot_bit;
-        return true;
-    }
+    if (ctx->has_unpack_row_length && (dirty_rect->x != 0 || dirty_rect->w != fb_w))
+        g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     return true;
 }
 
@@ -331,6 +322,14 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
 
     const char *ren = (const char *)g_gl.glGetString(GL_RENDERER);
     const char *ver = (const char *)g_gl.glGetString(GL_VERSION);
+    const char *exts = (const char *)g_gl.glGetString(GL_EXTENSIONS);
+    if ((ver && (strstr(ver, "OpenGL ES 3.") ||
+                 (!strstr(ver, "OpenGL ES") && ver[0] >= '2'))) ||
+        (exts && strstr(exts, "GL_EXT_unpack_subimage"))) {
+        while (g_gl.glGetError() != GL_NO_ERROR) {}
+        g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        g_gles.has_unpack_row_length = g_gl.glGetError() == GL_NO_ERROR;
+    }
     bool is_sw = has_substr_nocase(ren, "llvmpipe") ||
                  has_substr_nocase(ren, "softpipe") ||
                  has_substr_nocase(ren, "swrast") ||
@@ -348,8 +347,21 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
         "varying vec2 v_uv;\n"
         "void main() { v_uv = u_src.xy + a_p * u_src.zw; gl_Position = vec4(u_dst.xy + a_p * u_dst.zw, 0.0, 1.0); }\n";
     static const char *const kFs =
-        "precision mediump float; varying vec2 v_uv; uniform sampler2D u_tex; uniform vec4 u_crt;\n"
-        "void main() { vec4 c = texture2D(u_tex, v_uv); if (u_crt.x > 0.0) { float s = 1.0 - u_crt.x * (0.5 - 0.5 * sin(v_uv.y * u_crt.y * 6.2831853)); c.rgb *= s; } gl_FragColor = c; }\n";
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+        "precision highp float;\n"
+        "#else\n"
+        "precision mediump float;\n"
+        "#endif\n"
+        "varying vec2 v_uv; uniform sampler2D u_tex;\n"
+        "uniform vec4 u_crt; uniform vec4 u_world; uniform vec4 u_world_clamp; uniform vec4 u_fx;\n"
+        "void main() { vec2 uv = v_uv; float in_world = 0.0;\n"
+        "if (u_fx.w > 0.5 && v_uv.x >= u_world.x && v_uv.x < u_world.z && v_uv.y >= u_world.y && v_uv.y < u_world.w) {\n"
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+        "uv = clamp(v_uv + u_fx.xy, u_world_clamp.xy, u_world_clamp.zw);\n"
+        "#endif\n"
+        "in_world = 1.0; }\n"
+        "vec4 c = texture2D(u_tex, uv); if (in_world > 0.5) c.rgb *= u_fx.z;\n"
+        "if (u_crt.x > 0.0) { float s = 1.0 - u_crt.x * (0.5 - 0.5 * sin(v_uv.y * u_crt.y * 6.2831853)); c.rgb *= s; } gl_FragColor = c; }\n";
 
     GLuint vs = compile_shader(GL_VERTEX_SHADER, kVs);
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFs);
@@ -385,6 +397,9 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
     g_gles.u_src = g_gl.glGetUniformLocation(g_gles.prog, "u_src");
     g_gles.u_tex = g_gl.glGetUniformLocation(g_gles.prog, "u_tex");
     g_gles.u_crt = g_gl.glGetUniformLocation(g_gles.prog, "u_crt");
+    g_gles.u_world = g_gl.glGetUniformLocation(g_gles.prog, "u_world");
+    g_gles.u_world_clamp = g_gl.glGetUniformLocation(g_gles.prog, "u_world_clamp");
+    g_gles.u_fx = g_gl.glGetUniformLocation(g_gles.prog, "u_fx");
 
     static const float kQuad[8] = {
         0.0f, 0.0f,
@@ -408,8 +423,12 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
         SDL_GL_SetSwapInterval(0);
     }
 
-    fprintf(stderr, "[avalon] renderer gles2-direct (%s; %s; hw=%d; vsync=%d)\n",
-            ren ? ren : "?", ver ? ver : "?", !is_sw ? 1 : 0, vsync);
+    g_gles.vsync = (vsync != 0);
+    const char *nosync = getenv("SOA_GL_NOSYNC");
+    g_gles.low_latency_sync = g_gles.vsync && !(nosync && nosync[0] == '1');
+    fprintf(stderr, "[avalon] renderer gles2-direct (%s; %s; hw=%d; vsync=%d; unpack_row=%d)\n",
+            ren ? ren : "?", ver ? ver : "?", !is_sw ? 1 : 0, vsync,
+            g_gles.has_unpack_row_length ? 1 : 0);
 
     g_gles.initialized = true;
     return &g_gles;
@@ -588,6 +607,16 @@ bool soa_gles_present_dirty(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int 
                             const SoaGlesRect *ring_rects, int ring_count,
                             const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
                             int toast_x, int toast_y, int toast_draw_w, bool toast_dirty) {
+    return soa_gles_present_ex(ctx, fb_rgb565, fb_w, fb_h, dirty_rect, NULL, ring_rects,
+                               ring_count, toast_rgba, toast_tex_w, toast_tex_h,
+                               toast_x, toast_y, toast_draw_w, toast_dirty);
+}
+
+bool soa_gles_present_ex(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w, int fb_h,
+                         const SoaGlesRect *dirty_rect, const SoaGlesWorldFx *world_fx,
+                         const SoaGlesRect *ring_rects, int ring_count,
+                         const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
+                         int toast_x, int toast_y, int toast_draw_w, bool toast_dirty) {
     if (!ctx || !ctx->initialized || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) {
         return false;
     }
@@ -645,9 +674,32 @@ bool soa_gles_present_dirty(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int 
     float max_lines = (float)vh * 0.5f;
     float crt_lines = ((float)ctx->log_h <= max_lines) ? (float)ctx->log_h : max_lines;
     g_gl.glUniform4f(ctx->u_crt, ctx->crt ? 0.16f : 0.0f, crt_lines, 0.0f, 0.0f);
+    g_gl.glUniform4f(ctx->u_fx, 0.0f, 0.0f, 1.0f, 0.0f);
+    if (world_fx && world_fx->world_w > 0 && world_fx->world_h > 0 &&
+        (world_fx->fade_alpha > 0 || world_fx->subpix_x != 0.0f || world_fx->subpix_y != 0.0f)) {
+        int64_t x0 = SDL_max(0, SDL_min((int64_t)world_fx->world_x, (int64_t)fb_w));
+        int64_t x1 = SDL_max(0, SDL_min((int64_t)world_fx->world_x + world_fx->world_w, (int64_t)fb_w));
+        int64_t y0 = SDL_max(0, SDL_min((int64_t)world_fx->world_y, (int64_t)fb_h));
+        int64_t y1 = SDL_max(0, SDL_min((int64_t)world_fx->world_y + world_fx->world_h, (int64_t)fb_h));
+        if (x1 > x0 && y1 > y0) {
+            float wx0 = (float)x0 / (float)fb_w, wx1 = (float)x1 / (float)fb_w;
+            float wy0 = (float)y0 / (float)fb_h, wy1 = (float)y1 / (float)fb_h;
+            float cx0 = wx0 + 0.5f / (float)fb_w, cx1 = wx1 - 0.5f / (float)fb_w;
+            float cy0 = wy0 + 0.5f / (float)fb_h, cy1 = wy1 - 0.5f / (float)fb_h;
+            if (cx0 > cx1) cx0 = cx1 = (wx0 + wx1) * 0.5f;
+            if (cy0 > cy1) cy0 = cy1 = (wy0 + wy1) * 0.5f;
+            float sx = SDL_max(-0.5f, SDL_min(world_fx->subpix_x, 0.5f));
+            float sy = SDL_max(-0.5f, SDL_min(world_fx->subpix_y, 0.5f));
+            g_gl.glUniform4f(ctx->u_world, wx0, wy0, wx1, wy1);
+            g_gl.glUniform4f(ctx->u_world_clamp, cx0, cy0, cx1, cy1);
+            g_gl.glUniform4f(ctx->u_fx, sx / (float)fb_w, sy / (float)fb_h,
+                             (255.0f - (float)world_fx->fade_alpha) / 255.0f, 1.0f);
+        }
+    }
     g_gl.glUniform4f(ctx->u_dst, -1.0f, -1.0f, 2.0f, 2.0f);
     g_gl.glUniform4f(ctx->u_src, 0.0f, 1.0f, 1.0f, -1.0f);
     g_gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    g_gl.glUniform4f(ctx->u_fx, 0.0f, 0.0f, 1.0f, 0.0f);
 
     if (ring_rects && ring_count > 0 && ctx->log_w > 0 && ctx->log_h > 0) {
         g_gl.glEnable(GL_SCISSOR_TEST);
@@ -704,19 +756,11 @@ bool soa_gles_present_dirty(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int 
             ctx->toast_th = toast_tex_h;
         } else if (toast_dirty) {
             g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-            if (g_gl.glGetError() != GL_NO_ERROR) {
-                g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-                return false;
-            }
             g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, toast_tex_w, toast_tex_h,
                                  GL_RGBA, GL_UNSIGNED_BYTE, toast_rgba);
             if (g_gl.glGetError() != GL_NO_ERROR) {
                 ctx->toast_tw = ctx->toast_th = 0;
                 apply_tex_params(false);
-                if (g_gl.glGetError() != GL_NO_ERROR) {
-                    g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-                    return false;
-                }
                 g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, toast_tex_w, toast_tex_h, 0,
                                   GL_RGBA, GL_UNSIGNED_BYTE, toast_rgba);
                 if (g_gl.glGetError() != GL_NO_ERROR) {
@@ -738,6 +782,7 @@ bool soa_gles_present_dirty(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int 
         g_gl.glEnable(GL_BLEND);
         g_gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         g_gl.glUniform4f(ctx->u_crt, 0.0f, 0.0f, 0.0f, 0.0f);
+        g_gl.glUniform4f(ctx->u_fx, 0.0f, 0.0f, 1.0f, 0.0f);
         g_gl.glUniform4f(ctx->u_dst, dx, dy, dw_ndc, dh_ndc);
         g_gl.glUniform4f(ctx->u_src, 0.0f, 1.0f, uw, -1.0f);
         g_gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -745,5 +790,6 @@ bool soa_gles_present_dirty(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int 
     }
 
     SDL_GL_SwapWindow(ctx->win);
+    if (ctx->low_latency_sync && g_gl.glFinish) g_gl.glFinish();
     return true;
 }

@@ -93,6 +93,7 @@ typedef struct SoaSdlPlatform {
     uint8_t typed_count;
     bool alt_held, lt_held, rt_held, shift_held, ctrl_held;
     bool minimap_toggle_edge, display_panel_edge, display_changed;
+    bool perf_toggle_edge;
     char toast_text[64];
     uint32_t toast_until_ms;
     bool toast_dirty;
@@ -129,6 +130,7 @@ void soa_sdl_controller_axis(SoaSdlPlatform *p, const SDL_ControllerAxisEvent *e
 void soa_sdl_rumble(SoaSdlPlatform *p, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms);
 bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565);
 bool soa_sdl_present_dirty(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaGlesRect *dirty_rect);
+bool soa_sdl_present_ex(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaGlesRect *dirty_rect, const SoaGlesWorldFx *world_fx);
 void soa_sdl_shutdown(SoaSdlPlatform *p);
 
 /* Return the byte length of a valid UTF-8 code point other than ASCII controls. */

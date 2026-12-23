@@ -196,6 +196,7 @@ extern void     soa_core_get_save_span(void **out_ptr, uint32_t *out_bytes);
 extern bool     soa_core_validate_save_buffer(const void *buf, uint32_t bytes);
 extern bool     soa_core_validate_vault_buffer(const void *buf, uint32_t bytes);
 extern uint32_t soa_core_get_legacy_save_bytes(void);
+extern uint32_t soa_core_get_fog_gen(void);
 extern void     soa_core_get_fog_grid(const uint8_t **out_ptr, uint16_t *out_w, uint16_t *out_h);
 extern uint32_t soa_core_get_hero_rig_layers(uint32_t out_17[17]);
 extern uint32_t soa_core_get_equip_items(SoaItemSnap *out_17);

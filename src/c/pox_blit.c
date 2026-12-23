@@ -4,10 +4,18 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(__ARM_NEON) || defined(__aarch64__)
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define SOA_POX_BIG_ENDIAN 1
+#else
+#define SOA_POX_BIG_ENDIAN 0
+#endif
+
+#if !SOA_POX_BIG_ENDIAN && (defined(__ARM_NEON) || defined(__aarch64__))
 #include <arm_neon.h>
-#elif defined(__SSE2__)
+#define SOA_POX_NEON 1
+#elif !SOA_POX_BIG_ENDIAN && defined(__SSE2__)
 #include <emmintrin.h>
+#define SOA_POX_SSE2 1
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -27,6 +35,189 @@ SOA_COLD_OS void soa_pox_blit_span_scalar_ref(uint16_t *dst, const uint16_t *src
     }
 }
 
+#if defined(SOA_POX_NEON)
+typedef uint16x8_t SoaPoxVec;
+
+static inline SoaPoxVec soa_pox_load_src(const uint8_t *src_bytes)
+{
+    return vreinterpretq_u16_u8(vld1q_u8(src_bytes));
+}
+
+static inline SoaPoxVec soa_pox_load_dst(const uint16_t *dst)
+{
+    return vld1q_u16(dst);
+}
+
+static inline void soa_pox_store_dst(uint16_t *dst, SoaPoxVec out)
+{
+    vst1q_u16(dst, out);
+}
+
+static inline SoaPoxVec soa_pox_pack(SoaPoxVec r, SoaPoxVec g, SoaPoxVec b)
+{
+    return vorrq_u16(vorrq_u16(vshlq_n_u16(r, 11), vshlq_n_u16(g, 5)), b);
+}
+
+static inline SoaPoxVec soa_pox_shade(SoaPoxVec s, SoaPoxVec lr, SoaPoxVec lg, SoaPoxVec lb)
+{
+    const SoaPoxVec one = vdupq_n_u16(1u);
+    SoaPoxVec rp = vmulq_u16(vshrq_n_u16(s, 11), lr);
+    SoaPoxVec gp = vmulq_u16(vandq_u16(vshrq_n_u16(s, 5), vdupq_n_u16(63u)), lg);
+    SoaPoxVec bp = vmulq_u16(vandq_u16(s, vdupq_n_u16(31u)), lb);
+    SoaPoxVec r = vshrq_n_u16(vaddq_u16(vaddq_u16(rp, vshrq_n_u16(rp, 5)), one), 5);
+    SoaPoxVec g = vshrq_n_u16(vaddq_u16(vaddq_u16(gp, vshrq_n_u16(gp, 6)), one), 6);
+    SoaPoxVec b = vshrq_n_u16(vaddq_u16(vaddq_u16(bp, vshrq_n_u16(bp, 5)), one), 5);
+    return soa_pox_pack(r, g, b);
+}
+
+static inline SoaPoxVec soa_pox_average(SoaPoxVec s, SoaPoxVec d)
+{
+    const SoaPoxVec mask = vdupq_n_u16(0xF7DEu);
+    return vaddq_u16(vandq_u16(s, d), vshrq_n_u16(vandq_u16(veorq_u16(s, d), mask), 1));
+}
+
+static inline SoaPoxVec soa_pox_add(SoaPoxVec s, SoaPoxVec d)
+{
+    const SoaPoxVec max5 = vdupq_n_u16(31u);
+    const SoaPoxVec max6 = vdupq_n_u16(63u);
+    SoaPoxVec r = vminq_u16(vaddq_u16(vshrq_n_u16(s, 11), vshrq_n_u16(d, 11)), max5);
+    SoaPoxVec g = vminq_u16(vaddq_u16(vandq_u16(vshrq_n_u16(s, 5), max6),
+                                     vandq_u16(vshrq_n_u16(d, 5), max6)), max6);
+    SoaPoxVec b = vminq_u16(vaddq_u16(vandq_u16(s, max5), vandq_u16(d, max5)), max5);
+    return soa_pox_pack(r, g, b);
+}
+#elif defined(SOA_POX_SSE2)
+typedef __m128i SoaPoxVec;
+
+static inline SoaPoxVec soa_pox_load_src(const uint8_t *src_bytes)
+{
+    __m128i s;
+    memcpy(&s, src_bytes, 16);
+    return s;
+}
+
+static inline SoaPoxVec soa_pox_load_dst(const uint16_t *dst)
+{
+    __m128i d;
+    memcpy(&d, dst, 16);
+    return d;
+}
+
+static inline void soa_pox_store_dst(uint16_t *dst, SoaPoxVec out)
+{
+    memcpy(dst, &out, 16);
+}
+
+static inline SoaPoxVec soa_pox_pack(SoaPoxVec r, SoaPoxVec g, SoaPoxVec b)
+{
+    return _mm_or_si128(_mm_or_si128(_mm_slli_epi16(r, 11), _mm_slli_epi16(g, 5)), b);
+}
+
+static inline SoaPoxVec soa_pox_shade(SoaPoxVec s, SoaPoxVec lr, SoaPoxVec lg, SoaPoxVec lb)
+{
+    const SoaPoxVec one = _mm_set1_epi16(1);
+    SoaPoxVec rp = _mm_mullo_epi16(_mm_srli_epi16(s, 11), lr);
+    SoaPoxVec gp = _mm_mullo_epi16(_mm_and_si128(_mm_srli_epi16(s, 5), _mm_set1_epi16(63)), lg);
+    SoaPoxVec bp = _mm_mullo_epi16(_mm_and_si128(s, _mm_set1_epi16(31)), lb);
+    SoaPoxVec r = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(rp, _mm_srli_epi16(rp, 5)), one), 5);
+    SoaPoxVec g = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(gp, _mm_srli_epi16(gp, 6)), one), 6);
+    SoaPoxVec b = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(bp, _mm_srli_epi16(bp, 5)), one), 5);
+    return soa_pox_pack(r, g, b);
+}
+
+static inline SoaPoxVec soa_pox_average(SoaPoxVec s, SoaPoxVec d)
+{
+    const SoaPoxVec mask = _mm_set1_epi16((int16_t)0xF7DEu);
+    return _mm_add_epi16(_mm_and_si128(s, d), _mm_srli_epi16(_mm_and_si128(_mm_xor_si128(s, d), mask), 1));
+}
+
+static inline SoaPoxVec soa_pox_add(SoaPoxVec s, SoaPoxVec d)
+{
+    const SoaPoxVec max5 = _mm_set1_epi16(31);
+    const SoaPoxVec max6 = _mm_set1_epi16(63);
+    /* The channel sums fit in signed 16-bit lanes. */
+    SoaPoxVec r = _mm_min_epi16(_mm_add_epi16(_mm_srli_epi16(s, 11), _mm_srli_epi16(d, 11)), max5);
+    SoaPoxVec g = _mm_min_epi16(_mm_add_epi16(_mm_and_si128(_mm_srli_epi16(s, 5), max6),
+                                             _mm_and_si128(_mm_srli_epi16(d, 5), max6)), max6);
+    SoaPoxVec b = _mm_min_epi16(_mm_add_epi16(_mm_and_si128(s, max5), _mm_and_si128(d, max5)), max5);
+    return soa_pox_pack(r, g, b);
+}
+#endif
+
+static void soa_pox_blit_span_unaligned(uint16_t *dst, const uint8_t *src_bytes, uint32_t count, uint16_t light_rgb565, SoaBlendMode blend)
+{
+    if (count == 0) return;
+
+    const bool opaque = blend == SOA_BLEND_OPAQUE || blend == SOA_BLEND_UI_RECT || blend == SOA_BLEND_UI_GLYPH;
+    const bool full_light = light_rgb565 == 0xFFFFu;
+    if (opaque) {
+        if (full_light) {
+            memcpy(dst, src_bytes, (size_t)count * 2u);
+            return;
+        }
+        if (light_rgb565 == 0x0000u) {
+            memset(dst, 0, (size_t)count * 2u);
+            return;
+        }
+    }
+
+    uint32_t i = 0;
+#if defined(SOA_POX_NEON) || defined(SOA_POX_SSE2)
+#if defined(SOA_POX_NEON)
+    const SoaPoxVec lr = vdupq_n_u16(light_rgb565 >> 11);
+    const SoaPoxVec lg = vdupq_n_u16((light_rgb565 >> 5) & 63u);
+    const SoaPoxVec lb = vdupq_n_u16(light_rgb565 & 31u);
+#else
+    const SoaPoxVec lr = _mm_set1_epi16(light_rgb565 >> 11);
+    const SoaPoxVec lg = _mm_set1_epi16((light_rgb565 >> 5) & 63u);
+    const SoaPoxVec lb = _mm_set1_epi16(light_rgb565 & 31u);
+#endif
+
+    if (opaque) {
+        for (; count - i >= 8; i += 8) {
+            SoaPoxVec s = soa_pox_load_src(src_bytes + (size_t)i * 2u);
+            soa_pox_store_dst(dst + i, soa_pox_shade(s, lr, lg, lb));
+        }
+    } else if (blend == SOA_BLEND_SHADOW50) {
+        if (full_light) {
+            for (; count - i >= 8; i += 8) {
+                SoaPoxVec s = soa_pox_load_src(src_bytes + (size_t)i * 2u);
+                SoaPoxVec d = soa_pox_load_dst(dst + i);
+                soa_pox_store_dst(dst + i, soa_pox_average(s, d));
+            }
+        } else {
+            for (; count - i >= 8; i += 8) {
+                SoaPoxVec s = soa_pox_load_src(src_bytes + (size_t)i * 2u);
+                SoaPoxVec d = soa_pox_load_dst(dst + i);
+                SoaPoxVec t = soa_pox_shade(s, lr, lg, lb);
+                soa_pox_store_dst(dst + i, soa_pox_average(t, d));
+            }
+        }
+    } else if (blend == SOA_BLEND_ADDITIVE) {
+        if (full_light) {
+            for (; count - i >= 8; i += 8) {
+                SoaPoxVec s = soa_pox_load_src(src_bytes + (size_t)i * 2u);
+                SoaPoxVec d = soa_pox_load_dst(dst + i);
+                soa_pox_store_dst(dst + i, soa_pox_add(s, d));
+            }
+        } else {
+            for (; count - i >= 8; i += 8) {
+                SoaPoxVec s = soa_pox_load_src(src_bytes + (size_t)i * 2u);
+                SoaPoxVec d = soa_pox_load_dst(dst + i);
+                SoaPoxVec t = soa_pox_shade(s, lr, lg, lb);
+                soa_pox_store_dst(dst + i, soa_pox_add(t, d));
+            }
+        }
+    }
+#endif
+
+    for (; i < count; ++i) {
+        uint16_t spx;
+        memcpy(&spx, src_bytes + (size_t)i * 2u, sizeof(spx));
+        dst[i] = soa_rgb565_shade_blend(spx, light_rgb565, dst[i], blend);
+    }
+}
+
 void soa_pox_blit_span_fast(uint16_t *dst, const uint16_t *src, uint32_t count, uint16_t light_rgb565, SoaBlendMode blend)
 {
     if (count == 0) return;
@@ -38,104 +229,7 @@ void soa_pox_blit_span_fast(uint16_t *dst, const uint16_t *src, uint32_t count, 
         return;
     }
 
-    switch (blend) {
-        case SOA_BLEND_SHADOW50:
-        case SOA_BLEND_ADDITIVE:
-            break;
-        case SOA_BLEND_OPAQUE:
-        case SOA_BLEND_UI_RECT:
-        case SOA_BLEND_UI_GLYPH:
-            if (light_rgb565 == 0xFFFFu) {
-                memcpy(dst, src, (size_t)count * sizeof(uint16_t));
-                return;
-            }
-            if (light_rgb565 == 0x0000u) {
-                memset(dst, 0, (size_t)count * sizeof(uint16_t));
-                return;
-            }
-            break;
-    }
-
-    uint32_t i = 0;
-#if defined(__ARM_NEON) || defined(__aarch64__) || defined(__SSE2__)
-    alignas(16) uint16_t tmp_src[8], tmp_dst[8];
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    const uint16x8_t max5 = vdupq_n_u16(31u);
-    const uint16x8_t max6 = vdupq_n_u16(63u);
-    const uint16x8_t lr = vdupq_n_u16(light_rgb565 >> 11);
-    const uint16x8_t lg = vdupq_n_u16((light_rgb565 >> 5) & 63u);
-    const uint16x8_t lb = vdupq_n_u16(light_rgb565 & 31u);
-    const uint16x8_t one = vdupq_n_u16(1u);
-    const uint16x8_t avg_mask = vdupq_n_u16(0xF7DEu);
-#elif defined(__SSE2__)
-    const __m128i max5 = _mm_set1_epi16(31);
-    const __m128i max6 = _mm_set1_epi16(63);
-    const __m128i lr = _mm_set1_epi16(light_rgb565 >> 11);
-    const __m128i lg = _mm_set1_epi16((light_rgb565 >> 5) & 63u);
-    const __m128i lb = _mm_set1_epi16(light_rgb565 & 31u);
-    const __m128i one = _mm_set1_epi16(1);
-    const __m128i avg_mask = _mm_set1_epi16((int16_t)0xF7DEu);
-#endif
-
-    for (; count - i >= 8; i += 8) {
-        memcpy(tmp_src, src + i, sizeof(tmp_src));
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        uint16x8_t s = vld1q_u16(tmp_src);
-        uint16x8_t rp = vmulq_u16(vshrq_n_u16(s, 11), lr);
-        uint16x8_t gp = vmulq_u16(vandq_u16(vshrq_n_u16(s, 5), max6), lg);
-        uint16x8_t bp = vmulq_u16(vandq_u16(s, max5), lb);
-        uint16x8_t r = vshrq_n_u16(vaddq_u16(vaddq_u16(rp, vshrq_n_u16(rp, 5)), one), 5);
-        uint16x8_t g = vshrq_n_u16(vaddq_u16(vaddq_u16(gp, vshrq_n_u16(gp, 6)), one), 6);
-        uint16x8_t b = vshrq_n_u16(vaddq_u16(vaddq_u16(bp, vshrq_n_u16(bp, 5)), one), 5);
-        uint16x8_t t;
-
-        if (blend == SOA_BLEND_ADDITIVE) {
-            memcpy(tmp_dst, dst + i, sizeof(tmp_dst));
-            uint16x8_t d = vld1q_u16(tmp_dst);
-            r = vminq_u16(vaddq_u16(r, vshrq_n_u16(d, 11)), max5);
-            g = vminq_u16(vaddq_u16(g, vandq_u16(vshrq_n_u16(d, 5), max6)), max6);
-            b = vminq_u16(vaddq_u16(b, vandq_u16(d, max5)), max5);
-        }
-        t = vorrq_u16(vorrq_u16(vshlq_n_u16(r, 11), vshlq_n_u16(g, 5)), b);
-        if (blend == SOA_BLEND_SHADOW50) {
-            memcpy(tmp_dst, dst + i, sizeof(tmp_dst));
-            uint16x8_t d = vld1q_u16(tmp_dst);
-            t = vaddq_u16(vandq_u16(t, d), vshrq_n_u16(vandq_u16(veorq_u16(t, d), avg_mask), 1));
-        }
-        vst1q_u16(tmp_dst, t);
-#elif defined(__SSE2__)
-        __m128i s;
-        memcpy(&s, tmp_src, sizeof(s));
-        __m128i rp = _mm_mullo_epi16(_mm_srli_epi16(s, 11), lr);
-        __m128i gp = _mm_mullo_epi16(_mm_and_si128(_mm_srli_epi16(s, 5), max6), lg);
-        __m128i bp = _mm_mullo_epi16(_mm_and_si128(s, max5), lb);
-        __m128i r = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(rp, _mm_srli_epi16(rp, 5)), one), 5);
-        __m128i g = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(gp, _mm_srli_epi16(gp, 6)), one), 6);
-        __m128i b = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(bp, _mm_srli_epi16(bp, 5)), one), 5);
-
-        if (blend == SOA_BLEND_ADDITIVE) {
-            memcpy(tmp_dst, dst + i, sizeof(tmp_dst));
-            __m128i d;
-            memcpy(&d, tmp_dst, sizeof(d));
-            /* The channel sums fit in signed 16-bit lanes. */
-            r = _mm_min_epi16(_mm_add_epi16(r, _mm_srli_epi16(d, 11)), max5);
-            g = _mm_min_epi16(_mm_add_epi16(g, _mm_and_si128(_mm_srli_epi16(d, 5), max6)), max6);
-            b = _mm_min_epi16(_mm_add_epi16(b, _mm_and_si128(d, max5)), max5);
-        }
-        __m128i t = _mm_or_si128(_mm_or_si128(_mm_slli_epi16(r, 11), _mm_slli_epi16(g, 5)), b);
-        if (blend == SOA_BLEND_SHADOW50) {
-            memcpy(tmp_dst, dst + i, sizeof(tmp_dst));
-            __m128i d;
-            memcpy(&d, tmp_dst, sizeof(d));
-            t = _mm_add_epi16(_mm_and_si128(t, d), _mm_srli_epi16(_mm_and_si128(_mm_xor_si128(t, d), avg_mask), 1));
-        }
-        memcpy(tmp_dst, &t, sizeof(tmp_dst));
-#endif
-        memcpy(dst + i, tmp_dst, sizeof(tmp_dst));
-    }
-#endif
-
-    soa_pox_blit_span_scalar_ref(dst + i, src + i, count - i, light_rgb565, blend);
+    soa_pox_blit_span_unaligned(dst, (const uint8_t *)src, count, light_rgb565, blend);
 }
 
 bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
@@ -151,37 +245,39 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
         return false;
     }
 
-    const SoaPoxHeader *hdr = (const SoaPoxHeader *)data;
-    if (hdr->magic != 0x31584F50u) {
+    SoaPoxHeader hdr;
+    memcpy(&hdr, data, sizeof(hdr));
+    if (hdr.magic != 0x31584F50u) {
         return false;
     }
 
-    if (hdr->frame_count == 0) {
+    if (hdr.frame_count == 0) {
         return true;
     }
 
-    if (frame_idx >= hdr->frame_count) {
+    if (frame_idx >= hdr.frame_count) {
         return false;
     }
 
-    uint64_t frame_hdr_offset = (uint64_t)hdr->frames_off + (uint64_t)frame_idx * sizeof(SoaPoxFrameHeader);
+    uint64_t frame_hdr_offset = (uint64_t)hdr.frames_off + (uint64_t)frame_idx * sizeof(SoaPoxFrameHeader);
     if (frame_hdr_offset + sizeof(SoaPoxFrameHeader) > asset_sz) {
         return false;
     }
 
-    const SoaPoxFrameHeader *fh = (const SoaPoxFrameHeader *)(data + frame_hdr_offset);
-    if (fh->width == 0 || fh->height == 0 || fh->rle_size <= 1 || fh->scanline_lut_off == 0) {
+    SoaPoxFrameHeader fh;
+    memcpy(&fh, data + frame_hdr_offset, sizeof(fh));
+    if (fh.width == 0 || fh.height == 0 || fh.rle_size <= 1 || fh.scanline_lut_off == 0) {
         return true;
     }
 
-    uint64_t lut_end = (uint64_t)fh->scanline_lut_off + (uint64_t)fh->height * sizeof(SoaScanlineEntry);
-    uint64_t rle_end = (uint64_t)fh->rle_off + (uint64_t)fh->rle_size;
+    uint64_t lut_end = (uint64_t)fh.scanline_lut_off + (uint64_t)fh.height * sizeof(SoaScanlineEntry);
+    uint64_t rle_end = (uint64_t)fh.rle_off + (uint64_t)fh.rle_size;
     if (lut_end > asset_sz || rle_end > asset_sz) {
         return false;
     }
 
-    int32_t ox = (int32_t)screen_x + (int32_t)fh->adj_x;
-    int32_t oy = (int32_t)screen_y + (int32_t)fh->adj_y;
+    int32_t ox = (int32_t)screen_x + (int32_t)fh.adj_x;
+    int32_t oy = (int32_t)screen_y + (int32_t)fh.adj_y;
 
     int32_t cx0 = soa_max_i32(0, clip_x0);
     int32_t cy0 = soa_max_i32(0, clip_y0);
@@ -191,32 +287,35 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
     int64_t min_lx = (int64_t)cx0 - ox;
     int64_t max_lx = (int64_t)cx1 - ox;
     if (min_lx < 0) min_lx = 0;
-    if (max_lx > fh->width) max_lx = fh->width;
+    if (max_lx > fh.width) max_lx = fh.width;
 
     int32_t draw_y0 = soa_max_i32(oy, cy0);
-    int32_t draw_y1 = soa_min_i32(oy + (int32_t)fh->height, cy1);
+    int32_t draw_y1 = soa_min_i32(oy + (int32_t)fh.height, cy1);
     if (draw_y0 >= draw_y1 || min_lx >= max_lx) return true;
 
-    alignas(16) uint16_t span_buf[128];
+#if SOA_POX_BIG_ENDIAN
+    uint16_t span_buf[128];
+#endif
     uint64_t pixels_drawn_local = 0;
-    const SoaScanlineEntry *lut = (const SoaScanlineEntry *)(data + fh->scanline_lut_off);
-    const uint8_t *rle_base = data + fh->rle_off;
+    const uint8_t *lut = data + fh.scanline_lut_off;
+    const uint8_t *rle_base = data + fh.rle_off;
 
     for (int32_t sy = draw_y0; sy < draw_y1; ++sy) {
         int32_t local_y = sy - oy;
-        if (local_y < 0 || local_y >= (int32_t)fh->height) {
+        if (local_y < 0 || local_y >= (int32_t)fh.height) {
             continue;
         }
 
-        const SoaScanlineEntry *sl = &lut[local_y];
-        if (sl->rle_byte_off == SOA_EMPTY_SCANLINE || sl->rle_byte_off >= fh->rle_size) {
+        SoaScanlineEntry sl;
+        memcpy(&sl, lut + (size_t)local_y * sizeof(sl), sizeof(sl));
+        if (sl.rle_byte_off == SOA_EMPTY_SCANLINE || sl.rle_byte_off >= fh.rle_size) {
             continue;
         }
 
-        const uint8_t *p = rle_base + sl->rle_byte_off;
-        const uint8_t *p_end = rle_base + fh->rle_size;
+        const uint8_t *p = rle_base + sl.rle_byte_off;
+        const uint8_t *p_end = rle_base + fh.rle_size;
 
-        int64_t lx = sl->start_x;
+        int64_t lx = sl.start_x;
 
         while (p < p_end) {
             uint8_t opcode = *p++;
@@ -232,22 +331,22 @@ bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_
                     uint32_t draw_count = (uint32_t)(draw_lx1 - draw_lx0);
                     const uint8_t *span_src = p + (size_t)(draw_lx0 - lx) * sizeof(uint16_t);
                     size_t fb_idx = (size_t)sy * (size_t)fb_w + (size_t)(ox + draw_lx0);
+#if !SOA_POX_BIG_ENDIAN
+                    soa_pox_blit_span_unaligned(fb_rgb565 + fb_idx, span_src, draw_count, light_rgb565, blend_mode);
+#else
                     for (uint32_t chunk_off = 0; chunk_off < draw_count;) {
                         uint32_t chunk = draw_count - chunk_off;
                         if (chunk > sizeof(span_buf) / sizeof(span_buf[0])) {
                             chunk = sizeof(span_buf) / sizeof(span_buf[0]);
                         }
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
                         for (uint32_t k = 0; k < chunk; ++k) {
                             const uint8_t *px_p = span_src + (size_t)(chunk_off + k) * sizeof(uint16_t);
                             span_buf[k] = (uint16_t)((uint16_t)px_p[0] | ((uint16_t)px_p[1] << 8));
                         }
-#else
-                        memcpy(span_buf, span_src + (size_t)chunk_off * sizeof(uint16_t), (size_t)chunk * sizeof(uint16_t));
-#endif
                         soa_pox_blit_span_fast(fb_rgb565 + fb_idx + chunk_off, span_buf, chunk, light_rgb565, blend_mode);
                         chunk_off += chunk;
                     }
+#endif
                     pixels_drawn_local += (uint64_t)draw_count;
                 }
                 /* A later signed skip may bring lx back into the clip. */

@@ -148,6 +148,18 @@ static struct {
     uint8_t prop_light_bits[4096 / 8];
 } g_map_cache;
 
+static struct {
+    const uint8_t *pak_base;
+    uint64_t mapping_gen;
+    uint32_t lvl_asset_id;
+    const uint8_t *fog_ptr;
+    uint16_t fog_w, fog_h;
+    uint32_t fog_gen;
+    int32_t cam_tx, cam_ty, win_w, win_h;
+    bool valid;
+    uint16_t terrain[82][110];
+} g_minimap_cache;
+
 static int32_t soa_clamp_i64(int64_t value, int32_t lo, int32_t hi)
 {
     return value < lo ? lo : (value > hi ? hi : (int32_t)value);
@@ -761,6 +773,57 @@ static uint16_t soa_compute_world_light(int32_t wx, int32_t wy,
                          soa_static_light(wx, wy, lights, light_cnt));
 }
 
+static uint16_t soa_cached_tile_static(int32_t col, int32_t row,
+    const SoaLvlHeader *lh, const SoaLvlLight *lights, uint16_t light_cnt)
+{
+    if (col < 0) col = 0;
+    else if (col >= (int32_t)lh->width) col = (int32_t)lh->width - 1;
+    if (row < 0) row = 0;
+    else if (row >= (int32_t)lh->height) row = (int32_t)lh->height - 1;
+    size_t idx = (size_t)row * (size_t)lh->width + (size_t)col;
+    if ((g_map_cache.tile_light_bits[idx >> 3] & (1u << (idx & 7u))) == 0u) {
+        g_map_cache.static_light[idx] = soa_static_light(col * 64 + 32, row * 32 + 16, lights, light_cnt);
+        g_map_cache.tile_light_bits[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
+    }
+    return g_map_cache.static_light[idx];
+}
+
+static uint16_t soa_world_light_cached(int32_t wx, int32_t wy,
+    const SoaCoreState *st, const SoaLvlHeader *lh,
+    const SoaLvlLight *lights, uint16_t light_cnt)
+{
+    if (!g_map_cache.light_valid || lh->width <= 0 || lh->height <= 0)
+        return soa_compute_world_light(wx, wy, st, lh, lights, light_cnt);
+    int32_t c0 = (wx - 32) >= 0 ? (wx - 32) / 64 : 0;
+    if (c0 >= (int32_t)lh->width) c0 = (int32_t)lh->width - 1;
+    int32_t c1 = c0 + 1 < (int32_t)lh->width ? c0 + 1 : c0;
+    int32_t fx = wx - (c0 * 64 + 32);
+    if (fx < 0) fx = 0; else if (fx > 64) fx = 64;
+    int32_t r0 = (wy - 16) >= 0 ? (wy - 16) / 32 : 0;
+    if (r0 >= (int32_t)lh->height) r0 = (int32_t)lh->height - 1;
+    int32_t r1 = r0 + 1 < (int32_t)lh->height ? r0 + 1 : r0;
+    int32_t fy = wy - (r0 * 32 + 16);
+    if (fy < 0) fy = 0; else if (fy > 32) fy = 32;
+    uint16_t l00 = soa_cached_tile_static(c0, r0, lh, lights, light_cnt);
+    uint16_t l10 = soa_cached_tile_static(c1, r0, lh, lights, light_cnt);
+    uint16_t l01 = soa_cached_tile_static(c0, r1, lh, lights, light_cnt);
+    uint16_t l11 = soa_cached_tile_static(c1, r1, lh, lights, light_cnt);
+    uint32_t w00 = (uint32_t)(64 - fx) * (uint32_t)(32 - fy);
+    uint32_t w10 = (uint32_t)fx * (uint32_t)(32 - fy);
+    uint32_t w01 = (uint32_t)(64 - fx) * (uint32_t)fy;
+    uint32_t w11 = (uint32_t)fx * (uint32_t)fy;
+    uint32_t r = (((uint32_t)l00 >> 11) * w00 + ((uint32_t)l10 >> 11) * w10 +
+                  ((uint32_t)l01 >> 11) * w01 + ((uint32_t)l11 >> 11) * w11 + 1024u) >> 11;
+    uint32_t g = ((((uint32_t)l00 >> 5) & 63u) * w00 + (((uint32_t)l10 >> 5) & 63u) * w10 +
+                  (((uint32_t)l01 >> 5) & 63u) * w01 + (((uint32_t)l11 >> 5) & 63u) * w11 + 1024u) >> 11;
+    uint32_t b = (((uint32_t)l00 & 31u) * w00 + ((uint32_t)l10 & 31u) * w10 +
+                  ((uint32_t)l01 & 31u) * w01 + ((uint32_t)l11 & 31u) * w11 + 1024u) >> 11;
+    if (r > 31u) r = 31u;
+    if (g > 63u) g = 63u;
+    if (b > 31u) b = 31u;
+    return soa_add_light(soa_ambient_light(wx, wy, st, lh), (uint16_t)((r << 11) | (g << 5) | b));
+}
+
 static uint16_t soa_tile_light(int32_t col, int32_t row,
     const SoaCoreState *st, const SoaLvlHeader *lh,
     const SoaLvlLight *lights, uint16_t light_cnt)
@@ -905,8 +968,16 @@ static void soa_entity_position(uint32_t ent_idx, const SoaEntitySnap *e,
     if (id == 0u) return;
     uint32_t prev_n = view->prev_entity_count < view->prev_entity_id_count ?
         view->prev_entity_count : view->prev_entity_id_count;
-    for (uint32_t j = 0; j < prev_n; ++j) {
-        if (view->prev_entity_ids[j] == id) {
+    uint32_t match_j = prev_n;
+    if (ent_idx < prev_n && view->prev_entity_ids[ent_idx] == id) {
+        match_j = ent_idx;
+    } else {
+        for (uint32_t j = 0; j < prev_n; ++j) {
+            if (view->prev_entity_ids[j] == id) { match_j = j; break; }
+        }
+    }
+    if (match_j < prev_n) {
+            uint32_t j = match_j;
             const SoaEntitySnap *prev = &view->prev_entities[j];
             if (prev->kind == e->kind &&
                 soa_near(e->x, e->y, prev->x, prev->y, 64, NULL) &&
@@ -921,7 +992,6 @@ static void soa_entity_position(uint32_t ent_idx, const SoaEntitySnap *e,
                 }
             }
             return;
-        }
     }
 }
 
@@ -995,6 +1065,7 @@ static void soa_minimap_marker(uint16_t *fb, int32_t fb_w, int32_t fb_h,
 
 static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState *st, const SoaPakMapping *pak,
     const SoaEntitySnap *entities, uint32_t entity_count,
+    const int32_t *ent_wx, const int32_t *ent_wy, const uint8_t *ent_fog, uint32_t cached_ecnt,
     const uint8_t *lvl_data, uint32_t lvl_sz, const SoaLvlHeader *lh,
     const SoaLvlTrigger *triggers, int32_t hero_x, int32_t hero_y,
     int32_t cam_x, int32_t cam_y, uint16_t *fb, int32_t fb_w, int32_t fb_h,
@@ -1015,8 +1086,9 @@ static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState
             const SoaEntitySnap *e = &entities[i];
             if (e->kind < 2 || e->kind > 6) continue;
             int32_t wx, wy;
-            soa_entity_position((uint32_t)i, e, view, fog_ptr, fog_w, fog_h, &wx, &wy);
-            uint8_t fog = soa_fog_at(fog_ptr, fog_w, fog_h, wx, wy);
+            uint8_t fog;
+            if (i < cached_ecnt) { wx = ent_wx[i]; wy = ent_wy[i]; fog = ent_fog[i]; }
+            else { soa_entity_position(i, e, view, fog_ptr, fog_w, fog_h, &wx, &wy); fog = soa_fog_at(fog_ptr, fog_w, fog_h, wx, wy); }
             if (!soa_entity_visible_in_fog(e, fog)) continue;
             int64_t sx = (int64_t)wx - cam_x, sy = (int64_t)wy - cam_y;
             if (sx < 0 || sx >= vp_w || sy < 0 || sy >= vp_h) continue;
@@ -1105,8 +1177,10 @@ static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState
             int64_t d2 = dx * dx + dy * dy;
             if (d2 >= best) continue;
             int32_t ex = 0, ey = 0;
-            soa_entity_position(i, e, view, fog_ptr, fog_w, fog_h, &ex, &ey);
-            if (!soa_entity_visible_in_fog(e, soa_fog_at(fog_ptr, fog_w, fog_h, ex, ey))) continue;
+            uint8_t fog;
+            if (i < cached_ecnt) { ex = ent_wx[i]; ey = ent_wy[i]; fog = ent_fog[i]; }
+            else { soa_entity_position(i, e, view, fog_ptr, fog_w, fog_h, &ex, &ey); fog = soa_fog_at(fog_ptr, fog_w, fog_h, ex, ey); }
+            if (!soa_entity_visible_in_fog(e, fog)) continue;
             int64_t sx = (int64_t)ex - cam_x, sy = (int64_t)ey - cam_y;
             if (sx < 0 || sx >= vp_w || sy < 0 || sy >= vp_h) continue;
             best = d2; bx = ex; by = ey;
@@ -1171,21 +1245,39 @@ static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState
         int32_t cam_tx = soa_clamp_i64((int64_t)hero_x / 64 - win_w / 2, 0, map_w - win_w);
         int32_t cam_ty = soa_clamp_i64((int64_t)hero_y / 32 - win_h / 2, 0, map_h - win_h);
         soa_draw_box_border_rgb565(fb, fb_w, fb_h, mx, my, 112, 84, 0x1082u, 0xCE59u);
-        for (int32_t y = 0; y < 82; ++y) {
-            size_t row = (size_t)(cam_ty + (int32_t)((size_t)y * (size_t)win_h / 82u));
-            for (int32_t x = 0; x < 110; ++x) {
-                size_t col = (size_t)(cam_tx + (int32_t)((size_t)x * (size_t)win_w / 110u));
-                uint8_t f = soa_fog_tile(fog_ptr, fog_w, fog_h, (int32_t)col, (int32_t)row);
-                uint16_t color;
-                if (f == 0u) color = 0x0841u;
-                else {
-                    size_t idx = row * (size_t)map_w + col;
-                    bool wall = mask16 ? (col16 && (col16[idx] == 0xFFFFu || (col16[idx] & 0x0660u) != 0u)) : (col8 && col8[idx] != 0u);
-                    color = (uint16_t)(wall ? (f == 2u ? 0xCE59u : 0x738Eu) : (f == 2u ? 0x52AAu : 0x39E7u));
+        uint32_t fog_gen = soa_core_get_fog_gen();
+        if (!g_minimap_cache.valid || g_minimap_cache.pak_base != pak->base ||
+            g_minimap_cache.mapping_gen != pak->mapping_gen || g_minimap_cache.lvl_asset_id != st->lvl_asset_id ||
+            g_minimap_cache.fog_ptr != fog_ptr || g_minimap_cache.fog_w != fog_w || g_minimap_cache.fog_h != fog_h ||
+            g_minimap_cache.fog_gen != fog_gen || g_minimap_cache.cam_tx != cam_tx || g_minimap_cache.cam_ty != cam_ty ||
+            g_minimap_cache.win_w != win_w || g_minimap_cache.win_h != win_h) {
+            int32_t y_row[82], x_col[110];
+            for (int32_t y = 0; y < 82; ++y) y_row[y] = cam_ty + y * win_h / 82;
+            for (int32_t x = 0; x < 110; ++x) x_col[x] = cam_tx + x * win_w / 110;
+            for (int32_t y = 0; y < 82; ++y) {
+                size_t row = (size_t)y_row[y];
+                for (int32_t x = 0; x < 110; ++x) {
+                    size_t col = (size_t)x_col[x];
+                    uint8_t f = soa_fog_tile(fog_ptr, fog_w, fog_h, (int32_t)col, (int32_t)row);
+                    uint16_t color;
+                    if (f == 0u) color = 0x0841u;
+                    else {
+                        size_t idx = row * (size_t)map_w + col;
+                        bool wall = mask16 ? (col16 && (col16[idx] == 0xFFFFu || (col16[idx] & 0x0660u) != 0u)) : (col8 && col8[idx] != 0u);
+                        color = (uint16_t)(wall ? (f == 2u ? 0xCE59u : 0x738Eu) : (f == 2u ? 0x52AAu : 0x39E7u));
+                    }
+                    g_minimap_cache.terrain[y][x] = color;
                 }
-                fb[(size_t)(my + 1 + y) * (size_t)fb_w + (size_t)(mx + 1 + x)] = color;
             }
+            g_minimap_cache.pak_base = pak->base; g_minimap_cache.mapping_gen = pak->mapping_gen;
+            g_minimap_cache.lvl_asset_id = st->lvl_asset_id; g_minimap_cache.fog_ptr = fog_ptr;
+            g_minimap_cache.fog_w = fog_w; g_minimap_cache.fog_h = fog_h; g_minimap_cache.fog_gen = fog_gen;
+            g_minimap_cache.cam_tx = cam_tx; g_minimap_cache.cam_ty = cam_ty;
+            g_minimap_cache.win_w = win_w; g_minimap_cache.win_h = win_h; g_minimap_cache.valid = true;
         }
+        for (int32_t y = 0; y < 82; ++y)
+            memcpy(fb + (size_t)(my + 1 + y) * (size_t)fb_w + (size_t)(mx + 1),
+                   g_minimap_cache.terrain[y], 110u * sizeof(uint16_t));
         if (triggers) {
             for (uint32_t i = 0; i < lh->trigger_count; ++i) {
                 const SoaLvlTrigger *t = &triggers[i];
@@ -1199,8 +1291,9 @@ static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState
                 const SoaEntitySnap *e = &entities[i];
                 if (e->kind != 2 && e->kind != 3 && e->kind != 5) continue;
                 int32_t wx, wy;
-                soa_entity_position((uint32_t)i, e, view, fog_ptr, fog_w, fog_h, &wx, &wy);
-                uint8_t ef = soa_fog_at(fog_ptr, fog_w, fog_h, wx, wy);
+                uint8_t ef;
+                if (i < cached_ecnt) { wx = ent_wx[i]; wy = ent_wy[i]; ef = ent_fog[i]; }
+                else { soa_entity_position(i, e, view, fog_ptr, fog_w, fog_h, &wx, &wy); ef = soa_fog_at(fog_ptr, fog_w, fog_h, wx, wy); }
                 if (e->kind == 5 && ef >= 1u) {
                     soa_minimap_marker(fb, fb_w, fb_h, mx, my, cam_tx, cam_ty, win_w, win_h, wx, wy, 0xFFE0u, false);
                 } else if ((e->kind == 2 || e->kind == 3) && ef == 2u) {
@@ -1800,7 +1893,7 @@ void soa_lvl_render_world_ex(
         int32_t hsx = soa_clamp_i64((int64_t)hero_x - hcx - cam_x, INT32_MIN, INT32_MAX);
         int32_t hsy = soa_clamp_i64((int64_t)hero_y - hcy - cam_y, INT32_MIN, INT32_MAX);
         uint16_t hero_tint = (st->player_tint != 0 && st->player_tint != 0xFFFFu)
-            ? st->player_tint : soa_compute_world_light(hero_x, hero_y, st, lh, lights, light_cnt);
+            ? st->player_tint : soa_world_light_cached(hero_x, hero_y, st, lh, lights, light_cnt);
 
         if (hsx >= INT16_MIN && hsx <= INT16_MAX && hsy >= INT16_MIN && hsy <= INT16_MAX) {
             int16_t min_y, max_y;
@@ -1823,6 +1916,14 @@ void soa_lvl_render_world_ex(
         }
     }
 
+    static int32_t ent_wx[256], ent_wy[256];
+    static uint8_t ent_fog[256];
+    uint32_t cached_ecnt = entities ? (entity_count < 256u ? entity_count : 256u) : 0u;
+    for (uint32_t i = 0; i < cached_ecnt; ++i) {
+        soa_entity_position(i, &entities[i], view, fog_ptr, fog_w, fog_h, &ent_wx[i], &ent_wy[i]);
+        ent_fog[i] = soa_fog_at(fog_ptr, fog_w, fog_h, ent_wx[i], ent_wy[i]);
+    }
+
     /* Other visible entities */
     if (entities) {
         for (uint32_t i = 0; i < entity_count && item_count < max_items; ++i) {
@@ -1832,8 +1933,9 @@ void soa_lvl_render_world_ex(
             if (ent_aid == SOA_INVALID_ASSET_ID && e->kind == 6) ent_aid = g_asset_cache.small_sack;
             if (ent_aid == SOA_INVALID_ASSET_ID) continue;
             int32_t wx, wy;
-            soa_entity_position((uint32_t)i, e, view, fog_ptr, fog_w, fog_h, &wx, &wy);
-            uint8_t efog = soa_fog_at(fog_ptr, fog_w, fog_h, wx, wy);
+            uint8_t efog;
+            if (i < cached_ecnt) { wx = ent_wx[i]; wy = ent_wy[i]; efog = ent_fog[i]; }
+            else { soa_entity_position(i, e, view, fog_ptr, fog_w, fog_h, &wx, &wy); efog = soa_fog_at(fog_ptr, fog_w, fog_h, wx, wy); }
             if (!soa_entity_visible_in_fog(e, efog)) continue;
             int32_t sx = soa_clamp_i64((int64_t)wx - cam_x, INT32_MIN, INT32_MAX);
             int32_t sy = soa_clamp_i64((int64_t)wy - cam_y, INT32_MIN, INT32_MAX);
@@ -1858,7 +1960,7 @@ void soa_lvl_render_world_ex(
             }
             uint16_t base_tint = (e->kind == 7) ? 0xFFFFu :
                 ((e->tint_rgb565 == 0 || e->tint_rgb565 == 0xFFFFu)
-                 ? soa_compute_world_light(wx, wy, st, lh, lights, light_cnt)
+                 ? soa_world_light_cached(wx, wy, st, lh, lights, light_cnt)
                  : e->tint_rgb565);
             const uint32_t *equip_ptr = soa_pox_uses_comp_equip(ph) ? comp_equip : NULL;
             int16_t min_y, max_y;
@@ -2023,7 +2125,7 @@ void soa_lvl_render_world_ex(
         }
     }
     soa_lvl_dispatch_bands(&job);
-    soa_draw_view_overlays(view, st, pak, entities, entity_count, lvl_data, lvl_sz, lh, triggers,
+    soa_draw_view_overlays(view, st, pak, entities, entity_count, ent_wx, ent_wy, ent_fog, cached_ecnt, lvl_data, lvl_sz, lh, triggers,
         hero_x, hero_y, cam_x, cam_y, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
     return;
 

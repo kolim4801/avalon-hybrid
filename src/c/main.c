@@ -215,6 +215,13 @@ static void sync_display_changes(SoaUiState *ui, SoaSdlPlatform *sdl,
     (void)soa_display_cfg_save(save_dir, disp);
 }
 
+static uint64_t soa_mono_ns(void)
+{
+    struct timespec ts = {0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
 static float clamp_camera(float value, int32_t limit)
 {
     if (limit < 0 || value < 0.0f) return 0.0f;
@@ -330,6 +337,32 @@ static bool play_intro_wmv(const char *path, SoaSdlPlatform *sdl, SoaKmsPlaneSta
     return quit;
 }
 
+static void draw_perf_hud(uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t border_w,
+                          int32_t thread_cnt, const SoaAudioDma *dma, bool headless,
+                          bool kms_active, bool gles_active, double fps, double low1_ms,
+                          double cpu_render_ema_us, double present_ema_us)
+{
+    const char *backend = kms_active ? "KMS" : (headless ? "HEAD" : (gles_active ? "GLES2" : "SDL"));
+    char l1[96], l2[96];
+    (void)snprintf(l1, sizeof(l1), "%.1f FPS  1%%L %.1fms  CPU %.2f  GL %.2f", fps, low1_ms, cpu_render_ema_us / 1000.0, present_ema_us / 1000.0);
+    if (dma && dma->hw_available) {
+        uint32_t aud_fill, aud_buf, aud_per, aud_pers, aud_xr;
+        soa_alsa_dma_get_stats(dma, &aud_fill, &aud_buf, &aud_per, &aud_pers, &aud_xr);
+        (void)snprintf(l2, sizeof(l2), "%s %dT  AUD %u/%u %ux%u xr:%u", backend, thread_cnt, aud_fill, aud_buf, aud_per, aud_pers, aud_xr);
+    } else if (atomic_load_explicit(&g_audio.miniaudio_active, memory_order_relaxed)) {
+        (void)snprintf(l2, sizeof(l2), "%s %dT  AUD miniaudio 512x3", backend, thread_cnt);
+    } else {
+        (void)snprintf(l2, sizeof(l2), "%s %dT  AUD %s", backend, thread_cnt, headless ? "headless" : "off");
+    }
+    int32_t ox = fb_w >= 500 ? border_w + 8 : 8, oy = 8;
+    size_t len1 = strlen(l1), len2 = strlen(l2);
+    int32_t box_w = (int32_t)(len1 > len2 ? len1 : len2) * 8 + 10;
+    if (box_w > fb_w - ox - 2) box_w = fb_w - ox - 2;
+    soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox, oy, box_w, 38, 0x1082u, 0x07E0u);
+    soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, ox + 5, oy + 3, l1, 0xFFE0u, 0x1082u);
+    soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, ox + 5, oy + 20, l2, 0xFFFFu, 0x1082u);
+}
+
 static void render_headless_frame(
     SoaSharedContext *ctx,
     const SoaPakMapping *pak,
@@ -347,7 +380,7 @@ static void render_headless_frame(
     size_t render_scratch_bytes,
     SoaKmsPlaneState *kms,
     SoaSdlPlatform *sdl,
-    SoaUiState *ui_opt)
+    SoaUiState *ui_opt, bool perf_overlay, int32_t thread_cnt, const SoaAudioDma *dma)
 {
     SoaCoreState st;
     soa_core_get_state(&st);
@@ -372,6 +405,7 @@ static void render_headless_frame(
             soa_ui_invalidate_border_cache();
         }
         soa_kms_commit_damage(kms, 0, 0, fb_w, fb_h);
+        if (perf_overlay) draw_perf_hud(fb_rgb565, fb_w, fb_h, border_w, thread_cnt, dma, true, kms->scanout_active, false, 0.0, 0.0, 0.0, 0.0);
         soa_sdl_present(sdl, fb_rgb565);
         return;
     }
@@ -400,6 +434,7 @@ static void render_headless_frame(
 
     soa_sdl_render_hud_overlay(fb_rgb565, fb_w, fb_h, lang, ruleset, paused, doctrine, atk, hit, cast, restr, banner);
     soa_kms_commit_damage(kms, 0, 0, fb_w, fb_h);
+    if (perf_overlay) draw_perf_hud(fb_rgb565, fb_w, fb_h, 0, thread_cnt, dma, true, kms->scanout_active, false, 0.0, 0.0, 0.0, 0.0);
     soa_sdl_present(sdl, fb_rgb565);
 }
 
@@ -409,6 +444,9 @@ int main(int argc, char **argv)
     uint8_t lang_arg = SOA_LANG_EN;
     uint32_t boot_flags = 0;
     bool headless = false;
+    bool perf_overlay = false;
+    const char *perf_env = getenv("SOA_PERF");
+    if (perf_env && perf_env[0] == '1') perf_overlay = true;
     bool use_kms = false;
     const char *dump_ppm = NULL;
     const char *intro_path = NULL;
@@ -446,6 +484,7 @@ int main(int argc, char **argv)
             if (strcmp(argv[++i], "blood") == 0) boot_flags |= (1u << SOA_BOOT_DIFFICULTY_SHIFT);
             else if (strcmp(argv[i], "doom") == 0) boot_flags |= (2u << SOA_BOOT_DIFFICULTY_SHIFT);
         } else if (strcmp(argv[i], "--headless") == 0) headless = true;
+        else if (strcmp(argv[i], "--perf") == 0) perf_overlay = true;
         else if (strcmp(argv[i], "--kms") == 0) use_kms = true;
         else if (strcmp(argv[i], "--dump-ppm") == 0 && i + 1 < argc) dump_ppm = argv[++i];
         else if (strcmp(argv[i], "--play-intro") == 0 && i + 1 < argc) intro_path = argv[++i];
@@ -669,7 +708,15 @@ int main(int argc, char **argv)
     if (use_gpu) {
         gpu_ok = soa_gpu_rle_init(&gpu, &pak, fb_w, fb_h, "build/shaders/pox_rle.vert.spv", "build/shaders/pox_rle.frag.spv");
     }
-    if ((!headless && !dump_ppm) || getenv("SOA_RENDER_THREADS") != NULL) {
+    const char *thread_env = getenv("SOA_RENDER_THREADS");
+    char *thread_end = NULL;
+    long thread_n = thread_env && thread_env[0] ? strtol(thread_env, &thread_end, 10) : 0;
+    if (!thread_end || thread_end == thread_env || *thread_end != '\0' || thread_n <= 0)
+        thread_n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (thread_n < 1) thread_n = 1;
+    if (thread_n > 4) thread_n = 4;
+    int32_t thread_cnt = (int32_t)thread_n;
+    if ((!headless && !dump_ppm) || thread_env != NULL) {
         soa_lvl_render_pool_init(0);
     }
 
@@ -685,7 +732,7 @@ int main(int argc, char **argv)
     if (intro_quit) {
         /* The window was closed during the intro. */
     } else if (max_frames == 1 && !kms.scanout_active) {
-        render_headless_frame(&ctx, &pak, &gpu, gpu_ok, fb_rgb565, fb_w, fb_h, sword_id, bow_id, shield_id, armor_id, ent_buf, render_scratch, render_scratch_bytes, &kms, &sdl, &ui);
+        render_headless_frame(&ctx, &pak, &gpu, gpu_ok, fb_rgb565, fb_w, fb_h, sword_id, bow_id, shield_id, armor_id, ent_buf, render_scratch, render_scratch_bytes, &kms, &sdl, &ui, perf_overlay, thread_cnt, &dma);
         if (dump_ppm != NULL) {
             if (!soa_write_rgb565_ppm(dump_ppm, fb_rgb565, fb_w, fb_h)) ret = 1;
         }
@@ -701,7 +748,7 @@ int main(int argc, char **argv)
                 ctx.audio_count = 0;
             }
             soa_audio_tick(&g_audio, &pak, 4096u);
-            render_headless_frame(&ctx, &pak, &gpu, gpu_ok, fb_rgb565, fb_w, fb_h, sword_id, bow_id, shield_id, armor_id, ent_buf, render_scratch, render_scratch_bytes, &kms, &sdl, &ui);
+            render_headless_frame(&ctx, &pak, &gpu, gpu_ok, fb_rgb565, fb_w, fb_h, sword_id, bow_id, shield_id, armor_id, ent_buf, render_scratch, render_scratch_bytes, &kms, &sdl, &ui, perf_overlay, thread_cnt, &dma);
             frames_done++;
         }
         if (dump_ppm != NULL) {
@@ -757,6 +804,11 @@ int main(int argc, char **argv)
         bool prev_cursor_outside_world = true;
         bool prev_cursor_over_hud = false;
         bool prev_idle = false;
+        bool prev_perf_overlay = false;
+        uint32_t frame_us[128] = {0};
+        uint32_t frame_wr = 0, frame_cnt = 0;
+        double cpu_render_ema_us = 0.0, present_ema_us = 0.0;
+        uint64_t last_present_ns = 0;
         while (!quit && (max_frames < 0 || frames_done < (uint64_t)max_frames)) {
             if (kms.scanout_active && stdin_skip_requested()) break;
             int ring_x, ring_y;
@@ -794,6 +846,13 @@ int main(int argc, char **argv)
             uint32_t now_ms = SDL_GetTicks();
             float dt_s = (float)dt_ns / 1000000000.0f;
             soa_core_get_state(&st);
+            if (sdl.perf_toggle_edge) {
+                perf_overlay = !perf_overlay;
+                sdl.perf_toggle_edge = false;
+                soa_sdl_set_toast(&sdl, perf_overlay ? (st.lang ? "PERF HUD: AN" : "PERF HUD: ON") :
+                                  (st.lang ? "PERF HUD: AUS" : "PERF HUD: OFF"), 1400u);
+                sdl.needs_redraw = true;
+            }
             disp.lang_hint = st.lang;
             sdl.disp.lang_hint = st.lang;
             sync_display_changes(&ui, &sdl, &kms, &disp, &display_textures, save_dir, &fb_w, fb_h);
@@ -850,6 +909,11 @@ int main(int argc, char **argv)
             ui.nav_edges = sdl.ui_nav_edges;
             ui.typed_count = sdl.typed_count <= sizeof(ui.typed_chars) ? sdl.typed_count : (uint8_t)sizeof(ui.typed_chars);
             if (ui.typed_count) memcpy(ui.typed_chars, sdl.typed_chars, ui.typed_count);
+            if (st.screen_mode == SOA_SCREEN_IN_GAME && ui.active_panel == SOA_PANEL_NONE && !st.cnv_active && !st.paused) {
+                int8_t pre_dx = (ui.touch_stick_active && !ui.touch_scout_mode) ? ui.touch_stick_dx : sdl.move_dx;
+                int8_t pre_dy = (ui.touch_stick_active && !ui.touch_scout_mode) ? ui.touch_stick_dy : sdl.move_dy;
+                soa_core_move_dir(pre_dx, pre_dy);
+            }
             bool panel_consumed =
                 soa_ui_handle_input(&ui, ui_edges, click_l && !in_border, game_mx, game_my, &st, &want_quit);
             bool border_interacted = border_consumed &&
@@ -1218,7 +1282,10 @@ int main(int argc, char **argv)
             cam_fx += (target_x - cam_fx) * alpha_cam;
             cam_fy += (target_y - cam_fy) * alpha_cam;
             float cam_dx = target_x - cam_fx, cam_dy = target_y - cam_fy;
-            camera_settling = cam_dx > 0.25f || cam_dx < -0.25f || cam_dy > 0.25f || cam_dy < -0.25f;
+            bool gpu_world_fx_ok = sdl.gles_ctx != NULL && !kms.scanout_active;
+            float settle_eps = (gpu_world_fx_ok && (disp.visual_mode == SOA_VISUAL_LINEAR ||
+                                disp.visual_mode == SOA_VISUAL_CRT)) ? 0.05f : 0.25f;
+            camera_settling = fabsf(cam_dx) > settle_eps || fabsf(cam_dy) > settle_eps;
             if (!camera_settling) { cam_fx = target_x; cam_fy = target_y; }
             cam_fx = clamp_camera(cam_fx, (int32_t)st.map_width * 64 - cam_w);
             cam_fy = clamp_camera(cam_fy, (int32_t)st.map_height * 32 - cam_h);
@@ -1238,8 +1305,14 @@ int main(int argc, char **argv)
             bool shaking = shake_until_ms != 0u && (int32_t)(shake_until_ms - now_ms) > 0;
             int32_t shake_x = shaking ? ((now_ms / 16u) % 2u == 0u ? 1 : -1) : 0;
             int32_t shake_y = shaking ? ((now_ms / 24u) % 2u == 0u ? 1 : -1) : 0;
-            ui.cam_x = (int32_t)lroundf(clamp_camera(cam_fx + (float)shake_x, (int32_t)st.map_width * 64 - cam_w));
-            ui.cam_y = (int32_t)lroundf(clamp_camera(cam_fy + (float)shake_y, (int32_t)st.map_height * 32 - cam_h));
+            float cam_clamped_fx = clamp_camera(cam_fx + (float)shake_x, (int32_t)st.map_width * 64 - cam_w);
+            float cam_clamped_fy = clamp_camera(cam_fy + (float)shake_y, (int32_t)st.map_height * 32 - cam_h);
+            ui.cam_x = (int32_t)lroundf(cam_clamped_fx);
+            ui.cam_y = (int32_t)lroundf(cam_clamped_fy);
+            bool subpix_mode = gpu_world_fx_ok && (disp.visual_mode == SOA_VISUAL_LINEAR ||
+                disp.visual_mode == SOA_VISUAL_CRT) && st.screen_mode == SOA_SCREEN_IN_GAME &&
+                ui.active_panel == SOA_PANEL_NONE && !st.cnv_active && !st.paused && ui.hide_sw_cursor && !perf_overlay;
+            uint8_t fade_alpha = fading ? (uint8_t)(255u - fade_age * 255u / 160u) : 0u;
             view = (SoaRenderView){
                 .cam_x = ui.cam_x, .cam_y = ui.cam_y, .has_cam_override = true,
                 .interp_alpha = render_alpha,
@@ -1256,11 +1329,11 @@ int main(int argc, char **argv)
                 .click_world_x = ui.last_click_wx, .click_world_y = ui.last_click_wy,
                 .click_ms = ui.last_click_ms, .fx_items = fx_ring, .fx_count = 32u,
                 .flashes = flashes, .flash_count = 16u,
-                .fade_alpha = fading ? (uint8_t)(255u - fade_age * 255u / 160u) : 0u };
+                .fade_alpha = gpu_world_fx_ok ? 0u : fade_alpha };
             ui.render_view = &view;
             touch_ring = soa_touch_ring(&sdl.touch, &ring_x, &ring_y, &ring_progress);
             bool presented = false;
-            if (max_frames >= 0 || ui.ui_notice_ticks > 0 || effects_were_active ||
+            if (prev_perf_overlay != perf_overlay || max_frames >= 0 || ui.ui_notice_ticks > 0 || effects_were_active ||
                 ui_consumed || active || ticks != 0u || fx_active || fading || shaking ||
                 camera_settling || interpolating || touch_ring || click_ring ||
                 sdl.toast_text[0] != '\0' || ctx.hud_dirty_gen != last_hud_gen ||
@@ -1279,6 +1352,7 @@ int main(int argc, char **argv)
                 if (cursor_over_hud || prev_cursor_over_hud) soa_ui_invalidate_hud_cache();
 
                 bool borders_redrawn = false;
+                uint64_t t_ren0 = soa_mono_ns();
                 soa_ui_render_strided(&ui, &pak, &st, ent_buf, ecnt, render_scratch,
                                       render_scratch_bytes, fb_rgb565 + border_w, fb_w, game_w, fb_h);
                 if (ui.border_active) {
@@ -1287,16 +1361,65 @@ int main(int argc, char **argv)
                 } else {
                     soa_ui_invalidate_border_cache();
                 }
+                uint64_t t_ren1 = soa_mono_ns();
+                double cpu_us = (double)(t_ren1 - t_ren0) / 1000.0;
+                cpu_render_ema_us = frame_cnt == 0 ? cpu_us : cpu_render_ema_us * 0.85 + cpu_us * 0.15;
+                if (perf_overlay) {
+                    uint64_t sum = 0;
+                    uint32_t max1 = 0, max2 = 0;
+                    for (uint32_t i = 0; i < frame_cnt; ++i) {
+                        uint32_t v = frame_us[i];
+                        sum += v;
+                        if (v >= max1) { max2 = max1; max1 = v; }
+                        else if (v > max2) max2 = v;
+                    }
+                    double avg_us = frame_cnt ? (double)sum / (double)frame_cnt : 0.0;
+                    double fps = avg_us > 0.0 ? 1000000.0 / avg_us : 0.0;
+                    double low1_ms = (double)(frame_cnt > 1 ? max2 : max1) / 1000.0;
+                    draw_perf_hud(fb_rgb565, fb_w, fb_h, border_w, thread_cnt, &dma, sdl.headless,
+                                  kms.scanout_active, sdl.gles_ctx != NULL, fps, low1_ms,
+                                  cpu_render_ema_us, present_ema_us);
+                }
                 bool cursor_outside_world = !ui.hide_sw_cursor &&
                     (mx < border_w || cursor_right > border_w + world_w || my < 0 || cursor_bottom > world_h);
                 bool world_only = st.screen_mode == SOA_SCREEN_IN_GAME && ui.active_panel == SOA_PANEL_NONE &&
                     !st.cnv_active && !st.paused && !ui.hud_redrawn && !borders_redrawn &&
                     !ui.touch_bar_visible && !ui.ui_notice[0] && !cursor_outside_world && !prev_cursor_outside_world;
+                if (perf_overlay || prev_perf_overlay != perf_overlay) world_only = false;
                 SoaGlesRect dirty = {border_w, 0, world_w, world_h};
                 soa_kms_commit_damage(&kms, world_only ? dirty.x : 0, world_only ? dirty.y : 0,
                                       world_only ? dirty.w : fb_w, world_only ? dirty.h : fb_h);
+                SoaGlesWorldFx world_fx = {
+                    .world_x = border_w, .world_y = 0, .world_w = vp_w, .world_h = vp_h,
+                    .subpix_x = 0.0f, .subpix_y = 0.0f,
+                    .fade_alpha = gpu_world_fx_ok ? fade_alpha : 0u
+                };
+                if (subpix_mode) {
+                    float sx = cam_clamped_fx - (float)ui.cam_x;
+                    float sy = cam_clamped_fy - (float)ui.cam_y;
+                    if (sx < -0.5f) sx = -0.5f; else if (sx > 0.5f) sx = 0.5f;
+                    if (sy < -0.5f) sy = -0.5f; else if (sy > 0.5f) sy = 0.5f;
+                    world_fx.subpix_x = fabsf(sx) < 1e-4f ? 0.0f : sx;
+                    world_fx.subpix_y = fabsf(sy) < 1e-4f ? 0.0f : sy;
+                }
+                bool use_world_fx = gpu_world_fx_ok && (world_fx.fade_alpha > 0u ||
+                    world_fx.subpix_x != 0.0f || world_fx.subpix_y != 0.0f);
+                uint64_t t_pres0 = soa_mono_ns();
                 if (kms.scanout_active) soa_kms_present(&kms, fb_rgb565, fb_w, fb_h);
-                soa_sdl_present_dirty(&sdl, fb_rgb565, world_only ? &dirty : NULL);
+                (void)soa_sdl_present_ex(&sdl, fb_rgb565, world_only ? &dirty : NULL,
+                                         use_world_fx ? &world_fx : NULL);
+                uint64_t t_pres1 = soa_mono_ns();
+                double pres_us = (double)(t_pres1 - t_pres0) / 1000.0;
+                present_ema_us = frame_cnt == 0 ? pres_us : present_ema_us * 0.85 + pres_us * 0.15;
+                if (prev_idle) last_present_ns = 0u;
+                if (last_present_ns != 0u) {
+                    uint64_t delta_us = (t_pres1 - last_present_ns) / 1000u;
+                    frame_us[frame_wr] = delta_us > UINT32_MAX ? UINT32_MAX : (uint32_t)delta_us;
+                    frame_wr = (frame_wr + 1u) & 127u;
+                    if (frame_cnt < 128u) ++frame_cnt;
+                }
+                last_present_ns = t_pres1;
+                prev_perf_overlay = perf_overlay;
                 prev_cursor_outside_world = cursor_outside_world;
                 prev_cursor_over_hud = cursor_over_hud;
                 presented = true;

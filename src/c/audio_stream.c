@@ -221,7 +221,7 @@ static void *soa_alsa_thread_fn(void *arg) {
     unsigned zero_pumps = 0u;
     while (!atomic_load_explicit(&st->thread_stop, memory_order_acquire) &&
            !atomic_load_explicit(&st->alsa_failed, memory_order_acquire)) {
-        int wrc = soa_alsa_dma_wait(dma, 30);
+        int wrc = soa_alsa_dma_wait(dma, 15);
         if (wrc < 0) {
             fprintf(stderr, "[avalon] audio alsa-mmap-hw wait failed (%d); stopping worker\n", wrc);
             atomic_store_explicit(&st->alsa_failed, true, memory_order_release);
@@ -261,8 +261,8 @@ static void soa_start_miniaudio_locked(SoaAudioStream *st) {
     cfg.playback.format = ma_format_s16;
     cfg.playback.channels = 2;
     cfg.sampleRate = 48000;
-    cfg.periodSizeInFrames = 1024;
-    cfg.periods = 4;
+    cfg.periodSizeInFrames = 512;
+    cfg.periods = 3;
     cfg.dataCallback = soa_ma_callback;
     cfg.pUserData = st;
     if (ma_device_init(NULL, &cfg, &g_ma_dev) == MA_SUCCESS) {

@@ -14,6 +14,13 @@ typedef struct SoaGlesRect {
     int32_t h;
 } SoaGlesRect;
 
+typedef struct SoaGlesWorldFx {
+    int32_t world_x, world_y, world_w, world_h;
+    float subpix_x; /* [-0.5, +0.5], 0 in Sharp/Integer or when stopped */
+    float subpix_y; /* [-0.5, +0.5], 0 in Sharp/Integer or when stopped */
+    uint8_t fade_alpha; /* 0=normal, 1..255 darken */
+} SoaGlesWorldFx;
+
 typedef struct SoaGlesContext SoaGlesContext;
 
 SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
@@ -40,6 +47,11 @@ bool soa_gles_present_dirty(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int 
                             const SoaGlesRect *ring_rects, int ring_count,
                             const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
                             int toast_x, int toast_y, int toast_draw_w, bool toast_dirty);
+bool soa_gles_present_ex(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w, int fb_h,
+                         const SoaGlesRect *dirty_rect, const SoaGlesWorldFx *world_fx,
+                         const SoaGlesRect *ring_rects, int ring_count,
+                         const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
+                         int toast_x, int toast_y, int toast_draw_w, bool toast_dirty);
 
 #ifdef __cplusplus
 }

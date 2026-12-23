@@ -50,6 +50,7 @@ package body SoA.World is
    Door_Auto_Cd : array (0 .. 63) of U8 := (others => 0);
    Door_Triggers : array (0 .. 63) of U16 := (others => Invalid_Idx_U16);
    Last_Fog_Bytes : U64 := 0;
+   Fog_Gen : U32 := 0;
 
    type Saved_Container is record
       Map_Idx       : U32 := 0;
@@ -1129,6 +1130,7 @@ package body SoA.World is
       P : Entity_Record;
       Ok : Boolean;
    begin
+      Fog_Gen := Fog_Gen + 1;
       Rebuild_Blockers (Ctx, S);
       Get_Map_Masks (Ctx, S, Col_Addr, Col_Bytes, Los_Addr, Los_Bytes, Is_Mask16);
       Get_Entity (Player_Ent, P, Ok);
@@ -1888,7 +1890,7 @@ package body SoA.World is
             S.Has_Oathword := False;
             S.Active_Charm_Mask := 0;
             S.Player_Pox_Id := Resolve_Hero_Pox (Ctx);
-            Set_Status (S, "Siege of Avalon v1.0.7 Ready", "Belagerung von Avalon v1.0.7 Bereit");
+            Set_Status (S, "Siege of Avalon v1.0.8 Ready", "Belagerung von Avalon v1.0.8 Bereit");
 
             if Has_Cfg and then Cfg.Start_Map_Hash /= 0 and then Ctx.Pak_Base /= System.Null_Address and then Has_Pak_Cache then
                Find_Map_By_Hash32 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cfg.Start_Map_Hash, Start_M, Found_M);
@@ -1916,6 +1918,15 @@ package body SoA.World is
 
    Facing_X : constant array (0 .. 7) of I32 := (-1, 0, 1, 1, 1, 0, -1, -1);
    Facing_Y : constant array (0 .. 7) of I32 := (-1, -1, -1, 0, 1, 1, 1, 0);
+
+   function In_Forward_Cone (DX, DY, Aim_X, Aim_Y : Integer_64) return Boolean is
+      Dot : constant Integer_64 := DX * Aim_X + DY * Aim_Y;
+      D2 : constant Integer_64 := DX * DX + DY * DY;
+      Aim_Len2 : constant Integer_64 := Aim_X * Aim_X + Aim_Y * Aim_Y;
+   begin
+      return D2 <= 96 * 96 and then Dot > 0 and then Aim_Len2 > 0
+        and then Dot * Dot * 2 >= D2 * Aim_Len2;
+   end In_Forward_Cone;
 
    function Enemy_Target_Has_Los
      (S : Save_World_Record; Hero, Enemy : Entity_Record;
@@ -5137,8 +5148,9 @@ package body SoA.World is
       H, Best_H : Entity_Handle;
       Ok, Spawned : Boolean;
       Best_Slot : U16 := Invalid_Idx_U16;
-      Best_Score : I32 := I32'Last;
+      Best_Score : Integer_64 := Integer_64'Last;
       Best_Has_Los : Boolean := False;
+      Best_In_Cone : Boolean := False;
       Col_Addr, Los_Addr : System.Address;
       Col_Bytes, Los_Bytes : U64;
       Is_Mask16 : Boolean;
@@ -5170,24 +5182,27 @@ package body SoA.World is
                  and then Near (Hero.X_Px, Hero.Y_Px, E.X_Px, E.Y_Px, Search_Radius)
                then
                   declare
-                     DX : constant I32 := E.X_Px - Hero.X_Px;
-                     DY : constant I32 := E.Y_Px - Hero.Y_Px;
-                     Facing : constant Natural := Natural (Hero.Facing mod 8);
-                     In_Front : constant Boolean := DX * Facing_X (Facing) + DY * Facing_Y (Facing) > 0;
+                     DX : constant Integer_64 := Integer_64 (E.X_Px) - Integer_64 (Hero.X_Px);
+                     DY : constant Integer_64 := Integer_64 (E.Y_Px) - Integer_64 (Hero.Y_Px);
+                     Aim_X : constant Integer_64 := (if S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0
+                       then Integer_64 (S.Direct_Move_X) else Integer_64 (Facing_X (Natural (Hero.Facing mod 8))));
+                     Aim_Y : constant Integer_64 := (if S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0
+                       then Integer_64 (S.Direct_Move_Y) else Integer_64 (Facing_Y (Natural (Hero.Facing mod 8))));
+                     In_Front : constant Boolean := DX * Aim_X + DY * Aim_Y > 0;
                      Has_Los : constant Boolean :=
                        Enemy_Target_Has_Los (S, Hero, E, Los_Addr, Los_Bytes, Is_Mask16);
                      In_Reach : constant Boolean :=
                        Near (Hero.X_Px, Hero.Y_Px, E.X_Px, E.Y_Px, Radius);
-                     --  Rank by LOS, then immediate attack reach (for LOS targets), then facing, then squared distance.
-                     Score : constant I32 := DX * DX + DY * DY
-                       + (if not Has_Los then 4 * Score_Penalty
-                          elsif not In_Reach then 2 * Score_Penalty
-                          else 0)
-                       + (if In_Front then 0 else Score_Penalty);
+                     In_Cone : constant Boolean := Has_Los and then In_Forward_Cone (DX, DY, Aim_X, Aim_Y);
+                     Tier : constant Integer_64 :=
+                       (if not Has_Los then 4 elsif In_Cone then 0 elsif In_Reach then 1
+                        elsif In_Front then 2 else 3);
+                     Score : constant Integer_64 := Tier * 2 * Score_Penalty + DX * DX + DY * DY;
                   begin
                      if Score < Best_Score then
                         Best_Score := Score;
                         Best_Has_Los := Has_Los;
+                        Best_In_Cone := In_Cone;
                         Best_Slot := U16 (Slot);
                         Best_H := H;
                         Best_E := E;
@@ -5213,7 +5228,10 @@ package body SoA.World is
          S.Target_Chest_Slot := Invalid_Idx_U16;
          S.Target_Enemy_Slot := Best_Slot;
          S.Direct_Move_X := 0; S.Direct_Move_Y := 0;
-         if Near (Hero.X_Px, Hero.Y_Px, Best_E.X_Px, Best_E.Y_Px, Radius) and then Best_Has_Los then
+         if Best_Has_Los and then
+           (Near (Hero.X_Px, Hero.Y_Px, Best_E.X_Px, Best_E.Y_Px, Radius)
+            or else (not S.Gear.Using_Alt_Set and then Best_In_Cone))
+         then
             Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px;
             Hero.Sub_X := 0; Hero.Sub_Y := 0;
             S.Path_Len := 0; S.Path_Idx := 0;
@@ -5224,13 +5242,23 @@ package body SoA.World is
                   Enqueue_Audio (Ctx, Sfx_Arrow_Id, 190, Stereo_Pan (Hero.X_Px, Best_E.X_Px), 0);
                end if;
             else
-               Spawned := True;
-               Apply_Hit (S.Campaign.Ruleset, S.Combat, S.Rng_Seed, Hero, Best_E,
-                          8 + S.Combat.Attack_Bonus, 6, True, FDmg, TCC);
-               Push_Fx (S, Best_E.X_Px, Best_E.Y_Px, FDmg,
-                 Kind => (if TCC /= 0 or else FDmg >= 18 then 1 else 0));
-               Set_Entity (Best_H, Best_E, Ok);
-               Enqueue_Audio (Ctx, Sfx_Sword_Id, 200, 0, 0);
+               Spawned := False;
+               if not Near (Hero.X_Px, Hero.Y_Px, Best_E.X_Px, Best_E.Y_Px, Radius) then
+                  Step_Toward (Ctx, S, Hero, Best_E.X_Px, Best_E.Y_Px, 20, Allow_Nudge => True);
+               end if;
+               if Near (Hero.X_Px, Hero.Y_Px, Best_E.X_Px, Best_E.Y_Px, Radius)
+                 and then Enemy_Target_Has_Los (S, Hero, Best_E, Los_Addr, Los_Bytes, Is_Mask16)
+               then
+                  Spawned := True;
+                  Apply_Hit (S.Campaign.Ruleset, S.Combat, S.Rng_Seed, Hero, Best_E,
+                             8 + S.Combat.Attack_Bonus, 6, True, FDmg, TCC);
+                  Push_Fx (S, Best_E.X_Px, Best_E.Y_Px, FDmg,
+                    Kind => (if TCC /= 0 or else FDmg >= 18 then 1 else 0));
+                  Set_Entity (Best_H, Best_E, Ok);
+                  Enqueue_Audio (Ctx, Sfx_Sword_Id, 200, 0, 0);
+               else
+                  Plan_Path (Ctx, S, Hero, Best_E.X_Px, Best_E.Y_Px);
+               end if;
             end if;
             if Spawned then
                Hero.Recovery_Ticks := I32'Max (2, S.Combat.Attack_Recovery);
@@ -5426,7 +5454,11 @@ package body SoA.World is
       Best_D2  : Integer_64 := Integer_64'Last;
       Best_Cnv : U16 := Invalid_Idx_U16;
       Best_Name_Id : U32 := 0;
-      Trig     : Lvl_Trigger;
+      Trig, Best_Trig : Lvl_Trigger;
+      Best_Door : U16 := Invalid_Idx_U16;
+      Best_Door_D2 : Integer_64 := Integer_64'Last;
+      Best_Door_In_Cone, Best_Npc_In_Cone : Boolean := False;
+      Best_DCX, Best_DCY : I32 := 0;
    begin
       if Save_Ptr = System.Null_Address or else Last_Ctx_Addr = System.Null_Address or else not Has_Pak_Cache then
          return C_Bool'(False);
@@ -5436,38 +5468,65 @@ package body SoA.World is
       declare
          Ctx : SoA_Shared_Context with Address => Last_Ctx_Addr, Import => True;
          S   : Save_World_Record  with Address => Save_Ptr, Import => True;
+         Aim_X : constant Integer_64 := (if S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0
+           then Integer_64 (S.Direct_Move_X) else Integer_64 (Facing_X (Natural (P_Rec.Facing mod 8))));
+         Aim_Y : constant Integer_64 := (if S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0
+           then Integer_64 (S.Direct_Move_Y) else Integer_64 (Facing_Y (Natural (P_Rec.Facing mod 8))));
       begin
          for I in 0 .. 63 loop
             exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
-            declare
-               DCX, DCY : I32;
-            begin
-               Door_Center_Px (Trig, DCX, DCY);
-               if Trig.Kind = 2 and then Near (P_Rec.X_Px, P_Rec.Y_Px, DCX, DCY, 72) then
-                  if Trig.Req_Title_Id /= 0 and then not Has_Title_Bit (S, U32 (Trig.Req_Title_Id)) then
-                     Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
-                  else
-                     if Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Trig.Set_Title_Id)); end if;
-                     declare
-                        Door_Bit : constant U64 := Shift_Left (U64'(1), I);
-                     begin
-                        S.Door_Open_Mask := S.Door_Open_Mask xor Door_Bit;
-                        if (S.Door_Open_Mask and Door_Bit) = 0 then Door_Auto_Cd (I) := 50; end if;
-                     end;
-                     Refresh_Fog (Ctx, S);
-                     Enqueue_Audio (Ctx, Sfx_Door_Id, 200, Stereo_Pan (P_Rec.X_Px, DCX), 0);
-                     Set_Status (S, "Door toggled", "Tür umgeschaltet");
-                  end if;
-                  S.Target_Door_Idx := Invalid_Idx_U16;
-                  P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px;
-                  S.Path_Len := 0; S.Path_Idx := 0;
-                  Set_Entity (Player_Ent, P_Rec, Ok);
-                  Touch_Hud (S);
-                  return C_Bool'(True);
-               end if;
-            end;
+            if Trig.Kind = 2 then
+               declare
+                  DCX, DCY : I32;
+               begin
+                  Door_Center_Px (Trig, DCX, DCY);
+                  declare
+                     DX : constant Integer_64 := Integer_64 (DCX) - Integer_64 (P_Rec.X_Px);
+                     DY : constant Integer_64 := Integer_64 (DCY) - Integer_64 (P_Rec.Y_Px);
+                  begin
+                     if abs DX <= 96 and then abs DY <= 96 then
+                        declare
+                           D2 : constant Integer_64 := DX * DX + DY * DY;
+                           Cone : constant Boolean := In_Forward_Cone (DX, DY, Aim_X, Aim_Y);
+                        begin
+                           if (Cone or else D2 <= 72 * 72) and then
+                             (Best_Door = Invalid_Idx_U16 or else (Cone and then not Best_Door_In_Cone)
+                              or else (Cone = Best_Door_In_Cone and then D2 < Best_Door_D2))
+                           then
+                              Best_Door := U16 (I); Best_Trig := Trig;
+                              Best_DCX := DCX; Best_DCY := DCY;
+                              Best_Door_D2 := D2; Best_Door_In_Cone := Cone;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end;
+            end if;
          end loop;
-         if Parity_Api.Try_Interact_Nearby (Ctx, S, P_Rec) then
+         if not Best_Door_In_Cone and then Parity_Api.Try_Interact_Nearby (Ctx, S, P_Rec) then
+            return C_Bool'(True);
+         end if;
+         if Best_Door /= Invalid_Idx_U16 then
+            Step_Toward (Ctx, S, P_Rec, Best_DCX, Best_DCY, 0);
+            if Best_Trig.Req_Title_Id /= 0 and then not Has_Title_Bit (S, U32 (Best_Trig.Req_Title_Id)) then
+               Set_Status (S, "Locked: missing required title", "Verschlossen: benötigter Titel fehlt");
+            else
+               if Best_Trig.Set_Title_Id /= 0 then Grant_Title_Bit (S, U32 (Best_Trig.Set_Title_Id)); end if;
+               declare
+                  Door_Bit : constant U64 := Shift_Left (U64'(1), Natural (Best_Door));
+               begin
+                  S.Door_Open_Mask := S.Door_Open_Mask xor Door_Bit;
+                  if (S.Door_Open_Mask and Door_Bit) = 0 then Door_Auto_Cd (Natural (Best_Door)) := 50; end if;
+               end;
+               Refresh_Fog (Ctx, S);
+               Enqueue_Audio (Ctx, Sfx_Door_Id, 200, Stereo_Pan (P_Rec.X_Px, Best_DCX), 0);
+               Set_Status (S, "Door toggled", "Tür umgeschaltet");
+            end if;
+            S.Target_Door_Idx := Invalid_Idx_U16;
+            P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px;
+            S.Path_Len := 0; S.Path_Idx := 0;
+            Set_Entity (Player_Ent, P_Rec, Ok);
+            Touch_Hud (S);
             return C_Bool'(True);
          end if;
          for Slot in 0 .. Max_Entities - 1 loop
@@ -5482,10 +5541,19 @@ package body SoA.World is
                   begin
                      if abs DX <= 500 and then abs DY <= 500 then
                         D2 := DX * DX + DY * DY;
-                        if D2 < Best_D2 then
-                           Best_D2 := D2;
-                           Best_Name_Id := N_Rec.Name_Str_Id;
-                           Best_Cnv := N_Rec.Cnv_Id;
+                        if D2 <= 250_000 then
+                           declare
+                              Cone : constant Boolean := abs DX <= 96 and then abs DY <= 96
+                                and then In_Forward_Cone (DX, DY, Aim_X, Aim_Y);
+                           begin
+                              if (Cone and then not Best_Npc_In_Cone) or else
+                                (Cone = Best_Npc_In_Cone and then D2 < Best_D2) then
+                                 Best_Npc_In_Cone := Cone;
+                                 Best_D2 := D2;
+                                 Best_Name_Id := N_Rec.Name_Str_Id;
+                                 Best_Cnv := N_Rec.Cnv_Id;
+                              end if;
+                           end;
                         end if;
                      end if;
                   end;
@@ -6246,6 +6314,10 @@ package body SoA.World is
          end if;
       end;
    end C_Get_Status_Msg;
+
+   function C_Get_Fog_Gen return U32
+     with Export, Convention => C, External_Name => "soa_core_get_fog_gen";
+   function C_Get_Fog_Gen return U32 is (Fog_Gen);
 
    procedure C_Get_Fog_Grid (Out_Ptr : System.Address; Out_W : System.Address; Out_H : System.Address) is
    begin

@@ -922,6 +922,7 @@ static bool soa_display_key(SoaSdlPlatform *p, SDL_Keycode k) {
         soa_fullscreen(p);
         return true;
     }
+    if (k == SDLK_F8 || (k == SDLK_F9 && p->shift_held)) { p->perf_toggle_edge = true; p->needs_redraw = true; return true; }
     if (k == SDLK_F10) { p->display_panel_edge = true; p->needs_redraw = true; return true; }
     if (k == SDLK_n) { p->minimap_toggle_edge = true; p->needs_redraw = true; return true; }
     return false;
@@ -1285,6 +1286,7 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
                     soa_handle_sdl_event(p, &sample, &ignored_buttons, &ignored_edges, &ignored_press, NULL);
                 }
                 p->display_panel_edge = p->minimap_toggle_edge = false;
+                p->perf_toggle_edge = false;
                 p->lb_pending_nav = p->lb_chord_used = false;
                 p->lb_chord_qh_only = p->lb_suppressed_by_qh = false;
                 p->quick_heal_pad_edge = false;
@@ -1313,6 +1315,7 @@ bool soa_sdl_poll_wait(SoaSdlPlatform *p, int timeout_ms, SoaInputState *out_in,
     p->ui_nav_edges = 0u;
     p->typed_count = 0;
     p->minimap_toggle_edge = p->display_panel_edge = false;
+    p->perf_toggle_edge = false;
     out_in->buttons_mask = p->prev_buttons_mask;
     out_in->mouse_x = p->last_mouse_x;
     out_in->mouse_y = p->last_mouse_y;
@@ -1426,6 +1429,10 @@ bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565) {
 }
 
 bool soa_sdl_present_dirty(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaGlesRect *dirty_rect) {
+    return soa_sdl_present_ex(p, fb_rgb565, dirty_rect, NULL);
+}
+
+bool soa_sdl_present_ex(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaGlesRect *dirty_rect, const SoaGlesWorldFx *world_fx) {
     if (!p || !p->initialized) return false;
     if (p->headless) return true;
     if (!fb_rgb565) return false;
@@ -1462,8 +1469,8 @@ bool soa_sdl_present_dirty(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const S
                 tdirty = true;
             }
         }
-        if (!soa_gles_present_dirty((SoaGlesContext *)p->gles_ctx, fb_rgb565, p->width, p->height,
-                                    dirty_rect, ring_rects, ring_n, toast_vis ? g_toast_px : NULL,
+        if (!soa_gles_present_ex((SoaGlesContext *)p->gles_ctx, fb_rgb565, p->width, p->height,
+                                    dirty_rect, world_fx, ring_rects, ring_n, toast_vis ? g_toast_px : NULL,
                                     SOA_TOAST_W, SOA_TOAST_H, toast_x, 12, draw_width, tdirty)) {
             return false;
         }
@@ -1471,6 +1478,7 @@ bool soa_sdl_present_dirty(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const S
         p->needs_redraw = false;
         return true;
     }
+    (void)world_fx;
     if (!p->renderer) return false;
     if (!p->texture && !soa_sdl_apply_display(p, p->width, p->height)) return false;
     if (!p->toast_tex) (void)soa_prepare_toast_texture(p);

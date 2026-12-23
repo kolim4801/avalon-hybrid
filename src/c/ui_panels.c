@@ -1952,7 +1952,44 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 ui->last_click_wy = wy;
                 ui->last_click_ms = ui->now_ms;
                 if (!soa_core_interact_at(wx, wy)) {
-                    soa_core_move_to(wx, wy);
+                    bool interacted = false;
+                    if (ui->input_source == SOA_INPUT_SRC_TOUCH) {
+                        SoaEntitySnap ents[128];
+                        uint32_t ecnt = soa_core_get_entities(ents, 128u);
+                        const uint8_t *fog_ptr = NULL;
+                        uint16_t fog_w = 0, fog_h = 0;
+                        soa_core_get_fog_grid(&fog_ptr, &fog_w, &fog_h);
+                        bool tried[128] = {false};
+                        for (uint32_t attempt = 0; attempt < 8u; ++attempt) {
+                        int64_t best = 96 * 96 + 1;
+                        uint32_t best_i = 128u;
+                        for (uint32_t i = 0; i < ecnt && i < 128u; ++i) {
+                            const SoaEntitySnap *e = &ents[i];
+                            if (tried[i]) continue;
+                            if (!((e->kind == 3 && e->hp > 0) || e->kind == 2 || e->kind == 5 || e->kind == 6)) continue;
+                            uint8_t fog;
+                            if (e->x < 0 || e->y < 0) fog = 0u;
+                            else if (!fog_ptr || !fog_w || !fog_h) fog = 2u;
+                            else {
+                                int32_t sx = e->x / 32, sy = e->y / 16;
+                                fog = (sx >= 0 && sy >= 0 && sx < (int32_t)fog_w && sy < (int32_t)fog_h)
+                                    ? fog_ptr[(size_t)sy * (size_t)fog_w + (size_t)sx] : 0u;
+                            }
+                            if (fog < 1u || (e->kind == 3 && e->hp > 0 && fog < 2u)) continue;
+                            int64_t dx = (int64_t)e->x - wx, dy = (int64_t)e->y - wy;
+                            if (dx < -96 || dx > 96 || dy < -96 || dy > 96) continue;
+                            int64_t d2 = dx * dx + dy * dy;
+                            if (d2 < best) { best = d2; best_i = i; }
+                        }
+                        if (best_i == 128u) break;
+                        tried[best_i] = true;
+                        if (soa_core_interact_at(ents[best_i].x, ents[best_i].y)) {
+                            interacted = true;
+                            break;
+                        }
+                        }
+                    }
+                    if (!interacted) soa_core_move_to(wx, wy);
                 }
                 if (soa_core_is_container_open() != 0) soa_ui_set_panel(ui, SOA_PANEL_CONTAINER);
                 return true;

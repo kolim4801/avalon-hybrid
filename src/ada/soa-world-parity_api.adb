@@ -149,44 +149,75 @@ package body Parity_Api is
    function Try_Interact_Nearby
      (Ctx : in out SoA_Shared_Context; S : in out Save_World_Record; P_Rec : in out Entity_Record) return Boolean
    is
-      Ok    : Boolean;
-      N_Rec : Entity_Record;
-      H_Ent : Entity_Handle;
+      Ok : Boolean;
+      Tried : array (0 .. Max_Entities - 1) of Boolean := (others => False);
+      N_Rec, Best_Rec : Entity_Record;
+      H_Ent, Best_H : Entity_Handle;
+      Best_Slot : U16 := Invalid_Idx_U16;
+      Best_D2 : Integer_64 := Integer_64'Last;
+      Best_Cone : Boolean := False;
+      Aim_X : constant Integer_64 := (if S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0
+        then Integer_64 (S.Direct_Move_X) else Integer_64 (Facing_X (Natural (P_Rec.Facing mod 8))));
+      Aim_Y : constant Integer_64 := (if S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0
+        then Integer_64 (S.Direct_Move_Y) else Integer_64 (Facing_Y (Natural (P_Rec.Facing mod 8))));
    begin
-      for Slot in 0 .. Max_Entities - 1 loop
-         if Slot_Is_Valid (U16 (Slot)) then
-            H_Ent := Slot_Handle (U16 (Slot));
-            Get_Entity (H_Ent, N_Rec, Ok);
-            if Ok then
-               if N_Rec.Kind = Kind_Item and then Near (P_Rec.X_Px, P_Rec.Y_Px, N_Rec.X_Px, N_Rec.Y_Px, 72) then
-                  Collect_Loot (S, H_Ent, N_Rec, Ok);
-                  if Ok then
-                     Touch_Hud (S);
-                     return True;
-                  end if;
-               elsif N_Rec.Kind = Kind_Chest and then N_Rec.Active
-                 and then Near (P_Rec.X_Px, P_Rec.Y_Px, N_Rec.X_Px, N_Rec.Y_Px, 80)
-               then
-                  for CI in Containers'Range loop
-                     if Containers (CI).Used and then Containers (CI).Ent_Slot = U16 (Slot) then
-                        S.Active_Container := U8 (CI);
-                        Containers (CI).Opened := True;
-                        P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px;
-                        S.Path_Len := 0; S.Path_Idx := 0;
-                        P_Rec.Sub_X := 0; P_Rec.Sub_Y := 0; P_Rec.Action := 0;
-                        Set_Entity (Player_Ent, P_Rec, Ok);
-                        N_Rec.Frame_Idx := Containers (CI).Open_Frame;
-                        Set_Entity (H_Ent, N_Rec, Ok);
-                        Enqueue_Audio (Ctx, Sfx_Door_Id, 160, Stereo_Pan (P_Rec.X_Px, N_Rec.X_Px), 0);
-                        Set_Status (S, "Container opened", "Behälter geöffnet");
-                        Touch_Hud (S);
-                        return True;
+      loop
+         Best_Slot := Invalid_Idx_U16; Best_D2 := Integer_64'Last; Best_Cone := False;
+         for Slot in 0 .. Max_Entities - 1 loop
+            if not Tried (Slot) and then Slot_Is_Valid (U16 (Slot)) then
+               H_Ent := Slot_Handle (U16 (Slot));
+               Get_Entity (H_Ent, N_Rec, Ok);
+               if Ok and then (N_Rec.Kind = Kind_Item or else
+                 (N_Rec.Kind = Kind_Chest and then N_Rec.Active)) then
+                  declare
+                     DX : constant Integer_64 := Integer_64 (N_Rec.X_Px) - Integer_64 (P_Rec.X_Px);
+                     DY : constant Integer_64 := Integer_64 (N_Rec.Y_Px) - Integer_64 (P_Rec.Y_Px);
+                  begin
+                     if abs DX <= 96 and then abs DY <= 96 then
+                        declare
+                           D2 : constant Integer_64 := DX * DX + DY * DY;
+                           Cone : constant Boolean := In_Forward_Cone (DX, DY, Aim_X, Aim_Y);
+                           Radius : constant Integer_64 := (if N_Rec.Kind = Kind_Item then 72 else 80);
+                        begin
+                           if (Cone or else D2 <= Radius * Radius) and then
+                             (Best_Slot = Invalid_Idx_U16 or else (Cone and then not Best_Cone)
+                              or else (Cone = Best_Cone and then D2 < Best_D2)) then
+                              Best_Slot := U16 (Slot); Best_H := H_Ent; Best_Rec := N_Rec;
+                              Best_D2 := D2; Best_Cone := Cone;
+                           end if;
+                        end;
                      end if;
-                  end loop;
-                  Collect_Loot (S, H_Ent, N_Rec, Ok);
-                  if Ok then return True; end if;
+                  end;
                end if;
             end if;
+         end loop;
+         exit when Best_Slot = Invalid_Idx_U16;
+         Tried (Natural (Best_Slot)) := True;
+         if Best_Rec.Kind = Kind_Chest then
+            for CI in Containers'Range loop
+               if Containers (CI).Used and then Containers (CI).Ent_Slot = Best_Slot then
+                  Step_Toward (Ctx, S, P_Rec, Best_Rec.X_Px, Best_Rec.Y_Px, 0);
+                  S.Active_Container := U8 (CI);
+                  Containers (CI).Opened := True;
+                  P_Rec.Target_X := P_Rec.X_Px; P_Rec.Target_Y := P_Rec.Y_Px;
+                  S.Path_Len := 0; S.Path_Idx := 0;
+                  P_Rec.Sub_X := 0; P_Rec.Sub_Y := 0; P_Rec.Action := 0;
+                  Set_Entity (Player_Ent, P_Rec, Ok);
+                  Best_Rec.Frame_Idx := Containers (CI).Open_Frame;
+                  Set_Entity (Best_H, Best_Rec, Ok);
+                  Enqueue_Audio (Ctx, Sfx_Door_Id, 160, Stereo_Pan (P_Rec.X_Px, Best_Rec.X_Px), 0);
+                  Set_Status (S, "Container opened", "Behälter geöffnet");
+                  Touch_Hud (S);
+                  return True;
+               end if;
+            end loop;
+         end if;
+         Collect_Loot (S, Best_H, Best_Rec, Ok);
+         if Ok then
+            Step_Toward (Ctx, S, P_Rec, Best_Rec.X_Px, Best_Rec.Y_Px, 0);
+            Set_Entity (Player_Ent, P_Rec, Ok);
+            Touch_Hud (S);
+            return True;
          end if;
       end loop;
       return False;
