@@ -5,6 +5,7 @@
 #include "soa_abi.h"
 #include "soa_core_api.h"
 #include "pak_mmap.h"
+#include "platform_kms.h"
 #include "platform_sdl.h"
 #include "input_touch.h"
 #include "audio_stream.h"
@@ -2033,6 +2034,190 @@ static int check_v108_upgrades(const char *pak_path, const char *avalon_bin) {
     return 0;
 }
 
+static int check_v109_crossfade(const SoaPakMapping *pak) {
+    const uint32_t music = soa_pak_find_asset_by_name(pak, "artlib/resources/audio/theme/introtitle.mp3");
+    const uint32_t music2 = soa_pak_find_asset_by_name(pak, "artlib/resources/audio/theme/level1final.mp3");
+    CHECK(music != SOA_INVALID_ASSET_ID && music2 != SOA_INVALID_ASSET_ID && music != music2);
+
+    SoaAudioStream a;
+    int16_t pcm[256u * 2u];
+    CHECK(soa_audio_stream_init(&a, NULL, true));
+    CHECK(soa_audio_play_asset(&a, pak, music, 64u, 0, true));
+    CHECK(soa_audio_mix_frames(&a, pak, pcm, 256u) == 256u);
+    CHECK(soa_audio_play_asset(&a, pak, music2, 64u, 0, true));
+    SoaAudioVoice *outgoing = &a.voices[0], *incoming = &a.voices[1];
+    CHECK(outgoing->asset_id == music && incoming->asset_id == music2);
+    CHECK(outgoing->loop && incoming->loop && outgoing->is_music && incoming->is_music);
+    CHECK(outgoing->fading_out && outgoing->fade_step < 0 && outgoing->fade_q16 == 65536u);
+    CHECK(!incoming->fading_out && incoming->fade_step > 0 && incoming->fade_q16 == 0u);
+
+    /* Two Q16 units per output frame reach the midpoint after 64 blocks. */
+    for (unsigned block = 0u; block < 64u; ++block) {
+        CHECK(soa_audio_mix_frames(&a, pak, pcm, 256u) == 256u);
+        for (size_t i = 0u; i < sizeof(pcm) / sizeof(pcm[0]); ++i)
+            CHECK(abs((int)pcm[i]) <= 16500); /* Two centered voices at 64/255 gain. */
+    }
+    CHECK(outgoing->active && incoming->active && outgoing->fading_out && !incoming->fading_out);
+    CHECK(outgoing->fade_q16 == 32768u && incoming->fade_q16 == 32768u);
+
+    /* Hold the midpoint, then replay the same source frames at full fade gain. */
+    outgoing->fade_step = 0;
+    incoming->fade_step = 0;
+    const SoaAudioVoice saved_outgoing = *outgoing, saved_incoming = *incoming;
+    double rms[2] = {0.0, 0.0};
+    for (size_t pass = 0u; pass < 2u; ++pass) {
+        int peak = 0;
+        double energy = 0.0;
+        for (unsigned block = 0u; block < 8u; ++block) {
+            CHECK(soa_audio_mix_frames(&a, pak, pcm, 256u) == 256u);
+            for (size_t i = 0u; i < sizeof(pcm) / sizeof(pcm[0]); ++i) {
+                const int magnitude = abs((int)pcm[i]);
+                if (magnitude > peak) peak = magnitude;
+                energy += (double)magnitude * magnitude;
+            }
+        }
+        rms[pass] = sqrt(energy / (8u * 256u * 2u));
+        CHECK(peak > 0 && peak <= 16500 && isfinite(rms[pass]) && rms[pass] > 0.0);
+        *outgoing = saved_outgoing;
+        *incoming = saved_incoming;
+        outgoing->fade_q16 = 65536u;
+        incoming->fade_q16 = 65536u;
+    }
+    CHECK(rms[0] >= 0.67 * rms[1] && rms[0] <= 0.75 * rms[1]);
+    soa_audio_stream_shutdown(&a);
+    return 0;
+}
+
+static int check_v109_upgrades(const char *pak_path) {
+    SoaPakMapping pak = {0};
+    CHECK(soa_pak_open(&pak, pak_path));
+    uint8_t *slab = mmap(NULL, SOA_SLAB_BYTES, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(slab != MAP_FAILED);
+    uint8_t *queues = slab + SOA_STATIC_CAP + SOA_SAVE_CAP + SOA_LEVEL_CAP;
+    SoaSharedContext ctx = {
+        .pak_base = pak.base, .pak_size = pak.size,
+        .static_arena = slab, .static_cap = SOA_STATIC_CAP,
+        .save_slab = slab + SOA_STATIC_CAP, .save_cap = SOA_SAVE_CAP,
+        .level_arena = slab + SOA_STATIC_CAP + SOA_SAVE_CAP, .level_cap = SOA_LEVEL_CAP,
+        .world_draw_queue = (SoaDrawCmd *)queues, .world_draw_cap = 2048u,
+        .hud_draw_queue = (SoaDrawCmd *)(queues + 32768u), .hud_draw_cap = 512u,
+        .audio_queue = (SoaAudioCmd *)(queues + 40960u), .audio_cap = 128u,
+        .prefetch_map_asset_id = SOA_INVALID_ASSET_ID,
+    };
+    soa_init();
+    CHECK(soa_core_init(&ctx));
+    soa_core_start_new_game(1, 1, 0, SOA_LANG_EN);
+    CHECK(soa_core_trigger_campaign_action(1, 1));
+    const SoaInputState inp = {.tick_dt_ms = 40u};
+    soa_core_tick(&ctx, &inp);
+    SoaCoreState st;
+    SoaEntitySnap ents[256];
+    soa_core_get_state(&st);
+    const uint32_t ecnt = soa_core_get_entities(ents, 256u);
+    CHECK(st.lvl_asset_id != SOA_INVALID_ASSET_ID && ecnt > 0u && ecnt <= 256u);
+
+    /* The 400-pixel lateral delta exceeds this viewport's cache width. */
+    enum { W = 400, H = 300 };
+    static uint16_t fb_a[W * H], fb_b[W * H];
+    alignas(16) static uint8_t scratch[2048u * sizeof(SoaSortRenderItem) + 64u];
+    const int32_t base_x = st.player_x - W / 2, base_y = st.player_y - H / 2;
+    const int32_t offsets[][2] = {
+        {0, 0}, {0, 0}, {17, 0}, {8, 0}, {8, 13}, {8, 6}, {29, -5}, {429, 195}, {0, 0},
+    };
+    soa_lvl_render_pool_init(4u);
+    CHECK(unsetenv("SOA_NO_FLOOR_CACHE") == 0);
+    soa_lvl_invalidate_floor_cache();
+    for (size_t i = 0u; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        const int32_t cx = base_x + offsets[i][0], cy = base_y + offsets[i][1];
+        const SoaRenderView view = {.cam_x = cx, .cam_y = cy, .has_cam_override = true, .show_minimap = false};
+        g_tracked_allocs = 0u;
+        g_track_allocs = 1;
+        soa_lvl_render_world_ex(&pak, &st, ents, ecnt, 0, 0, 0, 0, scratch, sizeof(scratch), fb_a, W, H, W, H, &view);
+        g_track_allocs = 0;
+        CHECK(g_tracked_allocs == 0u);
+        CHECK(setenv("SOA_NO_FLOOR_CACHE", "1", 1) == 0);
+        soa_lvl_render_world_ex(&pak, &st, ents, ecnt, 0, 0, 0, 0, scratch, sizeof(scratch), fb_b, W, H, W, H, &view);
+        CHECK(unsetenv("SOA_NO_FLOOR_CACHE") == 0);
+        CHECK(memcmp(fb_a, fb_b, sizeof(fb_a)) == 0);
+    }
+
+    const SoaRenderView view = {.cam_x = base_x, .cam_y = base_y, .has_cam_override = true, .show_minimap = false};
+    for (unsigned uncached = 0u; uncached < 2u; ++uncached) {
+        if (uncached) CHECK(setenv("SOA_NO_FLOOR_CACHE", "1", 1) == 0);
+        soa_lvl_render_pool_init(1u);
+        soa_lvl_invalidate_floor_cache();
+        soa_lvl_render_world_ex(&pak, &st, ents, ecnt, 0, 0, 0, 0, scratch, sizeof(scratch), fb_a, W, H, W, H, &view);
+        soa_lvl_render_pool_init(4u);
+        soa_lvl_invalidate_floor_cache();
+        soa_lvl_render_world_ex(&pak, &st, ents, ecnt, 0, 0, 0, 0, scratch, sizeof(scratch), fb_b, W, H, W, H, &view);
+        CHECK(unsetenv("SOA_NO_FLOOR_CACHE") == 0);
+        CHECK(memcmp(fb_a, fb_b, sizeof(fb_a)) == 0);
+    }
+
+    uint32_t hero_aid = soa_pak_find_asset_by_name(&pak, "artlib/resources/players/player.pox");
+    for (uint32_t i = 0u; hero_aid == SOA_INVALID_ASSET_ID && i < ecnt; ++i) {
+        if (ents[i].kind == 1u) hero_aid = ents[i].asset_id;
+    }
+    CHECK(hero_aid != SOA_INVALID_ASSET_ID);
+    SoaResolvedLayered res;
+    CHECK(soa_pox_resolve_character_layered(&pak, hero_aid, st.player_frame, NULL, &res));
+    memset(fb_a, 0, sizeof(fb_a));
+    memset(fb_b, 0, sizeof(fb_b));
+    uint64_t drawn_a = 0u, drawn_b = 0u;
+    CHECK(soa_pox_blit_resolved_layered(&res, st.player_frame, W / 2, H / 2, 0xFFFFu, SOA_BLEND_OPAQUE,
+                                        fb_a, W, H, 0, 0, W, H, &drawn_a));
+    CHECK(soa_pox_blit_character_layered(&pak, hero_aid, st.player_frame, W / 2, H / 2, 0xFFFFu, SOA_BLEND_OPAQUE,
+                                         NULL, fb_b, W, H, 0, 0, W, H, &drawn_b));
+    CHECK(drawn_a == drawn_b && drawn_a > 0u);
+    CHECK(memcmp(fb_a, fb_b, sizeof(fb_a)) == 0);
+
+    SoaCoreState after_heal, moved;
+    CHECK(st.screen_mode == SOA_SCREEN_IN_GAME && st.hp > 0 && st.hp == st.max_hp);
+    CHECK(!soa_core_quick_heal());
+    soa_core_get_state(&after_heal);
+    CHECK(after_heal.hp == st.hp && after_heal.max_hp == st.max_hp && after_heal.mana == st.mana);
+    CHECK(after_heal.player_x == st.player_x && after_heal.player_y == st.player_y);
+    CHECK(after_heal.stun_ticks == st.stun_ticks && after_heal.buffered_action == st.buffered_action);
+    g_tracked_allocs = 0u;
+    g_track_allocs = 1;
+    soa_core_move_to(st.player_x + 120, st.player_y + 40);
+    for (unsigned i = 0u; i < 20u; ++i) soa_core_tick(&ctx, &inp);
+    g_track_allocs = 0;
+    CHECK(g_tracked_allocs == 0u);
+    soa_core_get_state(&moved);
+    CHECK(moved.screen_mode == SOA_SCREEN_IN_GAME && moved.hp > 0 && moved.lvl_asset_id == st.lvl_asset_id);
+    CHECK(moved.player_x != st.player_x || moved.player_y != st.player_y);
+
+    /* Reuse the Ada stun-buffer fixture on its Phase 2 test map. */
+    soa_core_load_map(1u);
+    CHECK(soa_core_run_phase3_selftest());
+    CHECK(check_v109_crossfade(&pak) == 0);
+
+    const uint32_t counts[] = {0u, 1u, 7u, 8u, 15u, 23u, 257u};
+    uint16_t rgb565[257] = {0x0000u, 0xFFFFu, 0xF800u, 0x07E0u, 0x001Fu, 0x1234u, 0xA5A5u};
+    uint32_t xrgb8888[258];
+    for (uint32_t i = 7u; i < 257u; ++i) rgb565[i] = (uint16_t)((i - 7u) * 263u);
+    for (size_t i = 0u; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+        const uint32_t count = counts[i];
+        for (uint32_t j = 0u; j < 258u; ++j) xrgb8888[j] = UINT32_MAX;
+        soa_kms_convert_rgb565_to_xrgb8888(rgb565, xrgb8888, count);
+        for (uint32_t j = 0u; j < count; ++j) {
+            const uint32_t p = rgb565[j], r = p >> 11, g = (p >> 5) & 63u, b = p & 31u;
+            const uint32_t expected = (((r << 3) | (r >> 2)) << 16) |
+                                      (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+            CHECK(xrgb8888[j] == expected);
+        }
+        for (uint32_t j = count; j < 258u; ++j) CHECK(xrgb8888[j] == UINT32_MAX);
+    }
+
+    soa_lvl_render_pool_shutdown();
+    soa_final();
+    CHECK(munmap(slab, SOA_SLAB_BYTES) == 0);
+    soa_pak_close(&pak);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *pak_path = argc > 1 ? argv[1] : "/srv/storage/tmp/avalon_base_1.pak";
     const char *avalon_bin = argc > 2 ? argv[2] : "build/release/avalon";
@@ -2084,6 +2269,7 @@ int main(int argc, char **argv) {
     CHECK(check_aspect_render_ex(pak_path, avalon_bin, "game", "16:9", true, "on", "P6\n1064 600\n255\n", 1064u * 600u, NULL) == 0);
     CHECK(check_paket_b_render_and_caches(pak_path) == 0);
     CHECK(check_v108_upgrades(pak_path, avalon_bin) == 0);
+    CHECK(check_v109_upgrades(pak_path) == 0);
     printf("PHASE6_SMOOTHNESS_OK\n");
     return 0;
 }

@@ -14,6 +14,18 @@
 #include <xf86drmMode.h>
 #include <drm_mode.h>
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define SOA_KMS_BIG_ENDIAN 1
+#else
+#define SOA_KMS_BIG_ENDIAN 0
+#endif
+
+#if !SOA_KMS_BIG_ENDIAN && (defined(__ARM_NEON) || defined(__aarch64__))
+#include <arm_neon.h>
+#elif !SOA_KMS_BIG_ENDIAN && defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 _Static_assert(sizeof(drmModeModeInfo) <= sizeof(((SoaKmsPlaneState *)0)->mode_blob),
                "mode_blob must hold a DRM mode");
 
@@ -140,6 +152,8 @@ static bool soa_kms_buffers(SoaKmsPlaneState *kms, int fd, const drmModeModeInfo
         if (map == MAP_FAILED) return false;
         kms->dumb_maps[i] = map;
         memset(map, 0, (size_t)c.size);
+        kms->last_cw[i] = 0;
+        kms->last_ch[i] = 0;
     }
     return true;
 }
@@ -270,8 +284,67 @@ static void soa_kms_flip_event(int fd, unsigned int sequence, unsigned int sec,
     *(bool *)data = true;
 }
 
+static bool soa_kms_wait_flip(SoaKmsPlaneState *kms) {
+    if (!kms->flip_pending) return true;
+    drmEventContext ev = { .version = DRM_EVENT_CONTEXT_VERSION, .page_flip_handler = soa_kms_flip_event };
+    while (!kms->flip_done) {
+        struct pollfd pfd = { .fd = kms->drm_fd, .events = POLLIN };
+        int rc = poll(&pfd, 1, -1);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc != 1 || pfd.revents != POLLIN || drmHandleEvent(kms->drm_fd, &ev) != 0) {
+            /* A queued flip may still complete; never reuse either buffer. */
+            kms->flip_uncertain = true;
+            kms->flip_pending = false;
+            return false;
+        }
+    }
+    kms->flip_pending = false;
+    return true;
+}
+
+void soa_kms_convert_rgb565_to_xrgb8888(const uint16_t *src, uint32_t *dst, uint32_t count) {
+    uint32_t x = 0;
+#if !SOA_KMS_BIG_ENDIAN && (defined(__ARM_NEON) || defined(__aarch64__))
+    for (; x < (count & ~UINT32_C(7)); x += 8) {
+        uint16x8_t p = vld1q_u16(src + x);
+        uint16x8_t r = vshrq_n_u16(p, 11);
+        uint16x8_t g = vandq_u16(vshrq_n_u16(p, 5), vdupq_n_u16(63));
+        uint16x8_t b = vandq_u16(p, vdupq_n_u16(31));
+        r = vorrq_u16(vshlq_n_u16(r, 3), vshrq_n_u16(r, 2));
+        g = vorrq_u16(vshlq_n_u16(g, 2), vshrq_n_u16(g, 4));
+        b = vorrq_u16(vshlq_n_u16(b, 3), vshrq_n_u16(b, 2));
+        uint16x8_t gb = vorrq_u16(vshlq_n_u16(g, 8), b);
+        uint32x4_t lo = vorrq_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(r)), 16),
+                                 vmovl_u16(vget_low_u16(gb)));
+        uint32x4_t hi = vorrq_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(r)), 16),
+                                 vmovl_u16(vget_high_u16(gb)));
+        vst1q_u32(dst + x, lo);
+        vst1q_u32(dst + x + 4, hi);
+    }
+#elif !SOA_KMS_BIG_ENDIAN && defined(__SSE2__)
+    for (; x < (count & ~UINT32_C(7)); x += 8) {
+        __m128i p = _mm_loadu_si128((const __m128i_u *)(src + x));
+        __m128i r = _mm_srli_epi16(p, 11);
+        __m128i g = _mm_and_si128(_mm_srli_epi16(p, 5), _mm_set1_epi16(63));
+        __m128i b = _mm_and_si128(p, _mm_set1_epi16(31));
+        r = _mm_or_si128(_mm_slli_epi16(r, 3), _mm_srli_epi16(r, 2));
+        g = _mm_or_si128(_mm_slli_epi16(g, 2), _mm_srli_epi16(g, 4));
+        b = _mm_or_si128(_mm_slli_epi16(b, 3), _mm_srli_epi16(b, 2));
+        __m128i gb = _mm_or_si128(_mm_slli_epi16(g, 8), b);
+        _mm_storeu_si128((__m128i_u *)(dst + x), _mm_unpacklo_epi16(gb, r));
+        _mm_storeu_si128((__m128i_u *)(dst + x + 4), _mm_unpackhi_epi16(gb, r));
+    }
+#endif
+    for (; x < count; ++x) {
+        uint32_t p = src[x], r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+        dst[x] = (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+    }
+}
+
 bool soa_kms_present(SoaKmsPlaneState *kms, const uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h) {
-    if (!kms || !kms->scanout_active || kms->flip_uncertain || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) return false;
+    if (!kms || !kms->scanout_active || kms->flip_uncertain) return false;
+    if (!soa_kms_wait_flip(kms)) return false;
+    if (!fb_rgb565 || fb_w <= 0 || fb_h <= 0) return false;
     unsigned int back = 1U - kms->front_idx;
     if (!kms->dumb_maps[back]) return false;
     uint32_t width = (uint32_t)fb_w, height = (uint32_t)fb_h;
@@ -279,34 +352,26 @@ bool soa_kms_present(SoaKmsPlaneState *kms, const uint16_t *fb_rgb565, int32_t f
     uint32_t ch = height < kms->mode_h ? height : kms->mode_h;
     uint32_t ox = (kms->mode_w - cw) / 2, oy = (kms->mode_h - ch) / 2;
     uint32_t sx = (width - cw) / 2, sy = (height - ch) / 2;
-    memset(kms->dumb_maps[back], 0, (size_t)kms->dumb_sizes[back]);
+    if (cw != kms->last_cw[back] || ch != kms->last_ch[back]) {
+        memset(kms->dumb_maps[back], 0, (size_t)kms->dumb_sizes[back]);
+        kms->last_cw[back] = cw;
+        kms->last_ch[back] = ch;
+    }
     for (uint32_t y = 0; y < ch; ++y) {
         uint32_t *dst = (uint32_t *)((uint8_t *)kms->dumb_maps[back] + (size_t)(oy + y) * kms->dumb_pitches[back]);
         const uint16_t *src = fb_rgb565 + (size_t)(sy + y) * width + sx;
-        for (uint32_t x = 0; x < cw; ++x) {
-            uint32_t p = src[x], r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
-            dst[ox + x] = (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
-        }
+        soa_kms_convert_rgb565_to_xrgb8888(src, dst + ox, cw);
     }
     (void)drmModeDirtyFB(kms->drm_fd, kms->fb_ids[back], NULL, 0);
     kms->flip_done = false;
     if (drmModePageFlip(kms->drm_fd, kms->crtc_id, kms->fb_ids[back], DRM_MODE_PAGE_FLIP_EVENT, &kms->flip_done) == 0) {
-        drmEventContext ev = { .version = DRM_EVENT_CONTEXT_VERSION, .page_flip_handler = soa_kms_flip_event };
-        while (!kms->flip_done) {
-            struct pollfd pfd = { .fd = kms->drm_fd, .events = POLLIN };
-            int rc = poll(&pfd, 1, -1);
-            if (rc < 0 && errno == EINTR) continue;
-            if (rc <= 0 || !(pfd.revents & POLLIN) || drmHandleEvent(kms->drm_fd, &ev) != 0) {
-                /* A queued flip may still complete; never reuse either buffer. */
-                kms->flip_uncertain = true;
-                return false;
-            }
-        }
-    } else {
-        drmModeModeInfo mode;
-        memcpy(&mode, kms->mode_blob, sizeof(mode));
-        if (drmModeSetCrtc(kms->drm_fd, kms->crtc_id, kms->fb_ids[back], 0, 0, &kms->conn_id, 1, &mode) != 0) return false;
+        kms->flip_pending = true;
+        soa_kms_front(kms, back);
+        return true;
     }
+    drmModeModeInfo mode;
+    memcpy(&mode, kms->mode_blob, sizeof(mode));
+    if (drmModeSetCrtc(kms->drm_fd, kms->crtc_id, kms->fb_ids[back], 0, 0, &kms->conn_id, 1, &mode) != 0) return false;
     soa_kms_front(kms, back);
     return true;
 }
@@ -314,6 +379,7 @@ bool soa_kms_present(SoaKmsPlaneState *kms, const uint16_t *fb_rgb565, int32_t f
 void soa_kms_shutdown(SoaKmsPlaneState *kms) {
     if (!kms) return;
     if (kms->scanout_active) {
+        if (kms->flip_pending && !kms->flip_uncertain) (void)soa_kms_wait_flip(kms);
         soa_kms_free_saved(kms->drm_fd, kms->saved_crtc, true);
         soa_kms_free_buffers(kms, kms->drm_fd);
     }

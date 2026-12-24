@@ -11,6 +11,38 @@
 #ifndef GL_UNPACK_ROW_LENGTH
 #define GL_UNPACK_ROW_LENGTH 0x0CF2
 #endif
+#ifndef GL_PIXEL_UNPACK_BUFFER
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#endif
+#ifndef GL_STREAM_DRAW
+#define GL_STREAM_DRAW 0x88E0
+#endif
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_INVALIDATE_BUFFER_BIT
+#define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
+#endif
+#ifndef GL_MAP_INVALIDATE_RANGE_BIT
+#define GL_MAP_INVALIDATE_RANGE_BIT 0x0004
+#endif
+#ifndef GL_SYNC_GPU_COMMANDS_COMPLETE
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#endif
+#ifndef GL_SYNC_FLUSH_COMMANDS_BIT
+#define GL_SYNC_FLUSH_COMMANDS_BIT 0x00000001
+#endif
+#ifndef GL_TIMEOUT_IGNORED
+#define GL_TIMEOUT_IGNORED 0xFFFFFFFFFFFFFFFFull
+#endif
+#ifndef GL_ALREADY_SIGNALED
+#define GL_ALREADY_SIGNALED 0x911A
+#define GL_TIMEOUT_EXPIRED 0x911B
+#define GL_CONDITION_SATISFIED 0x911C
+#define GL_WAIT_FAILED 0x911D
+#endif
+
+typedef struct __GLsync *SoaGlSync;
 
 typedef struct SoaGlProcs {
     void (GL_APIENTRY *glActiveTexture)(GLenum texture);
@@ -34,6 +66,12 @@ typedef struct SoaGlProcs {
     void (GL_APIENTRY *glEnable)(GLenum cap);
     void (GL_APIENTRY *glEnableVertexAttribArray)(GLuint index);
     void (GL_APIENTRY *glFinish)(void);
+    void (GL_APIENTRY *glFlush)(void);
+    SoaGlSync (GL_APIENTRY *glFenceSync)(GLenum condition, GLbitfield flags);
+    GLenum (GL_APIENTRY *glClientWaitSync)(SoaGlSync sync, GLbitfield flags, uint64_t timeout);
+    void (GL_APIENTRY *glDeleteSync)(SoaGlSync sync);
+    void *(GL_APIENTRY *glMapBufferRange)(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access);
+    GLboolean (GL_APIENTRY *glUnmapBuffer)(GLenum target);
     void (GL_APIENTRY *glGenBuffers)(GLsizei n, GLuint *buffers);
     void (GL_APIENTRY *glGenTextures)(GLsizei n, GLuint *textures);
     GLenum (GL_APIENTRY *glGetError)(void);
@@ -63,6 +101,14 @@ struct SoaGlesContext {
     GLuint vbo;
     GLuint tex[2];
     GLuint toast_tex;
+    GLuint perf_tex, cursor_tex;
+    int perf_tw, perf_th, cursor_tw, cursor_th;
+    SoaGlSync prev_sync;
+    bool has_fence;
+    GLuint pbo[2];
+    size_t pbo_bytes[2];
+    uint8_t pbo_idx;
+    bool has_pbo;
     GLint u_dst;
     GLint u_src;
     GLint u_tex;
@@ -143,10 +189,20 @@ static bool load_gl_procs(void) {
     LOAD_PROC(glVertexAttribPointer);
     LOAD_PROC(glViewport);
 
-    void *finish = SDL_GL_GetProcAddress("glFinish");
-    memcpy(&g_gl.glFinish, &finish, sizeof(g_gl.glFinish));
-
 #undef LOAD_PROC
+#define LOAD_OPTIONAL_PROC(name)                                 \
+    do {                                                         \
+        void *raw = SDL_GL_GetProcAddress(#name);                 \
+        memcpy(&g_gl.name, &raw, sizeof(g_gl.name));              \
+    } while (0)
+    LOAD_OPTIONAL_PROC(glFinish);
+    LOAD_OPTIONAL_PROC(glFlush);
+    LOAD_OPTIONAL_PROC(glFenceSync);
+    LOAD_OPTIONAL_PROC(glClientWaitSync);
+    LOAD_OPTIONAL_PROC(glDeleteSync);
+    LOAD_OPTIONAL_PROC(glMapBufferRange);
+    LOAD_OPTIONAL_PROC(glUnmapBuffer);
+#undef LOAD_OPTIONAL_PROC
     return true;
 }
 
@@ -195,6 +251,58 @@ static void apply_tex_params(bool linear) {
     g_gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
+static bool upload_fb_pbo(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w,
+                          int x, int y, int uw, int uh) {
+    if ((size_t)uw > (size_t)PTRDIFF_MAX / 2u / (size_t)uh) return false;
+    size_t upload_bytes = (size_t)uw * (size_t)uh * 2u;
+    if (upload_bytes == 0) return false;
+
+    uint8_t idx = ctx->pbo_idx;
+    GLuint pbo = ctx->pbo[idx];
+    if (!pbo) {
+        g_gl.glGenBuffers(1, &pbo);
+        ctx->pbo[idx] = pbo;
+    }
+
+    bool uploaded = false;
+    if (pbo) {
+        g_gl.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+        g_gl.glBufferData(GL_PIXEL_UNPACK_BUFFER, (GLsizeiptr)upload_bytes, NULL, GL_STREAM_DRAW);
+        void *mapped = NULL;
+        if (g_gl.glGetError() == GL_NO_ERROR) {
+            ctx->pbo_bytes[idx] = upload_bytes;
+            mapped = g_gl.glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, (GLsizeiptr)upload_bytes,
+                                          GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+        }
+        if (mapped) {
+            const uint16_t *pixels = fb_rgb565 + (size_t)y * (size_t)fb_w + (size_t)x;
+            if (x != 0 || uw != fb_w) {
+                size_t row_bytes = (size_t)uw * 2u;
+                for (int row = 0; row < uh; ++row) {
+                    memcpy((uint8_t *)mapped + (size_t)row * row_bytes,
+                           pixels + (size_t)row * (size_t)fb_w, row_bytes);
+                }
+            } else {
+                memcpy(mapped, pixels, upload_bytes);
+            }
+            uploaded = g_gl.glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) != GL_FALSE;
+            if (uploaded) {
+                g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+                g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, uw, uh,
+                                     GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+            }
+        }
+        g_gl.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+    if (uploaded && g_gl.glGetError() == GL_NO_ERROR) {
+        ctx->pbo_idx ^= 1u;
+        return true;
+    }
+    ctx->has_pbo = false;
+    while (g_gl.glGetError() != GL_NO_ERROR) {}
+    return false;
+}
+
 static bool upload_fb_slot(SoaGlesContext *ctx, uint8_t idx, const uint16_t *fb_rgb565,
                            int fb_w, int fb_h, const SoaGlesRect *dirty_rect) {
     GLuint cur_tex = ctx->tex[idx];
@@ -224,10 +332,18 @@ static bool upload_fb_slot(SoaGlesContext *ctx, uint8_t idx, const uint16_t *fb_
     g_gl.glBindTexture(GL_TEXTURE_2D, cur_tex);
     g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
     unsigned int slot_bit = 1u << idx;
-    if (recreate || (ctx->full_upload_mask & slot_bit) != 0u || !dirty_rect ||
+    bool full_upload = recreate || (ctx->full_upload_mask & slot_bit) != 0u || !dirty_rect ||
         dirty_rect->x < 0 || dirty_rect->y < 0 || dirty_rect->w <= 0 || dirty_rect->h <= 0 ||
         dirty_rect->x > fb_w || dirty_rect->y > fb_h ||
-        dirty_rect->w > fb_w - dirty_rect->x || dirty_rect->h > fb_h - dirty_rect->y ||
+        dirty_rect->w > fb_w - dirty_rect->x || dirty_rect->h > fb_h - dirty_rect->y;
+    if (!recreate && ctx->has_pbo &&
+        upload_fb_pbo(ctx, fb_rgb565, fb_w, full_upload ? 0 : dirty_rect->x,
+                      full_upload ? 0 : dirty_rect->y, full_upload ? fb_w : dirty_rect->w,
+                      full_upload ? fb_h : dirty_rect->h)) {
+        ctx->full_upload_mask &= (uint8_t)~slot_bit;
+        return true;
+    }
+    if (full_upload ||
         (!ctx->has_unpack_row_length && (size_t)dirty_rect->w >
          (sizeof(g_dirty_stage) / sizeof(g_dirty_stage[0])) / (size_t)dirty_rect->h)) {
         if (recreate) {
@@ -323,8 +439,13 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
     const char *ren = (const char *)g_gl.glGetString(GL_RENDERER);
     const char *ver = (const char *)g_gl.glGetString(GL_VERSION);
     const char *exts = (const char *)g_gl.glGetString(GL_EXTENSIONS);
-    if ((ver && (strstr(ver, "OpenGL ES 3.") ||
-                 (!strstr(ver, "OpenGL ES") && ver[0] >= '2'))) ||
+    bool is_gles3 = ver && strstr(ver, "OpenGL ES 3.") != NULL;
+    g_gles.has_fence = is_gles3 && g_gl.glFenceSync && g_gl.glClientWaitSync &&
+                      g_gl.glDeleteSync && g_gl.glFlush && g_gl.glFinish;
+    const char *nopbo = getenv("SOA_GL_NOPBO");
+    g_gles.has_pbo = is_gles3 && g_gl.glMapBufferRange && g_gl.glUnmapBuffer &&
+                    !(nopbo && nopbo[0] == '1');
+    if (is_gles3 || (ver && !strstr(ver, "OpenGL ES") && ver[0] >= '2') ||
         (exts && strstr(exts, "GL_EXT_unpack_subimage"))) {
         while (g_gl.glGetError() != GL_NO_ERROR) {}
         g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -426,9 +547,10 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
     g_gles.vsync = (vsync != 0);
     const char *nosync = getenv("SOA_GL_NOSYNC");
     g_gles.low_latency_sync = g_gles.vsync && !(nosync && nosync[0] == '1');
-    fprintf(stderr, "[avalon] renderer gles2-direct (%s; %s; hw=%d; vsync=%d; unpack_row=%d)\n",
+    fprintf(stderr, "[avalon] renderer gles2-direct (%s; %s; hw=%d; vsync=%d; unpack_row=%d; fence=%d; pbo=%d)\n",
             ren ? ren : "?", ver ? ver : "?", !is_sw ? 1 : 0, vsync,
-            g_gles.has_unpack_row_length ? 1 : 0);
+            g_gles.has_unpack_row_length ? 1 : 0, g_gles.has_fence ? 1 : 0,
+            g_gles.has_pbo ? 1 : 0);
 
     g_gles.initialized = true;
     return &g_gles;
@@ -447,9 +569,16 @@ void soa_gles_shutdown(SoaGlesContext *ctx) {
             if (ctx->toast_tex) {
                 g_gl.glDeleteTextures(1, &ctx->toast_tex);
             }
+            if (ctx->perf_tex) g_gl.glDeleteTextures(1, &ctx->perf_tex);
+            if (ctx->cursor_tex) g_gl.glDeleteTextures(1, &ctx->cursor_tex);
         }
-        if (ctx->vbo && g_gl.glDeleteBuffers) {
-            g_gl.glDeleteBuffers(1, &ctx->vbo);
+        if (g_gl.glDeleteBuffers) {
+            if (ctx->vbo) g_gl.glDeleteBuffers(1, &ctx->vbo);
+            if (ctx->pbo[0] || ctx->pbo[1]) g_gl.glDeleteBuffers(2, ctx->pbo);
+        }
+        if (ctx->prev_sync && g_gl.glDeleteSync) {
+            g_gl.glDeleteSync(ctx->prev_sync);
+            ctx->prev_sync = NULL;
         }
         if (ctx->prog && g_gl.glDeleteProgram) {
             g_gl.glDeleteProgram(ctx->prog);
@@ -595,6 +724,54 @@ void soa_gles_window_to_logical(SoaGlesContext *ctx, void *sdl_window,
     *out_ly = ly;
 }
 
+static void draw_rgba_overlay(SoaGlesContext *ctx, GLuint *tex, int *tw, int *th,
+                              const SoaGlesOverlay *ov) {
+    if (!ov || !ov->rgba || ov->tex_w <= 0 || ov->tex_h <= 0 ||
+        ov->draw_w <= 0 || ov->draw_h <= 0 || ctx->log_w <= 0 || ctx->log_h <= 0) {
+        return;
+    }
+
+    bool recreate = !*tex || ov->tex_w != *tw || ov->tex_h != *th;
+    if (!*tex) g_gl.glGenTextures(1, tex);
+    if (*tex) g_gl.glBindTexture(GL_TEXTURE_2D, *tex);
+    if (recreate || ov->dirty) {
+        g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (*tex && recreate) {
+            apply_tex_params(false);
+            g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ov->tex_w, ov->tex_h, 0,
+                              GL_RGBA, GL_UNSIGNED_BYTE, ov->rgba);
+        } else if (*tex) {
+            g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ov->tex_w, ov->tex_h,
+                                 GL_RGBA, GL_UNSIGNED_BYTE, ov->rgba);
+        }
+        GLenum err = g_gl.glGetError();
+        g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+        if (!*tex || err != GL_NO_ERROR) {
+            *tw = *th = 0;
+            while (g_gl.glGetError() != GL_NO_ERROR) {}
+            return;
+        }
+        *tw = ov->tex_w;
+        *th = ov->tex_h;
+    }
+
+    float dx = -1.0f + 2.0f * (float)ov->x / (float)ctx->log_w;
+    float dy = 1.0f - 2.0f * ((float)ov->y + (float)ov->draw_h) / (float)ctx->log_h;
+    float dw_ndc = 2.0f * (float)ov->draw_w / (float)ctx->log_w;
+    float dh_ndc = 2.0f * (float)ov->draw_h / (float)ctx->log_h;
+    float uw = (float)ov->draw_w / (float)ov->tex_w;
+    float uh = (float)ov->draw_h / (float)ov->tex_h;
+
+    g_gl.glEnable(GL_BLEND);
+    g_gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    g_gl.glUniform4f(ctx->u_crt, 0.0f, 0.0f, 0.0f, 0.0f);
+    g_gl.glUniform4f(ctx->u_fx, 0.0f, 0.0f, 1.0f, 0.0f);
+    g_gl.glUniform4f(ctx->u_dst, dx, dy, dw_ndc, dh_ndc);
+    g_gl.glUniform4f(ctx->u_src, 0.0f, 1.0f, uw, -uh);
+    g_gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    g_gl.glDisable(GL_BLEND);
+}
+
 bool soa_gles_present(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w, int fb_h,
                       const SoaGlesRect *ring_rects, int ring_count,
                       const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
@@ -617,8 +794,30 @@ bool soa_gles_present_ex(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_
                          const SoaGlesRect *ring_rects, int ring_count,
                          const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
                          int toast_x, int toast_y, int toast_draw_w, bool toast_dirty) {
+    return soa_gles_present_overlays(ctx, fb_rgb565, fb_w, fb_h, dirty_rect, world_fx,
+                                     ring_rects, ring_count, toast_rgba, toast_tex_w, toast_tex_h,
+                                     toast_x, toast_y, toast_draw_w, toast_dirty, NULL, NULL);
+}
+
+bool soa_gles_present_overlays(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_w, int fb_h,
+                               const SoaGlesRect *dirty_rect, const SoaGlesWorldFx *world_fx,
+                               const SoaGlesRect *ring_rects, int ring_count,
+                               const uint32_t *toast_rgba, int toast_tex_w, int toast_tex_h,
+                               int toast_x, int toast_y, int toast_draw_w, bool toast_dirty,
+                               const SoaGlesOverlay *perf_ov, const SoaGlesOverlay *cursor_ov) {
     if (!ctx || !ctx->initialized || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) {
         return false;
+    }
+    if (ctx->low_latency_sync && ctx->has_fence && ctx->prev_sync) {
+        GLenum rc = g_gl.glClientWaitSync(ctx->prev_sync, GL_SYNC_FLUSH_COMMANDS_BIT, 50000000ull);
+        if (rc == GL_TIMEOUT_EXPIRED)
+            rc = g_gl.glClientWaitSync(ctx->prev_sync, GL_SYNC_FLUSH_COMMANDS_BIT, 250000000ull);
+        if (rc != GL_ALREADY_SIGNALED && rc != GL_CONDITION_SATISFIED) {
+            if (g_gl.glFinish) g_gl.glFinish();
+            if (rc != GL_TIMEOUT_EXPIRED) ctx->has_fence = false;
+        }
+        g_gl.glDeleteSync(ctx->prev_sync);
+        ctx->prev_sync = NULL;
     }
 
     int dw = 0;
@@ -700,6 +899,8 @@ bool soa_gles_present_ex(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_
     g_gl.glUniform4f(ctx->u_src, 0.0f, 1.0f, 1.0f, -1.0f);
     g_gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     g_gl.glUniform4f(ctx->u_fx, 0.0f, 0.0f, 1.0f, 0.0f);
+
+    draw_rgba_overlay(ctx, &ctx->perf_tex, &ctx->perf_tw, &ctx->perf_th, perf_ov);
 
     if (ring_rects && ring_count > 0 && ctx->log_w > 0 && ctx->log_h > 0) {
         g_gl.glEnable(GL_SCISSOR_TEST);
@@ -789,7 +990,21 @@ bool soa_gles_present_ex(SoaGlesContext *ctx, const uint16_t *fb_rgb565, int fb_
         g_gl.glDisable(GL_BLEND);
     }
 
+    draw_rgba_overlay(ctx, &ctx->cursor_tex, &ctx->cursor_tw, &ctx->cursor_th, cursor_ov);
+
     SDL_GL_SwapWindow(ctx->win);
-    if (ctx->low_latency_sync && g_gl.glFinish) g_gl.glFinish();
+    if (ctx->low_latency_sync) {
+        if (ctx->has_fence) {
+            ctx->prev_sync = g_gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (ctx->prev_sync) {
+                g_gl.glFlush();
+            } else {
+                if (g_gl.glFinish) g_gl.glFinish();
+                ctx->has_fence = false;
+            }
+        } else if (g_gl.glFinish) {
+            g_gl.glFinish();
+        }
+    }
     return true;
 }

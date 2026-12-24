@@ -34,12 +34,15 @@ typedef struct SoaKmsPlaneState {
     void *dumb_maps[2];
     unsigned int front_idx;
     bool flip_done;
+    bool flip_pending;
     bool flip_uncertain;
+    uint32_t last_cw[2], last_ch[2];
 } SoaKmsPlaneState;
 
 bool soa_kms_init(SoaKmsPlaneState *kms, uint32_t w, uint32_t h);
 bool soa_kms_resize(SoaKmsPlaneState *kms, uint32_t w, uint32_t h);
 bool soa_kms_commit_damage(SoaKmsPlaneState *kms, int32_t x, int32_t y, int32_t w, int32_t h);
 bool soa_kms_enable_scanout(SoaKmsPlaneState *kms);
+void soa_kms_convert_rgb565_to_xrgb8888(const uint16_t *src, uint32_t *dst, uint32_t count);
 bool soa_kms_present(SoaKmsPlaneState *kms, const uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h);
 void soa_kms_shutdown(SoaKmsPlaneState *kms);

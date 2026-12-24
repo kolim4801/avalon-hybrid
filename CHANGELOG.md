@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.0.9] — 2026-12-24
+
+- Scrollable static floor cache (`SOA_NO_FLOOR_CACHE=1` opt-out) and lock-free 32 px work-stealing micro-strips.
+- Unconditional A* string-pulling, an O(log N) min-heap and O(1) hash workspace, and geometric `Pixel_Seg_Clear`.
+- `-O3` pre-resolved layered character blits and cached level ambient.
+- GLES3 pipelined `glFenceSync` and PBO ping-pong (`SOA_GL_NOPBO=1` opt-out); GPU overlays for the `--perf` HUD and software cursor.
+- Smooth wake-from-idle and damped sub-pixel critical hit-shake.
+- Blended analog stick stealth curve and expanded `In_Interact` / Quick Heal stun buffering.
+- Shift-based Q15 audio mixer and constant-power quarter-sine crossfade LUT.
+- SIMD RGB565→XRGB8888 pipelined DRM-KMS scanout.
+- **Verification:** `make release release-tools release-aarch64 release-tools-aarch64` · 0 warnings · 0 forbidden Ada symbols. `make test-all` · `PHASE1_GATE_OK`–`PHASE7_PARITY_OK`, including `check_v109_upgrades` · `avalon_maxrss=12,196 kB` · `idle_cpu=0.944 ms` vs `1.419 ms` in v1.0.8.
+- **Stripped binaries:** x86_64 `avalon` 479,296 B (SHA-256 `25f81a2122e85f5d4657fa458f7360f3eeb794191ad103b764b7f8654afdfb1f`) · `soa-pack` 166,624 B · `avalon-setup-gui` 43,840 B. aarch64 `avalon` 467,072 B (+24 B vs v1.0.8; SHA-256 `6631616603be7bd42b0d371d2b6fc407a8fdf95be22c34452d1fc9e9e38c722c`) · `soa-pack` 199,392 B · `avalon-setup-gui` 68,504 B.
+- **Khadas VIM1S benchmark:** Back-to-back, fresh cool-start session (`41.7°C → 43.0°C`) · `--frames 120` headless · median of 3 · `/proc/uptime` 10 ms precision.
+
+  | Mode | v1.0.8 | v1.0.9 | Change | Speedup |
+  | --- | ---: | ---: | ---: | ---: |
+  | 4:3 (683×486) 1T | 2,060 ms (58.25 FPS) | 1,760 ms (68.18 FPS) | −300 ms / −14.6% | 1.17× |
+  | 4:3 (683×486) 4T | 1,130 ms (106.19 FPS) | 980 ms (122.45 FPS) | −150 ms / −13.3% | 1.15× |
+  | 4:3 `--borders` 1T | 2,080 ms (57.69 FPS) | 1,770 ms (67.80 FPS) | −310 ms / −14.9% | 1.18× |
+  | 4:3 `--borders` 4T | 1,140 ms (105.26 FPS) | 980 ms (122.45 FPS) | −160 ms / −14.0% | 1.16× |
+  | 16:9 (947×486) 1T | 2,520 ms (47.62 FPS) | 2,120 ms (56.60 FPS) | −400 ms / −15.9% | 1.19× |
+  | 16:9 (947×486) 4T | 1,280 ms (93.75 FPS) | 1,070 ms (112.15 FPS) | −210 ms / −16.4% | 1.20× |
+
+  `SOA_HEADLESS_NOSLEEP=1` (4T): 4:3 `1,130 → 980 ms` (122.45 FPS) · 4:3 `--borders` `1,150 → 980 ms` (122.45 FPS) · 16:9 `1,280 → 1,080 ms` (111.11 FPS).
+
+  Live hardware smoke: `gles2-direct (Mali-G31 (Panfrost); OpenGL ES 3.1 Mesa 25.0.7-2+deb13u1; hw=1; vsync=1; unpack_row=1; fence=1; pbo=1)` · `alsa-mmap-hw (dev=default; rate=48000; period=512; periods=3; buf=1536)` · `state: RUNNING` · zero xruns · `/mnt/games ext4 (ro,noatime)` · `PS_AFTER=NONE`. MSI Claw was offline during the v1.0.9 rollout and remains verified on v1.0.6 pending its next wakeup.
+
 ## v1.0.7 — 2026-12-23
 
 - **Auto-door walk-in & wall-slide / doorframe corner-nudge:** Direct movement (WASD, left stick, touch compass) automatically opens unlocked closed doors on bump, with locked-door rejection and a 2s close cooldown across all three manual toggle paths; click-to-move door parity is preserved. Isometric 2:1 wall-sliding and walkable corner-nudging improve navigation.

@@ -55,6 +55,16 @@ static inline uint16_t soa_rgb565_shade_blend(uint16_t src, uint16_t light, uint
 void soa_pox_blit_span_scalar_ref(uint16_t *dst, const uint16_t *src, uint32_t count, uint16_t light_rgb565, SoaBlendMode blend);
 void soa_pox_blit_span_fast(uint16_t *dst, const uint16_t *src, uint32_t count, uint16_t light_rgb565, SoaBlendMode blend);
 
+typedef struct SoaResolvedLayered {
+    const uint8_t *layer_data[19];
+    uint32_t layer_size[19];
+    uint8_t count;
+} SoaResolvedLayered;
+
+bool soa_pox_blit_frame_ptr(const uint8_t *data, uint32_t asset_sz, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn);
+bool soa_pox_resolve_character_layered(const SoaPakMapping *pak, uint32_t pox_alc_asset_id, uint16_t frame_idx, const uint32_t equip_overrides[17], SoaResolvedLayered *out);
+bool soa_pox_blit_resolved_layered(const SoaResolvedLayered *res, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn);
+
 bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn);
 
 bool soa_pox_blit_cmds(const SoaPakMapping *pak, const SoaDrawCmd *cmds, uint32_t cmd_count, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn);

@@ -131,6 +131,9 @@ void soa_sdl_rumble(SoaSdlPlatform *p, uint16_t low_freq, uint16_t high_freq, ui
 bool soa_sdl_present(SoaSdlPlatform *p, const uint16_t *fb_rgb565);
 bool soa_sdl_present_dirty(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaGlesRect *dirty_rect);
 bool soa_sdl_present_ex(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaGlesRect *dirty_rect, const SoaGlesWorldFx *world_fx);
+bool soa_sdl_present_overlays(SoaSdlPlatform *p, const uint16_t *fb_rgb565,
+                              const SoaGlesRect *dirty_rect, const SoaGlesWorldFx *world_fx,
+                              const SoaGlesOverlay *perf_ov, const SoaGlesOverlay *cursor_ov);
 void soa_sdl_shutdown(SoaSdlPlatform *p);
 
 /* Return the byte length of a valid UTF-8 code point other than ASCII controls. */

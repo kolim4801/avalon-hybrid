@@ -228,23 +228,63 @@ static float clamp_camera(float value, int32_t limit)
     return value > (float)limit ? (float)limit : value;
 }
 
-static void init_hardware_cursor(SoaSdlPlatform *sdl, const SoaPakMapping *pak)
+static bool read_cursor_rgb565(const SoaPakMapping *pak, uint16_t *cursor, uint16_t *colorkey)
 {
-    if (sdl->headless) return;
     uint32_t id = soa_pak_find_asset_by_name(pak, "interface/siegecursorsheet.bmp");
     uint32_t bytes = 0;
     const uint8_t *data = soa_pak_asset_ptr(pak, id, &bytes);
     SoaBmpHeader header;
-    if (!data || bytes < sizeof(header)) return;
+    if (!data || bytes < sizeof(header)) return false;
     memcpy(&header, data, sizeof(header));
     uint64_t stride = (uint64_t)header.width * 2u;
     uint64_t image_bytes = stride * (uint64_t)header.height;
     if (header.magic != SOA_BMP_MAGIC || header.width < 32u || header.height < 32u ||
-        image_bytes > (uint64_t)bytes - sizeof(header)) return;
-    uint16_t cur[32 * 32];
+        image_bytes > (uint64_t)bytes - sizeof(header)) return false;
+    if (colorkey)
+        *colorkey = (header.flags & SOA_BMP_FLAG_COLORKEY) ? header.transparent_rgb565 : 0xF81Fu;
     for (size_t y = 0; y < 32u; ++y)
-        memcpy(cur + y * 32u, data + sizeof(header) + (size_t)(y * stride), 64u);
-    soa_sdl_set_cursor_bitmap(sdl, cur, 32, 32, 0, 0, 0xF81Fu);
+        memcpy(cursor + y * 32u, data + sizeof(header) + (size_t)(y * stride), 64u);
+    return true;
+}
+
+static void init_hardware_cursor(SoaSdlPlatform *sdl, const SoaPakMapping *pak)
+{
+    uint16_t cursor[32u * 32u];
+    if (!sdl->headless && read_cursor_rgb565(pak, cursor, NULL))
+        soa_sdl_set_cursor_bitmap(sdl, cursor, 32, 32, 0, 0, 0xF81Fu);
+}
+
+static uint32_t rgba_from_rgb565(uint16_t color, uint8_t alpha)
+{
+    uint32_t r = (color >> 11) & 31u, g = (color >> 5) & 63u, b = color & 31u;
+    uint32_t pixel;
+    uint8_t *dst = (uint8_t *)&pixel;
+    dst[0] = (uint8_t)((r << 3) | (r >> 2));
+    dst[1] = (uint8_t)((g << 2) | (g >> 4));
+    dst[2] = (uint8_t)((b << 3) | (b >> 2));
+    dst[3] = alpha;
+    return pixel;
+}
+
+static uint32_t g_cursor_rgba[32u * 32u];
+static bool g_cursor_rgba_ready = false;
+
+static void build_cursor_rgba(const SoaPakMapping *pak)
+{
+    uint16_t cursor[32u * 32u];
+    uint16_t ckey;
+    if (read_cursor_rgb565(pak, cursor, &ckey)) {
+        for (size_t i = 0; i < 32u * 32u; ++i) {
+            if (cursor[i] != ckey) g_cursor_rgba[i] = rgba_from_rgb565(cursor[i], 0xFFu);
+        }
+    } else {
+        uint32_t yellow = rgba_from_rgb565(0xFFE0u, 0xFFu);
+        for (size_t y = 0; y < 9u; ++y) {
+            for (size_t x = 0; x < (y < 2u ? 9u : 2u); ++x)
+                g_cursor_rgba[y * 32u + x] = yellow;
+        }
+    }
+    g_cursor_rgba_ready = true;
 }
 
 static bool stdin_skip_requested(void)
@@ -337,10 +377,15 @@ static bool play_intro_wmv(const char *path, SoaSdlPlatform *sdl, SoaKmsPlaneSta
     return quit;
 }
 
-static void draw_perf_hud(uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t border_w,
-                          int32_t thread_cnt, const SoaAudioDma *dma, bool headless,
-                          bool kms_active, bool gles_active, double fps, double low1_ms,
-                          double cpu_render_ema_us, double present_ema_us)
+enum { PERF_TEX_W = 420, PERF_TEX_H = 40, PERF_BOX_H = 38 };
+static uint16_t g_perf_rgb565[420u * 40u];
+static uint32_t g_perf_rgba[420u * 40u];
+
+static int32_t draw_perf_hud_at(uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h,
+                               int32_t ox, int32_t oy, int32_t max_w,
+                               int32_t thread_cnt, const SoaAudioDma *dma, bool headless,
+                               bool kms_active, bool gles_active, double fps, double low1_ms,
+                               double cpu_render_ema_us, double present_ema_us)
 {
     const char *backend = kms_active ? "KMS" : (headless ? "HEAD" : (gles_active ? "GLES2" : "SDL"));
     char l1[96], l2[96];
@@ -354,13 +399,47 @@ static void draw_perf_hud(uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32
     } else {
         (void)snprintf(l2, sizeof(l2), "%s %dT  AUD %s", backend, thread_cnt, headless ? "headless" : "off");
     }
-    int32_t ox = fb_w >= 500 ? border_w + 8 : 8, oy = 8;
     size_t len1 = strlen(l1), len2 = strlen(l2);
     int32_t box_w = (int32_t)(len1 > len2 ? len1 : len2) * 8 + 10;
-    if (box_w > fb_w - ox - 2) box_w = fb_w - ox - 2;
-    soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox, oy, box_w, 38, 0x1082u, 0x07E0u);
+    if (box_w > max_w) box_w = max_w;
+    soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, ox, oy, box_w, PERF_BOX_H, 0x1082u, 0x07E0u);
     soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, ox + 5, oy + 3, l1, 0xFFE0u, 0x1082u);
     soa_sdl_draw_utf8(fb_rgb565, fb_w, fb_h, ox + 5, oy + 20, l2, 0xFFFFu, 0x1082u);
+    return box_w;
+}
+
+static void draw_perf_hud(uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t border_w,
+                          int32_t thread_cnt, const SoaAudioDma *dma, bool headless,
+                          bool kms_active, bool gles_active, double fps, double low1_ms,
+                          double cpu_render_ema_us, double present_ema_us)
+{
+    int32_t ox = fb_w >= 500 ? border_w + 8 : 8;
+    (void)draw_perf_hud_at(fb_rgb565, fb_w, fb_h, ox, 8, fb_w - ox - 2, thread_cnt, dma,
+                           headless, kms_active, gles_active, fps, low1_ms, cpu_render_ema_us, present_ema_us);
+}
+
+static void build_perf_rgba(int32_t thread_cnt, const SoaAudioDma *dma, bool headless,
+                            bool kms_active, bool gles_active, double fps, double low1_ms,
+                            double cpu_render_ema_us, double present_ema_us, int32_t *out_w)
+{
+    /* GLES samples the last draw_h rows when draw_h is smaller than tex_h. */
+    const int32_t first_row = PERF_TEX_H - PERF_BOX_H;
+    int32_t box_w = draw_perf_hud_at(g_perf_rgb565, PERF_TEX_W, PERF_TEX_H, 0, first_row, PERF_TEX_W,
+                                    thread_cnt, dma, headless, kms_active, gles_active, fps, low1_ms,
+                                    cpu_render_ema_us, present_ema_us);
+    for (int32_t y = first_row; y < PERF_TEX_H; ++y) {
+        for (int32_t x = 0; x < PERF_TEX_W; ++x) {
+            int32_t i = y * PERF_TEX_W + x;
+            if (x >= box_w) {
+                g_perf_rgba[i] = 0u;
+            } else {
+                /* Keep the right border when text reaches the texture edge. */
+                uint16_t color = x == box_w - 1 ? 0x07E0u : g_perf_rgb565[i];
+                g_perf_rgba[i] = rgba_from_rgb565(color, color == 0x1082u ? 0xE8u : 0xFFu);
+            }
+        }
+    }
+    *out_w = box_w;
 }
 
 static void render_headless_frame(
@@ -688,6 +767,7 @@ int main(int argc, char **argv)
         return 1;
     }
     init_hardware_cursor(&sdl, &pak);
+    build_cursor_rgba(&pak);
     bool intro_quit = false;
     if (intro_path != NULL && !headless && dump_ppm == NULL && (!sdl.headless || kms.scanout_active)) {
         intro_quit = play_intro_wmv(intro_path, &sdl, &kms, fb_rgb565, fb_w, fb_h);
@@ -787,7 +867,8 @@ int main(int argc, char **argv)
         struct { uint32_t edges; int32_t x, y; } clicks[16];
         unsigned click_head = 0, click_count = 0;
         uint32_t fade_start_ms = 0;
-        uint32_t shake_until_ms = 0;
+        uint32_t shake_start_ms = 0u;
+        uint32_t shake_until_ms = 0u;
         int32_t pan_off_x = 0, pan_off_y = 0;
         int64_t scout_rem_x = 0, scout_rem_y = 0;
         uint32_t hold_move_next_ms = 0;
@@ -803,6 +884,7 @@ int main(int argc, char **argv)
         bool prev_presented = false;
         bool prev_cursor_outside_world = true;
         bool prev_cursor_over_hud = false;
+        bool cursor_ov_dirty = true;
         bool prev_idle = false;
         bool prev_perf_overlay = false;
         uint32_t frame_us[128] = {0};
@@ -870,7 +952,7 @@ int main(int argc, char **argv)
             int32_t border_w = ui.border_active ? SOA_43_BORDER_W : 0;
             int32_t game_w = ui.border_active ? SOA_43_GAME_W : fb_w;
             ui.input_source = (uint8_t)sdl.input_source;
-            ui.hide_sw_cursor = (sdl.input_source == SOA_INPUT_SRC_MOUSE && sdl.hw_cursor != NULL) ||
+            bool hide_sw_cursor_logical = (sdl.input_source == SOA_INPUT_SRC_MOUSE && sdl.hw_cursor != NULL) ||
                 (sdl.input_source == SOA_INPUT_SRC_PAD && !sdl.pad_cursor_active) ||
                 (sdl.input_source == SOA_INPUT_SRC_TOUCH);
             ui.touch_bar_visible = disp.touch_overlay == 1u ||
@@ -1078,7 +1160,16 @@ int main(int argc, char **argv)
             if (move_requested) ctx.world_idle_can_sleep = false;
             bool active = !ctx.world_idle_can_sleep || moving || move_requested || interpolating || pending_edges != 0u || click_count != 0u ||
                 ui_consumed || border_interacted || ui.touch_stick_latched || sdl.ui_nav_edges != 0u || (input.buttons_mask & SOA_IN_MOUSE_L) != 0u;
-            if (active) accum_ns += idle ? TICK_NS : dt_ns;
+            if (active) {
+                if (idle) {
+                    uint64_t seed = dt_ns < 8000000ULL ? dt_ns : 8000000ULL;
+                    accum_ns = TICK_NS + seed;
+                } else {
+                    accum_ns += dt_ns;
+                }
+            } else if (idle) {
+                accum_ns = 0u;
+            }
             unsigned ticks = 0;
             uint16_t r_low = 0, r_high = 0;
             uint8_t r_ms = 0;
@@ -1137,7 +1228,10 @@ int main(int argc, char **argv)
                         if (rumble_high[k] > r_high) r_high = rumble_high[k];
                         if (rumble_ms[k] > r_ms) r_ms = rumble_ms[k];
                     }
-                    if (fx[i].kind == 1u) shake_until_ms = now_ms + 90u;
+                    if (fx[i].kind == 1u) {
+                        shake_start_ms = now_ms;
+                        shake_until_ms = now_ms + 120u;
+                    }
                 }
                 if (st.cur_map_idx != last_map_idx || st.lvl_asset_id != last_lvl_idx) {
                     pending_edges = 0u;
@@ -1257,7 +1351,8 @@ int main(int argc, char **argv)
             if (map_changed || loaded_or_new) {
                 fade_start_ms = now_ms;
                 fading = true;
-                shake_until_ms = 0;
+                shake_start_ms = 0u;
+                shake_until_ms = 0u;
                 memset(fx_ring, 0, sizeof(fx_ring));
                 memset(flashes, 0, sizeof(flashes));
                 pending_edges = 0u;
@@ -1283,6 +1378,7 @@ int main(int argc, char **argv)
             cam_fy += (target_y - cam_fy) * alpha_cam;
             float cam_dx = target_x - cam_fx, cam_dy = target_y - cam_fy;
             bool gpu_world_fx_ok = sdl.gles_ctx != NULL && !kms.scanout_active;
+            ui.hide_sw_cursor = gpu_world_fx_ok || hide_sw_cursor_logical;
             float settle_eps = (gpu_world_fx_ok && (disp.visual_mode == SOA_VISUAL_LINEAR ||
                                 disp.visual_mode == SOA_VISUAL_CRT)) ? 0.05f : 0.25f;
             camera_settling = fabsf(cam_dx) > settle_eps || fabsf(cam_dy) > settle_eps;
@@ -1302,16 +1398,28 @@ int main(int argc, char **argv)
             }
             uint32_t fade_age = now_ms - fade_start_ms;
             if (fading && fade_age >= 160u) fading = false;
+            float shake_fx = 0.0f, shake_fy = 0.0f;
             bool shaking = shake_until_ms != 0u && (int32_t)(shake_until_ms - now_ms) > 0;
-            int32_t shake_x = shaking ? ((now_ms / 16u) % 2u == 0u ? 1 : -1) : 0;
-            int32_t shake_y = shaking ? ((now_ms / 24u) % 2u == 0u ? 1 : -1) : 0;
-            float cam_clamped_fx = clamp_camera(cam_fx + (float)shake_x, (int32_t)st.map_width * 64 - cam_w);
-            float cam_clamped_fy = clamp_camera(cam_fy + (float)shake_y, (int32_t)st.map_height * 32 - cam_h);
-            ui.cam_x = (int32_t)lroundf(cam_clamped_fx);
-            ui.cam_y = (int32_t)lroundf(cam_clamped_fy);
             bool subpix_mode = gpu_world_fx_ok && (disp.visual_mode == SOA_VISUAL_LINEAR ||
                 disp.visual_mode == SOA_VISUAL_CRT) && st.screen_mode == SOA_SCREEN_IN_GAME &&
-                ui.active_panel == SOA_PANEL_NONE && !st.cnv_active && !st.paused && ui.hide_sw_cursor && !perf_overlay;
+                ui.active_panel == SOA_PANEL_NONE && !st.cnv_active && !st.paused;
+            if (shaking) {
+                if (subpix_mode) {
+                    float t = (float)(now_ms - shake_start_ms) / 1000.0f;
+                    float env = expf(-22.0f * t);
+                    shake_fx = 2.2f * env * sinf(t * 95.0f);
+                    shake_fy = 1.4f * env * cosf(t * 78.0f);
+                } else {
+                    int32_t sx = ((now_ms / 16u) % 2u == 0u ? 1 : -1);
+                    int32_t sy = ((now_ms / 24u) % 2u == 0u ? 1 : -1);
+                    shake_fx = (float)sx;
+                    shake_fy = (float)sy;
+                }
+            }
+            float cam_clamped_fx = clamp_camera(cam_fx + shake_fx, (int32_t)st.map_width * 64 - cam_w);
+            float cam_clamped_fy = clamp_camera(cam_fy + shake_fy, (int32_t)st.map_height * 32 - cam_h);
+            ui.cam_x = (int32_t)lroundf(cam_clamped_fx);
+            ui.cam_y = (int32_t)lroundf(cam_clamped_fy);
             uint8_t fade_alpha = fading ? (uint8_t)(255u - fade_age * 255u / 160u) : 0u;
             view = (SoaRenderView){
                 .cam_x = ui.cam_x, .cam_y = ui.cam_y, .has_cam_override = true,
@@ -1364,6 +1472,8 @@ int main(int argc, char **argv)
                 uint64_t t_ren1 = soa_mono_ns();
                 double cpu_us = (double)(t_ren1 - t_ren0) / 1000.0;
                 cpu_render_ema_us = frame_cnt == 0 ? cpu_us : cpu_render_ema_us * 0.85 + cpu_us * 0.15;
+                bool use_perf_ov = gpu_world_fx_ok && perf_overlay;
+                SoaGlesOverlay perf_ov = {0};
                 if (perf_overlay) {
                     uint64_t sum = 0;
                     uint32_t max1 = 0, max2 = 0;
@@ -1376,16 +1486,24 @@ int main(int argc, char **argv)
                     double avg_us = frame_cnt ? (double)sum / (double)frame_cnt : 0.0;
                     double fps = avg_us > 0.0 ? 1000000.0 / avg_us : 0.0;
                     double low1_ms = (double)(frame_cnt > 1 ? max2 : max1) / 1000.0;
-                    draw_perf_hud(fb_rgb565, fb_w, fb_h, border_w, thread_cnt, &dma, sdl.headless,
-                                  kms.scanout_active, sdl.gles_ctx != NULL, fps, low1_ms,
-                                  cpu_render_ema_us, present_ema_us);
+                    if (use_perf_ov) {
+                        int32_t perf_w;
+                        build_perf_rgba(thread_cnt, &dma, sdl.headless, kms.scanout_active, sdl.gles_ctx != NULL,
+                                        fps, low1_ms, cpu_render_ema_us, present_ema_us, &perf_w);
+                        perf_ov = (SoaGlesOverlay){g_perf_rgba, PERF_TEX_W, PERF_TEX_H,
+                                                  border_w + 8, 8, perf_w, PERF_BOX_H, true};
+                    } else {
+                        draw_perf_hud(fb_rgb565, fb_w, fb_h, border_w, thread_cnt, &dma, sdl.headless,
+                                      kms.scanout_active, sdl.gles_ctx != NULL, fps, low1_ms,
+                                      cpu_render_ema_us, present_ema_us);
+                    }
                 }
                 bool cursor_outside_world = !ui.hide_sw_cursor &&
                     (mx < border_w || cursor_right > border_w + world_w || my < 0 || cursor_bottom > world_h);
                 bool world_only = st.screen_mode == SOA_SCREEN_IN_GAME && ui.active_panel == SOA_PANEL_NONE &&
                     !st.cnv_active && !st.paused && !ui.hud_redrawn && !borders_redrawn &&
                     !ui.touch_bar_visible && !ui.ui_notice[0] && !cursor_outside_world && !prev_cursor_outside_world;
-                if (perf_overlay || prev_perf_overlay != perf_overlay) world_only = false;
+                if (!gpu_world_fx_ok && (perf_overlay || prev_perf_overlay != perf_overlay)) world_only = false;
                 SoaGlesRect dirty = {border_w, 0, world_w, world_h};
                 soa_kms_commit_damage(&kms, world_only ? dirty.x : 0, world_only ? dirty.y : 0,
                                       world_only ? dirty.w : fb_w, world_only ? dirty.h : fb_h);
@@ -1404,10 +1522,15 @@ int main(int argc, char **argv)
                 }
                 bool use_world_fx = gpu_world_fx_ok && (world_fx.fade_alpha > 0u ||
                     world_fx.subpix_x != 0.0f || world_fx.subpix_y != 0.0f);
+                bool use_cursor_ov = gpu_world_fx_ok && !hide_sw_cursor_logical && g_cursor_rgba_ready;
+                SoaGlesOverlay cursor_ov = {g_cursor_rgba, 32, 32, mx, my, 32, 32, cursor_ov_dirty};
                 uint64_t t_pres0 = soa_mono_ns();
                 if (kms.scanout_active) soa_kms_present(&kms, fb_rgb565, fb_w, fb_h);
-                (void)soa_sdl_present_ex(&sdl, fb_rgb565, world_only ? &dirty : NULL,
-                                         use_world_fx ? &world_fx : NULL);
+                if (soa_sdl_present_overlays(&sdl, fb_rgb565, world_only ? &dirty : NULL,
+                                             use_world_fx ? &world_fx : NULL,
+                                             use_perf_ov ? &perf_ov : NULL,
+                                             use_cursor_ov ? &cursor_ov : NULL) && use_cursor_ov)
+                    cursor_ov_dirty = false;
                 uint64_t t_pres1 = soa_mono_ns();
                 double pres_us = (double)(t_pres1 - t_pres0) / 1000.0;
                 present_ema_us = frame_cnt == 0 ? pres_us : present_ema_us * 0.85 + pres_us * 0.15;

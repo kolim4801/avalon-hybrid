@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,8 +135,9 @@ static struct {
     const uint8_t *pak_base;
     uint32_t lvl_asset_id;
     uint64_t mapping_gen;
+    uint16_t ambient_rgb565, raw_ambient_rgb565, raw_ambient_intensity;
     bool valid, diag_valid, prop_valid, light_valid;
-    bool tile_dy_clipped;
+    bool tile_dy_clipped, tile_scroll_x_clipped, tile_scroll_y_clipped;
     int32_t max_prop_img_h;
     int32_t tile_min_dy, tile_max_dy;
     uint32_t diag_order[16384];
@@ -147,6 +149,24 @@ static struct {
     uint8_t tile_light_bits[16384 / 8];
     uint8_t prop_light_bits[4096 / 8];
 } g_map_cache;
+
+enum { SOA_FLOOR_CACHE_W = 1064, SOA_FLOOR_CACHE_H = 600 };
+static uint16_t g_floor_cache_px[SOA_FLOOR_CACHE_W * SOA_FLOOR_CACHE_H];
+static struct {
+    const uint8_t *pak_base;
+    uint64_t mapping_gen;
+    uint32_t lvl_asset_id;
+    uint16_t ambient_rgb565;
+    int32_t vp_w, vp_h, cam_x, cam_y;
+    bool valid;
+} g_floor_cache;
+
+void soa_lvl_invalidate_floor_cache(void)
+{
+    g_floor_cache.valid = false;
+}
+
+static SoaResolvedLayered g_layered_pool[128];
 
 static struct {
     const uint8_t *pak_base;
@@ -704,14 +724,8 @@ static uint32_t soa_isqrt64(uint64_t n)
     return (uint32_t)root;
 }
 
-static uint16_t soa_ambient_light(
-    int32_t wx, int32_t wy,
-    const SoaCoreState *st,
-    const SoaLvlHeader *lh)
+static uint16_t soa_compute_ambient_light(const SoaLvlHeader *lh)
 {
-    (void)wx;
-    (void)wy;
-    (void)st;
     uint16_t ambient = lh->ambient_rgb565 ? lh->ambient_rgb565 : 0xFFFFu;
     uint32_t amb_pct = (lh->ambient_intensity > 0 && lh->ambient_intensity <= 100u)
         ? (uint32_t)lh->ambient_intensity : 85u;
@@ -720,6 +734,11 @@ static uint16_t soa_ambient_light(
     uint32_t g = ((ambient >> 5) & 63u) * amb_pct / 100u;
     uint32_t b = (ambient & 31u) * amb_pct / 100u;
     return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static uint16_t soa_ambient_light(const SoaLvlHeader *lh)
+{
+    return g_map_cache.valid ? g_map_cache.ambient_rgb565 : soa_compute_ambient_light(lh);
 }
 
 static uint16_t soa_static_light(int32_t wx, int32_t wy,
@@ -766,10 +785,10 @@ static uint16_t soa_add_light(uint16_t ambient, uint16_t light)
 }
 
 static uint16_t soa_compute_world_light(int32_t wx, int32_t wy,
-    const SoaCoreState *st, const SoaLvlHeader *lh,
+    const SoaLvlHeader *lh,
     const SoaLvlLight *lights, uint16_t light_cnt)
 {
-    return soa_add_light(soa_ambient_light(wx, wy, st, lh),
+    return soa_add_light(soa_ambient_light(lh),
                          soa_static_light(wx, wy, lights, light_cnt));
 }
 
@@ -789,11 +808,11 @@ static uint16_t soa_cached_tile_static(int32_t col, int32_t row,
 }
 
 static uint16_t soa_world_light_cached(int32_t wx, int32_t wy,
-    const SoaCoreState *st, const SoaLvlHeader *lh,
+    const SoaLvlHeader *lh,
     const SoaLvlLight *lights, uint16_t light_cnt)
 {
     if (!g_map_cache.light_valid || lh->width <= 0 || lh->height <= 0)
-        return soa_compute_world_light(wx, wy, st, lh, lights, light_cnt);
+        return soa_compute_world_light(wx, wy, lh, lights, light_cnt);
     int32_t c0 = (wx - 32) >= 0 ? (wx - 32) / 64 : 0;
     if (c0 >= (int32_t)lh->width) c0 = (int32_t)lh->width - 1;
     int32_t c1 = c0 + 1 < (int32_t)lh->width ? c0 + 1 : c0;
@@ -821,11 +840,11 @@ static uint16_t soa_world_light_cached(int32_t wx, int32_t wy,
     if (r > 31u) r = 31u;
     if (g > 63u) g = 63u;
     if (b > 31u) b = 31u;
-    return soa_add_light(soa_ambient_light(wx, wy, st, lh), (uint16_t)((r << 11) | (g << 5) | b));
+    return soa_add_light(soa_ambient_light(lh), (uint16_t)((r << 11) | (g << 5) | b));
 }
 
 static uint16_t soa_tile_light(int32_t col, int32_t row,
-    const SoaCoreState *st, const SoaLvlHeader *lh,
+    const SoaLvlHeader *lh,
     const SoaLvlLight *lights, uint16_t light_cnt)
 {
     int32_t wx = col * 64 + 32, wy = row * 32 + 16;
@@ -833,10 +852,10 @@ static uint16_t soa_tile_light(int32_t col, int32_t row,
         row >= 0 && row < (int32_t)lh->height) {
         size_t idx = (size_t)row * lh->width + (size_t)col;
         if (g_map_cache.tile_light_bits[idx >> 3] & (1u << (idx & 7u))) {
-            return soa_add_light(soa_ambient_light(wx, wy, st, lh), g_map_cache.static_light[idx]);
+            return soa_add_light(soa_ambient_light(lh), g_map_cache.static_light[idx]);
         }
     }
-    return soa_compute_world_light(wx, wy, st, lh, lights, light_cnt);
+    return soa_compute_world_light(wx, wy, lh, lights, light_cnt);
 }
 
 static void soa_cache_map(const SoaPakMapping *pak, uint32_t lvl_asset_id,
@@ -844,10 +863,15 @@ static void soa_cache_map(const SoaPakMapping *pak, uint32_t lvl_asset_id,
     const SoaLvlDiagTile *diag_tiles, uint32_t diag_count, const SoaLvlProp *props)
 {
     if (g_map_cache.valid && g_map_cache.pak_base == pak->base &&
-        g_map_cache.lvl_asset_id == lvl_asset_id && g_map_cache.mapping_gen == pak->mapping_gen) return;
+        g_map_cache.lvl_asset_id == lvl_asset_id && g_map_cache.mapping_gen == pak->mapping_gen &&
+        g_map_cache.raw_ambient_rgb565 == lh->ambient_rgb565 &&
+        g_map_cache.raw_ambient_intensity == lh->ambient_intensity) return;
     g_map_cache.pak_base = pak->base;
     g_map_cache.lvl_asset_id = lvl_asset_id;
     g_map_cache.mapping_gen = pak->mapping_gen;
+    g_map_cache.raw_ambient_rgb565 = lh->ambient_rgb565;
+    g_map_cache.raw_ambient_intensity = lh->ambient_intensity;
+    g_map_cache.ambient_rgb565 = soa_compute_ambient_light(lh);
     g_map_cache.valid = true;
     g_map_cache.diag_valid = diag_tiles && diag_count <= 16384u &&
         lh->width > 0 && lh->height <= 256u;
@@ -858,6 +882,7 @@ static void soa_cache_map(const SoaPakMapping *pak, uint32_t lvl_asset_id,
 
     int32_t tile_min_dy = 0, tile_max_dy = 32;
     bool missing_frame = !tile_refs && lh->rect_tile_count > 0;
+    g_map_cache.tile_scroll_x_clipped = false;
     for (uint32_t i = 0; tile_refs && i < lh->rect_tile_count; ++i) {
         uint32_t size = 0;
         const SoaPoxHeader *ph = soa_pox_hdr_sized(pak, tile_refs[i].asset_id, &size);
@@ -867,10 +892,13 @@ static void soa_cache_map(const SoaPakMapping *pak, uint32_t lvl_asset_id,
             continue;
         }
         int32_t frame_max_dy = (int32_t)frame.adj_y + frame.height;
+        if (frame.adj_x < -64 || (int32_t)frame.adj_x + frame.width > 128)
+            g_map_cache.tile_scroll_x_clipped = true;
         if (frame.adj_y < tile_min_dy) tile_min_dy = frame.adj_y;
         if (frame_max_dy > tile_max_dy) tile_max_dy = frame_max_dy;
     }
-    g_map_cache.tile_dy_clipped = missing_frame || tile_min_dy < -256 || tile_max_dy > 256;
+    g_map_cache.tile_scroll_y_clipped = tile_min_dy < -256 || tile_max_dy > 256;
+    g_map_cache.tile_dy_clipped = missing_frame || g_map_cache.tile_scroll_y_clipped;
     g_map_cache.tile_min_dy = missing_frame ? -256 : soa_clamp_i64(tile_min_dy, -256, 0);
     g_map_cache.tile_max_dy = missing_frame ? 256 : soa_clamp_i64(tile_max_dy, 32, 256);
 
@@ -1320,7 +1348,6 @@ static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState
 
 typedef struct {
     const SoaPakMapping *pak;
-    const SoaCoreState *st;
     const SoaRenderView *view;
     const SoaLvlHeader *lh;
     const SoaLvlTileRef *tile_refs;
@@ -1334,23 +1361,22 @@ typedef struct {
     uint32_t diag_count;
     uint16_t light_cnt;
     int32_t fb_w, fb_h, vp_w, vp_h, cam_x, cam_y;
+    bool use_floor_cache, floor_rebuild;
 } SoaBandJob;
 
-static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t band_y1)
+static void soa_lvl_render_floor_rect(const SoaBandJob *job, uint16_t *dst_fb,
+    int32_t dst_stride, int32_t dst_h, int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1)
 {
-    uint16_t *fb_rgb565 = job->fb_rgb565;
-    int32_t fb_w = job->fb_w, fb_h = job->fb_h;
     int32_t vp_w = job->vp_w, vp_h = job->vp_h;
-    for (int32_t y = band_y0; y < band_y1; ++y) {
-        memset(fb_rgb565 + (size_t)y * (size_t)fb_w, 0, (size_t)vp_w * sizeof(uint16_t));
+    for (int32_t y = ry0; y < ry1; ++y) {
+        memset(dst_fb + (size_t)y * (size_t)dst_stride + (size_t)rx0,
+            0, (size_t)(rx1 - rx0) * sizeof(*dst_fb));
     }
 
     const SoaLvlHeader *lh = job->lh;
     if (!lh) return;
 
     const SoaPakMapping *pak = job->pak;
-    const SoaCoreState *st = job->st;
-    const SoaRenderView *view = job->view;
     const SoaLvlTileRef *tile_refs = job->tile_refs;
     const SoaLvlDiagTile *diag_tiles = job->diag_tiles;
     const SoaLvlLight *lights = job->lights;
@@ -1364,11 +1390,13 @@ static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t 
     /* Layer 0 POX frames can extend beyond their tile rows. */
     const uint16_t *layer0 = job->layer0;
     if (layer0) {
-
-        int32_t col_min = (int32_t)(((int64_t)cam_x - 64) / 64);
-        int32_t col_max = (int32_t)(((int64_t)cam_x + vp_w + 64) / 64);
+        /* Oversized frames need the original viewport-wide column bounds. */
+        int32_t x0 = g_map_cache.tile_scroll_x_clipped ? 0 : rx0;
+        int32_t x1 = g_map_cache.tile_scroll_x_clipped ? vp_w : rx1;
+        int32_t col_min = (int32_t)(((int64_t)cam_x + x0 - 64) / 64);
+        int32_t col_max = (int32_t)(((int64_t)cam_x + x1 + 64) / 64);
         int32_t row_min = 0, row_max = 0;
-        soa_layer0_rows(cam_y, band_y0, band_y1, &row_min, &row_max);
+        soa_layer0_rows(cam_y, ry0, ry1, &row_min, &row_max);
 
         if (col_min < 0) col_min = 0;
         if (row_min < 0) row_min = 0;
@@ -1400,7 +1428,7 @@ static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t 
                     continue;
                 }
 
-                uint16_t light = soa_tile_light(col, row, st, lh, lights, light_cnt);
+                uint16_t light = soa_tile_light(col, row, lh, lights, light_cnt);
 
                 soa_pox_blit_frame(
                     pak,
@@ -1410,13 +1438,8 @@ static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t 
                     (int16_t)sy,
                     light,
                     SOA_BLEND_OPAQUE,
-                    fb_rgb565,
-                    fb_w,
-                    fb_h,
-                    0,
-                    band_y0,
-                    vp_w,
-                    band_y1,
+                    dst_fb, dst_stride, dst_h,
+                    rx0, ry0, rx1, ry1,
                     NULL);
             }
         }
@@ -1426,8 +1449,8 @@ static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t 
     if (tile_refs && diag_tiles && diag_count > 0 && map_w > 0) {
         uint32_t begin = 0, end = diag_count;
         if (g_map_cache.diag_valid) {
-            uint32_t row_min = soa_cache_row(((int64_t)cam_y + band_y0 - 64) / 32);
-            uint32_t row_max = soa_cache_row(((int64_t)cam_y + band_y1 + 64) / 32);
+            uint32_t row_min = soa_cache_row(((int64_t)cam_y + ry0 - 64) / 32);
+            uint32_t row_max = soa_cache_row(((int64_t)cam_y + ry1 + 64) / 32);
             begin = g_map_cache.diag_row_start[row_min];
             end = g_map_cache.diag_row_start[row_max + 1u];
         }
@@ -1448,7 +1471,7 @@ static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t 
             int64_t x0 = (int64_t)col * 64 - cam_x;
             int64_t y0 = (int64_t)row * 32 - cam_y;
 
-            if (x0 + 96 < 0 || x0 - 64 >= vp_w || y0 + 64 < band_y0 || y0 - 32 >= band_y1) {
+            if (x0 + 96 < rx0 || x0 - 64 >= rx1 || y0 + 64 < ry0 || y0 - 32 >= ry1) {
                 continue;
             }
 
@@ -1499,16 +1522,16 @@ static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t 
                     continue;
             }
 
-            if (cx0 < 0) cx0 = 0;
-            if (cy0 < band_y0) cy0 = band_y0;
-            if (cx1 > vp_w) cx1 = vp_w;
-            if (cy1 > band_y1) cy1 = band_y1;
+            if (cx0 < rx0) cx0 = rx0;
+            if (cy0 < ry0) cy0 = ry0;
+            if (cx1 > rx1) cx1 = rx1;
+            if (cy1 > ry1) cy1 = ry1;
 
             if (cx0 >= cx1 || cy0 >= cy1) {
                 continue;
             }
 
-            uint16_t light = soa_tile_light(col, row, st, lh, lights, light_cnt);
+            uint16_t light = soa_tile_light(col, row, lh, lights, light_cnt);
 
             soa_pox_blit_frame(
                 pak,
@@ -1518,9 +1541,7 @@ static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t 
                 (int16_t)by,
                 light,
                 SOA_BLEND_OPAQUE,
-                fb_rgb565,
-                fb_w,
-                fb_h,
+                dst_fb, dst_stride, dst_h,
                 cx0,
                 cy0,
                 cx1,
@@ -1528,14 +1549,35 @@ static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t 
                 NULL);
         }
     }
+}
 
+static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t band_y1)
+{
+    uint16_t *fb_rgb565 = job->fb_rgb565;
+    int32_t fb_w = job->fb_w, fb_h = job->fb_h;
+    int32_t vp_w = job->vp_w;
+    if (job->use_floor_cache) {
+        if (job->floor_rebuild) {
+            soa_lvl_render_floor_rect(job, g_floor_cache_px, vp_w, job->vp_h,
+                0, band_y0, vp_w, band_y1);
+        }
+        for (int32_t y = band_y0; y < band_y1; ++y) {
+            memcpy(fb_rgb565 + (size_t)y * (size_t)fb_w,
+                g_floor_cache_px + (size_t)y * (size_t)vp_w, (size_t)vp_w * sizeof(*fb_rgb565));
+        }
+    } else {
+        soa_lvl_render_floor_rect(job, fb_rgb565, fb_w, fb_h, 0, band_y0, vp_w, band_y1);
+    }
+    if (!job->lh) return;
+
+    const SoaRenderView *view = job->view;
     if (view && view->click_ms > 0) {
         uint32_t elapsed = view->now_ms - view->click_ms;
         if (elapsed < 420u) {
             int32_t radius = 12 - (int32_t)(elapsed / 40u);
             soa_draw_diamond_band(fb_rgb565, fb_w, 0, band_y0, vp_w, band_y1,
-                (int64_t)view->click_world_x - cam_x,
-                (int64_t)view->click_world_y - cam_y, radius, 0xFFE0u);
+                (int64_t)view->click_world_x - job->cam_x,
+                (int64_t)view->click_world_y - job->cam_y, radius, 0xFFE0u);
         }
     }
 
@@ -1547,55 +1589,30 @@ static void soa_lvl_render_band(const SoaBandJob *job, int32_t band_y0, int32_t 
             continue;
         }
 
-        const SoaPoxHeader *ph = soa_pox_hdr(pak, it->asset_id);
-
-        if (soa_pox_is_layered(ph)) {
+        if (it->layered_idx >= 0) {
+            soa_pox_blit_resolved_layered(&g_layered_pool[it->layered_idx],
+                it->frame_idx, it->screen_x, it->screen_y, it->tint_rgb565,
+                (SoaBlendMode)it->blend_mode, fb_rgb565, fb_w, fb_h,
+                0, band_y0, vp_w, band_y1, NULL);
+        } else if (it->layered_fallback) {
+            const SoaPoxHeader *ph = (const SoaPoxHeader *)it->asset_data;
             const uint32_t *equip_ptr = (it->kind == 1) ? job->hero_equip :
                 (soa_pox_uses_comp_equip(ph) ? job->comp_equip : NULL);
-            soa_pox_blit_character_layered(
-                pak,
-                it->asset_id,
-                it->frame_idx,
-                it->screen_x,
-                it->screen_y,
-                it->tint_rgb565,
-                (SoaBlendMode)it->blend_mode,
-                equip_ptr,
-                fb_rgb565,
-                fb_w,
-                fb_h,
-                0,
-                band_y0,
-                vp_w,
-                band_y1,
-                NULL);
-        } else {
-            SoaBlendMode bm = (it->blend_mode != SOA_BLEND_OPAQUE) ? (SoaBlendMode)it->blend_mode : ((ph && ph->blend_mode <= SOA_BLEND_ADDITIVE) ? (SoaBlendMode)ph->blend_mode : SOA_BLEND_OPAQUE);
-            uint16_t tint = (bm == SOA_BLEND_ADDITIVE) ? 0xFFFFu : it->tint_rgb565;
-            soa_pox_blit_frame(
-                pak,
-                it->asset_id,
-                it->frame_idx,
-                it->screen_x,
-                it->screen_y,
-                tint,
-                bm,
-                fb_rgb565,
-                fb_w,
-                fb_h,
-                0,
-                band_y0,
-                vp_w,
-                band_y1,
-                NULL);
+            soa_pox_blit_character_layered(job->pak, it->asset_id,
+                it->frame_idx, it->screen_x, it->screen_y, it->tint_rgb565,
+                (SoaBlendMode)it->blend_mode, equip_ptr, fb_rgb565, fb_w, fb_h,
+                0, band_y0, vp_w, band_y1, NULL);
+        } else if (it->asset_data) {
+            soa_pox_blit_frame_ptr(it->asset_data, it->asset_sz,
+                it->frame_idx, it->screen_x, it->screen_y, it->resolved_tint,
+                (SoaBlendMode)it->resolved_blend, fb_rgb565, fb_w, fb_h,
+                0, band_y0, vp_w, band_y1, NULL);
         }
 
         /* Draw compact overhead HP bar (24x3 px) for enemies */
         if (it->kind == 2 && (it->hp_pct & 0x8000u) != 0) {
             int32_t pct = (int32_t)(it->hp_pct & 0x7FFFu);
-            int32_t ecx = 0, ecy = 0;
-            soa_pox_center(pak, ph, &ecx, &ecy);
-            int32_t bar_x = (int32_t)it->screen_x + ecx - 12;
+            int32_t bar_x = (int32_t)it->screen_x + it->hp_bar_cx - 12;
             int32_t bar_y = (int32_t)it->screen_y + 18;
             int32_t bar_w = 24;
             int32_t bar_h = 3;
@@ -1618,14 +1635,16 @@ static struct {
     pthread_cond_t work_cv, done_cv;
     pthread_t workers[3];
     const SoaBandJob *job;
-    int32_t band_y0[4], band_y1[4];
+    _Atomic uint32_t next_strip;
+    uint32_t strip_count;
     uint32_t thread_count, worker_count, epoch, active_workers;
     bool initialized, stop;
 } g_render_pool;
 
 static void *soa_render_worker_main(void *arg)
 {
-    uint32_t idx = (uint32_t)(uintptr_t)arg, seen = 0u;
+    (void)arg;
+    uint32_t seen = 0u;
     for (;;) {
         pthread_mutex_lock(&g_render_pool.mu);
         while (!g_render_pool.stop && g_render_pool.epoch == seen)
@@ -1636,9 +1655,17 @@ static void *soa_render_worker_main(void *arg)
         }
         seen = g_render_pool.epoch;
         const SoaBandJob *job = g_render_pool.job;
-        int32_t y0 = g_render_pool.band_y0[idx], y1 = g_render_pool.band_y1[idx];
+        uint32_t strip_count = g_render_pool.strip_count;
+        uint32_t vh = (uint32_t)job->vp_h;
         pthread_mutex_unlock(&g_render_pool.mu);
-        if (job && y0 < y1) soa_lvl_render_band(job, y0, y1);
+        for (;;) {
+            uint32_t s = atomic_fetch_add_explicit(&g_render_pool.next_strip, 1u, memory_order_relaxed);
+            if (s >= strip_count) break;
+            uint32_t uy0 = s * 32u;
+            uint32_t uy1 = (vh >= 32u && uy0 <= vh - 32u) ? uy0 + 32u : vh;
+            int32_t y0 = (int32_t)uy0, y1 = (int32_t)uy1;
+            soa_lvl_render_band(job, y0, y1);
+        }
         pthread_mutex_lock(&g_render_pool.mu);
         if (--g_render_pool.active_workers == 0u)
             pthread_cond_signal(&g_render_pool.done_cv);
@@ -1699,31 +1726,29 @@ void soa_lvl_render_pool_shutdown(void)
 
 static void soa_lvl_dispatch_bands(const SoaBandJob *job)
 {
+    if (job->vp_h <= 0) return;
     if (!g_render_pool.initialized || g_render_pool.worker_count == 0u || job->vp_h < 64) {
         soa_lvl_render_band(job, 0, job->vp_h);
         return;
     }
-    uint32_t n = g_render_pool.worker_count + 1u;
-    int32_t y[5];
-    y[0] = 0;
-    for (uint32_t k = 1u; k < n; ++k) {
-        int32_t c = (int32_t)(((int64_t)job->vp_h * k) / n) & ~3;
-        if (c < y[k - 1u]) c = y[k - 1u];
-        if (c > job->vp_h) c = job->vp_h;
-        y[k] = c;
-    }
-    y[n] = job->vp_h;
+    uint32_t vh = (uint32_t)job->vp_h;
+    uint32_t strip_count = (vh + 31u) / 32u;
     pthread_mutex_lock(&g_render_pool.mu);
     g_render_pool.job = job;
-    for (uint32_t k = 1u; k < n; ++k) {
-        g_render_pool.band_y0[k] = y[k];
-        g_render_pool.band_y1[k] = y[k + 1u];
-    }
+    g_render_pool.strip_count = strip_count;
+    atomic_store_explicit(&g_render_pool.next_strip, 0u, memory_order_relaxed);
     g_render_pool.active_workers = g_render_pool.worker_count;
     ++g_render_pool.epoch;
     pthread_cond_broadcast(&g_render_pool.work_cv);
     pthread_mutex_unlock(&g_render_pool.mu);
-    if (y[0] < y[1]) soa_lvl_render_band(job, y[0], y[1]);
+    for (;;) {
+        uint32_t s = atomic_fetch_add_explicit(&g_render_pool.next_strip, 1u, memory_order_relaxed);
+        if (s >= strip_count) break;
+        uint32_t uy0 = s * 32u;
+        uint32_t uy1 = (vh >= 32u && uy0 <= vh - 32u) ? uy0 + 32u : vh;
+        int32_t y0 = (int32_t)uy0, y1 = (int32_t)uy1;
+        soa_lvl_render_band(job, y0, y1);
+    }
     pthread_mutex_lock(&g_render_pool.mu);
     while (g_render_pool.active_workers > 0u)
         pthread_cond_wait(&g_render_pool.done_cv, &g_render_pool.mu);
@@ -1893,7 +1918,7 @@ void soa_lvl_render_world_ex(
         int32_t hsx = soa_clamp_i64((int64_t)hero_x - hcx - cam_x, INT32_MIN, INT32_MAX);
         int32_t hsy = soa_clamp_i64((int64_t)hero_y - hcy - cam_y, INT32_MIN, INT32_MAX);
         uint16_t hero_tint = (st->player_tint != 0 && st->player_tint != 0xFFFFu)
-            ? st->player_tint : soa_world_light_cached(hero_x, hero_y, st, lh, lights, light_cnt);
+            ? st->player_tint : soa_world_light_cached(hero_x, hero_y, lh, lights, light_cnt);
 
         if (hsx >= INT16_MIN && hsx <= INT16_MAX && hsy >= INT16_MIN && hsy <= INT16_MAX) {
             int16_t min_y, max_y;
@@ -1960,7 +1985,7 @@ void soa_lvl_render_world_ex(
             }
             uint16_t base_tint = (e->kind == 7) ? 0xFFFFu :
                 ((e->tint_rgb565 == 0 || e->tint_rgb565 == 0xFFFFu)
-                 ? soa_world_light_cached(wx, wy, st, lh, lights, light_cnt)
+                 ? soa_world_light_cached(wx, wy, lh, lights, light_cnt)
                  : e->tint_rgb565);
             const uint32_t *equip_ptr = soa_pox_uses_comp_equip(ph) ? comp_equip : NULL;
             int16_t min_y, max_y;
@@ -2060,7 +2085,7 @@ void soa_lvl_render_world_ex(
             } else {
                 prop_static = soa_static_light(px_mid, p->y, lights, light_cnt);
             }
-            uint16_t prop_tint = soa_add_light(soa_ambient_light(px_mid, p->y, st, lh), prop_static);
+            uint16_t prop_tint = soa_add_light(soa_ambient_light(lh), prop_static);
             int16_t sy_clamped = (int16_t)soa_clamp_i64(sy, INT16_MIN, INT16_MAX);
             int16_t min_y, max_y;
             soa_item_y_bounds(pak, p->asset_id, prop_frame, sy_clamped,
@@ -2085,7 +2110,38 @@ void soa_lvl_render_world_ex(
 
     soa_sort_render_items(items, item_count);
 
-    job.pak = pak; job.st = st; job.view = view; job.lh = lh;
+    size_t layered_count = 0;
+    for (size_t i = 0; i < item_count; ++i) {
+        SoaSortRenderItem *it = &items[i];
+        uint32_t asz = 0;
+        const SoaPoxHeader *ph = soa_pox_hdr_sized(pak, it->asset_id, &asz);
+        it->layered_idx = -1;
+        it->layered_fallback = false;
+        it->asset_data = (const uint8_t *)ph;
+        it->asset_sz = asz;
+        it->hp_bar_cx = 0;
+        if (soa_pox_is_layered(ph)) {
+            const uint32_t *equip_ptr = (it->kind == 1) ? hero_equip :
+                (soa_pox_uses_comp_equip(ph) ? comp_equip : NULL);
+            if (layered_count < 128 && soa_pox_resolve_character_layered(
+                    pak, it->asset_id, it->frame_idx, equip_ptr, &g_layered_pool[layered_count]))
+                it->layered_idx = (int16_t)layered_count++;
+            else
+                it->layered_fallback = true;
+        } else {
+            SoaBlendMode bm = (it->blend_mode != SOA_BLEND_OPAQUE) ? (SoaBlendMode)it->blend_mode :
+                ((ph && ph->blend_mode <= SOA_BLEND_ADDITIVE) ? (SoaBlendMode)ph->blend_mode : SOA_BLEND_OPAQUE);
+            it->resolved_blend = bm;
+            it->resolved_tint = (bm == SOA_BLEND_ADDITIVE) ? 0xFFFFu : it->tint_rgb565;
+        }
+        if (it->kind == 2 && (it->hp_pct & 0x8000u) != 0) {
+            int32_t ecx = 0, ecy = 0;
+            soa_pox_center(pak, ph, &ecx, &ecy);
+            it->hp_bar_cx = ecx;
+        }
+    }
+
+    job.pak = pak; job.view = view; job.lh = lh;
     job.tile_refs = tile_refs; job.layer0 = layer0; job.diag_tiles = diag_tiles;
     job.lights = lights; job.items = items; job.hero_equip = hero_equip;
     job.comp_equip = comp_equip; job.item_count = item_count; job.diag_count = diag_count;
@@ -2124,12 +2180,69 @@ void soa_lvl_render_world_ex(
             }
         }
     }
+    const char *nfc = getenv("SOA_NO_FLOOR_CACHE");
+    bool use_floor_cache = !(nfc && nfc[0] == '1') && vp_w <= SOA_FLOOR_CACHE_W &&
+        vp_h <= SOA_FLOOR_CACHE_H && lh != NULL;
+    job.use_floor_cache = use_floor_cache;
+    job.floor_rebuild = false;
+    if (use_floor_cache) {
+        if (g_floor_cache.valid && g_floor_cache.pak_base == pak->base &&
+            g_floor_cache.mapping_gen == pak->mapping_gen && g_floor_cache.lvl_asset_id == st->lvl_asset_id &&
+            g_floor_cache.ambient_rgb565 == g_map_cache.ambient_rgb565 &&
+            g_floor_cache.vp_w == vp_w && g_floor_cache.vp_h == vp_h) {
+            int64_t dx = (int64_t)cam_x - g_floor_cache.cam_x;
+            int64_t dy = (int64_t)cam_y - g_floor_cache.cam_y;
+            if (dx == 0 && dy == 0) {
+                /* The cached floor is already positioned correctly. */
+            } else if (g_map_cache.tile_dy_clipped || g_map_cache.tile_scroll_x_clipped ||
+                       g_map_cache.tile_scroll_y_clipped) {
+                job.floor_rebuild = true;
+            } else if (dx > -vp_w && dx < vp_w && dy > -vp_h && dy < vp_h) {
+                int32_t sx = dx > 0 ? (int32_t)dx : 0;
+                int32_t tx = dx < 0 ? (int32_t)-dx : 0;
+                int32_t sy = dy > 0 ? (int32_t)dy : 0;
+                int32_t ty = dy < 0 ? (int32_t)-dy : 0;
+                int32_t copy_w = vp_w - sx - tx, copy_h = vp_h - sy - ty;
+                for (int32_t i = 0; i < copy_h; ++i) {
+                    int32_t row = dy < 0 ? copy_h - 1 - i : i;
+                    memmove(g_floor_cache_px + (size_t)(ty + row) * (size_t)vp_w + tx,
+                        g_floor_cache_px + (size_t)(sy + row) * (size_t)vp_w + sx,
+                        (size_t)copy_w * sizeof(*g_floor_cache_px));
+                }
+                if (dy > 0)
+                    soa_lvl_render_floor_rect(&job, g_floor_cache_px, vp_w, vp_h, 0, vp_h - (int32_t)dy, vp_w, vp_h);
+                else if (dy < 0)
+                    soa_lvl_render_floor_rect(&job, g_floor_cache_px, vp_w, vp_h, 0, 0, vp_w, (int32_t)-dy);
+                int32_t y_mid0 = dy < 0 ? (int32_t)-dy : 0;
+                int32_t y_mid1 = dy > 0 ? vp_h - (int32_t)dy : vp_h;
+                if (dx > 0)
+                    soa_lvl_render_floor_rect(&job, g_floor_cache_px, vp_w, vp_h, vp_w - (int32_t)dx, y_mid0, vp_w, y_mid1);
+                else if (dx < 0)
+                    soa_lvl_render_floor_rect(&job, g_floor_cache_px, vp_w, vp_h, 0, y_mid0, (int32_t)-dx, y_mid1);
+            } else {
+                job.floor_rebuild = true;
+            }
+        } else {
+            job.floor_rebuild = true;
+        }
+    }
     soa_lvl_dispatch_bands(&job);
+    if (use_floor_cache) {
+        g_floor_cache.pak_base = pak->base;
+        g_floor_cache.mapping_gen = pak->mapping_gen;
+        g_floor_cache.lvl_asset_id = st->lvl_asset_id;
+        g_floor_cache.ambient_rgb565 = g_map_cache.ambient_rgb565;
+        g_floor_cache.vp_w = vp_w; g_floor_cache.vp_h = vp_h;
+        g_floor_cache.cam_x = cam_x; g_floor_cache.cam_y = cam_y;
+        g_floor_cache.valid = true;
+    }
     soa_draw_view_overlays(view, st, pak, entities, entity_count, ent_wx, ent_wy, ent_fog, cached_ecnt, lvl_data, lvl_sz, lh, triggers,
         hero_x, hero_y, cam_x, cam_y, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
     return;
 
 clear:
+    job.use_floor_cache = false;
+    job.floor_rebuild = false;
     soa_lvl_render_band(&job, 0, vp_h);
 }
 

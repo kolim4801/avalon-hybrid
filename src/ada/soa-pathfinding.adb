@@ -11,6 +11,8 @@ package body SoA.Pathfinding is
    type Node_I16_Arr is array (0 .. Max_Nodes - 1) of I16;
    type Node_I32_Arr is array (0 .. Max_Nodes - 1) of I32;
    type Node_U8_Arr  is array (0 .. Max_Nodes - 1) of U8;
+   type Heap_Arr    is array (1 .. Max_Nodes) of I16;
+   type Hash_Arr    is array (0 .. 2_047) of I16;
 
    type Path_Workspace is record
       Open_X      : Node_I16_Arr;
@@ -19,7 +21,102 @@ package body SoA.Pathfinding is
       F_Score     : Node_I32_Arr;
       Parent_Idx  : Node_I16_Arr;
       State       : Node_U8_Arr;
+      Heap        : Heap_Arr;
+      Heap_Pos    : Node_I16_Arr;
+      Hash_Tab    : Hash_Arr;
    end record;
+   pragma Compile_Time_Error
+     (Path_Workspace'Size / 8 > 786_432, "Path_Workspace exceeds its level arena slice");
+
+   function Hash_Slot (X, Y : I16) return Natural is
+     (Natural (((Unsigned_32 (Unsigned_16'Mod (X)) * 73_856_093)
+                xor (Unsigned_32 (Unsigned_16'Mod (Y)) * 19_349_663)) and 2_047));
+
+   function Hash_Find (W : Path_Workspace; X, Y : I16) return Integer is
+      Slot : Natural := Hash_Slot (X, Y);
+      Node : Integer;
+   begin
+      for Probe in Hash_Arr'Range loop
+         pragma Unreferenced (Probe);
+         Node := Integer (W.Hash_Tab (Slot));
+         exit when Node = -1;
+         if W.Open_X (Node) = X and then W.Open_Y (Node) = Y then
+            return Node;
+         end if;
+         Slot := (Slot + 1) mod Hash_Arr'Length;
+      end loop;
+      return -1;
+   end Hash_Find;
+
+   --  Called only for new nodes. The table has twice as many slots as nodes.
+   procedure Hash_Insert (W : in out Path_Workspace; Node : Natural) is
+      Slot : Natural := Hash_Slot (W.Open_X (Node), W.Open_Y (Node));
+   begin
+      for Probe in Hash_Arr'Range loop
+         pragma Unreferenced (Probe);
+         if W.Hash_Tab (Slot) = -1 then
+            W.Hash_Tab (Slot) := I16 (Node);
+            return;
+         end if;
+         Slot := (Slot + 1) mod Hash_Arr'Length;
+      end loop;
+   end Hash_Insert;
+
+   function Node_Less (W : Path_Workspace; A, B : Natural) return Boolean is
+     (W.F_Score (A) < W.F_Score (B)
+      or else (W.F_Score (A) = W.F_Score (B) and then A < B));
+
+   procedure Heap_Decrease_Key (W : in out Path_Workspace; Node : Natural) is
+      Pos : Natural := Natural (W.Heap_Pos (Node));
+      Parent, Parent_Node : Natural;
+   begin
+      while Pos > 1 loop
+         Parent := Pos / 2;
+         Parent_Node := Natural (W.Heap (Parent));
+         exit when not Node_Less (W, Node, Parent_Node);
+         W.Heap (Pos) := I16 (Parent_Node);
+         W.Heap_Pos (Parent_Node) := I16 (Pos);
+         Pos := Parent;
+      end loop;
+      W.Heap (Pos) := I16 (Node);
+      W.Heap_Pos (Node) := I16 (Pos);
+   end Heap_Decrease_Key;
+
+   procedure Heap_Push (W : in out Path_Workspace; Heap_Size : in out Natural; Node : Natural) is
+   begin
+      Heap_Size := Heap_Size + 1;
+      W.Heap_Pos (Node) := I16 (Heap_Size);
+      Heap_Decrease_Key (W, Node);
+   end Heap_Push;
+
+   procedure Heap_Pop
+     (W : in out Path_Workspace; Heap_Size : in out Natural; Node : out Natural)
+   is
+      Pos : Natural := 1;
+      Last_Node : constant Natural := Natural (W.Heap (Heap_Size));
+      Child, Child_Node : Natural;
+   begin
+      Node := Natural (W.Heap (1));
+      W.Heap_Pos (Node) := -1;
+      Heap_Size := Heap_Size - 1;
+      if Heap_Size = 0 then return; end if;
+
+      while Pos <= Heap_Size / 2 loop
+         Child := Pos * 2;
+         if Child < Heap_Size and then
+           Node_Less (W, Natural (W.Heap (Child + 1)), Natural (W.Heap (Child)))
+         then
+            Child := Child + 1;
+         end if;
+         Child_Node := Natural (W.Heap (Child));
+         exit when not Node_Less (W, Child_Node, Last_Node);
+         W.Heap (Pos) := I16 (Child_Node);
+         W.Heap_Pos (Child_Node) := I16 (Pos);
+         Pos := Child;
+      end loop;
+      W.Heap (Pos) := I16 (Last_Node);
+      W.Heap_Pos (Last_Node) := I16 (Pos);
+   end Heap_Pop;
 
    function Is_Walkable
      (X, Y      : I16;
@@ -140,7 +237,8 @@ package body SoA.Pathfinding is
 
       procedure Run_On_Work (W : in out Path_Workspace) is
          Node_Count : Natural := 1;
-         Best_Idx   : Integer;
+         Heap_Size  : Natural := 0;
+         Best_Idx   : Natural;
          Best_F     : I32;
          NX, NY     : I16;
          Found_Slot : Integer;
@@ -152,6 +250,8 @@ package body SoA.Pathfinding is
          Step_Cost  : I32;
          Reached_Goal : Boolean := False;
       begin
+         W.Hash_Tab := (others => -1);
+         W.Heap_Pos := (others => -1);
          W.State := (others => 0);
          W.Open_X (0) := Start_X;
          W.Open_Y (0) := Start_Y;
@@ -159,18 +259,13 @@ package body SoA.Pathfinding is
          W.F_Score (0) := Heuristic (Start_X, Start_Y, Goal_X, Goal_Y);
          W.Parent_Idx (0) := -1;
          W.State (0) := 1;
+         Hash_Insert (W, 0);
+         Heap_Push (W, Heap_Size, 0);
 
          for Iter in 1 .. Max_Nodes loop
             pragma Unreferenced (Iter);
-            Best_Idx := -1;
-            Best_F := I32'Last;
-            for I in 0 .. Node_Count - 1 loop
-               if W.State (I) = 1 and then W.F_Score (I) < Best_F then
-                  Best_F := W.F_Score (I);
-                  Best_Idx := I;
-               end if;
-            end loop;
-            exit when Best_Idx < 0;
+            exit when Heap_Size = 0;
+            Heap_Pop (W, Heap_Size, Best_Idx);
 
             if W.Open_X (Best_Idx) = Goal_X and then W.Open_Y (Best_Idx) = Goal_Y then
                Goal_Node := Best_Idx;
@@ -195,13 +290,7 @@ package body SoA.Pathfinding is
                     and then Is_Walkable (W.Open_X (Best_Idx), NY, Map_W, Map_H,
                                           Col_Addr, Col_Bytes, Door_Clears)))
                then
-                  Found_Slot := -1;
-                  for J in 0 .. Node_Count - 1 loop
-                     if W.Open_X (J) = NX and then W.Open_Y (J) = NY then
-                        Found_Slot := J;
-                        exit;
-                     end if;
-                  end loop;
+                  Found_Slot := Hash_Find (W, NX, NY);
                   if Found_Slot >= 0 then
                      if W.State (Found_Slot) = 1 and then
                         W.G_Score (Best_Idx) + Step_Cost < W.G_Score (Found_Slot)
@@ -210,6 +299,7 @@ package body SoA.Pathfinding is
                         W.F_Score (Found_Slot) := W.G_Score (Found_Slot) +
                           Heuristic (NX, NY, Goal_X, Goal_Y);
                         W.Parent_Idx (Found_Slot) := I16 (Best_Idx);
+                        Heap_Decrease_Key (W, Found_Slot);
                      end if;
                   elsif Node_Count < Max_Nodes then
                      W.Open_X (Node_Count) := NX;
@@ -219,6 +309,8 @@ package body SoA.Pathfinding is
                        Heuristic (NX, NY, Goal_X, Goal_Y);
                      W.Parent_Idx (Node_Count) := I16 (Best_Idx);
                      W.State (Node_Count) := 1;
+                     Hash_Insert (W, Node_Count);
+                     Heap_Push (W, Heap_Size, Node_Count);
                      Node_Count := Node_Count + 1;
                   end if;
                end if;
@@ -245,26 +337,38 @@ package body SoA.Pathfinding is
                Cur := Integer (W.Parent_Idx (Cur));
             end loop;
             if Cur >= 0 then return; end if;
-            Cur := Rev_N - 1;
-            for K in 0 .. Max_Waypoints - 1 loop
-               Out_Path.X (K) := Rev_X (Cur);
-               Out_Path.Y (K) := Rev_Y (Cur);
-               Out_Path.Count := U16 (K + 1);
-               exit when Cur = 0 or else K = Max_Waypoints - 1;
-               if Rev_N > Max_Waypoints then
-                  for J in 0 .. Cur - 2 loop
-                     if Tile_Seg_Clear (Rev_X (Cur), Rev_Y (Cur), Rev_X (J), Rev_Y (J),
+
+            declare
+               Fwd_X, Fwd_Y : Node_I16_Arr;
+               Anchor : Natural := 0;
+               Next_I : Natural;
+               Kept   : Natural := 1;
+            begin
+               for K in 0 .. Rev_N - 1 loop
+                  Fwd_X (K) := Rev_X (Rev_N - 1 - K);
+                  Fwd_Y (K) := Rev_Y (Rev_N - 1 - K);
+               end loop;
+               Out_Path.X (0) := Fwd_X (0);
+               Out_Path.Y (0) := Fwd_Y (0);
+               while Anchor < Rev_N - 1 and then Kept < Max_Waypoints loop
+                  Next_I := Anchor + 1;
+                  for J in reverse Anchor + 1 .. Rev_N - 1 loop
+                     if Tile_Seg_Clear (Fwd_X (Anchor), Fwd_Y (Anchor), Fwd_X (J), Fwd_Y (J),
                                         Map_W, Map_H, Col_Addr, Col_Bytes, Door_Clears)
                      then
-                        Cur := J + 1;
+                        Next_I := J;
                         exit;
                      end if;
                   end loop;
-               end if;
-               Cur := Cur - 1;
-            end loop;
-            Out_Path.Found := True;
-            Out_Path.Path_Partial := not Reached_Goal or else Cur /= 0;
+                  Out_Path.X (Kept) := Fwd_X (Next_I);
+                  Out_Path.Y (Kept) := Fwd_Y (Next_I);
+                  Kept := Kept + 1;
+                  Anchor := Next_I;
+               end loop;
+               Out_Path.Count := U16 (Kept);
+               Out_Path.Found := True;
+               Out_Path.Path_Partial := not Reached_Goal or else Anchor /= Rev_N - 1;
+            end;
          end if;
       end Run_On_Work;
    begin
@@ -551,7 +655,8 @@ package body SoA.Pathfinding is
          GX16 : constant I16 := I16 (Cur_GGX);
          GY16 : constant I16 := I16 (Cur_GGY);
          Node_Count : Natural := 1;
-         Best_Idx   : Integer;
+         Heap_Size  : Natural := 0;
+         Best_Idx   : Natural;
          Best_F     : I32;
          NX, NY     : I16;
          Found_Slot : Integer;
@@ -568,15 +673,21 @@ package body SoA.Pathfinding is
             Steps : constant I64 := I64'Max (1, I64'Max (abs DX, 2 * abs DY));
             S : constant Segment := Make_Segment (X0, Y0, X1, Y1);
          begin
-            if not Mask_Clear (S, I64 (Actor_Radius),
-                               Map_W, Map_H, Col_Addr, Col_Bytes, Is_Mask16) then
+            if Actor_Radius < 0
+              or else not In_Walk_Area (X0, Y0, Map_W, Map_H)
+              or else not In_Walk_Area (X1, Y1, Map_W, Map_H)
+              or else not Mask_Clear (S, I64 (Actor_Radius),
+                                      Map_W, Map_H, Col_Addr, Col_Bytes, Is_Mask16)
+            then
                return False;
             end if;
             for B of Blockers loop
-               if B.Active and then I64 (Actor_Radius) + I64 (B.Radius) > 0
+               if B.Active and then B.Radius > 0
                  and then Hits_Circle (S, I64 (B.X), 2 * I64 (B.Y),
                                        I64 (Actor_Radius) + I64 (B.Radius), False)
-               then return False; end if;
+               then
+                  return False;
+               end if;
             end loop;
             for K in 0 .. Steps loop
                if not Can_Stand_At
@@ -593,6 +704,8 @@ package body SoA.Pathfinding is
            (Pixel_Seg_Clear (I32 (X0) * 32 + 16, I32 (Y0) * 16 + 8,
                              I32 (X1) * 32 + 16, I32 (Y1) * 16 + 8));
       begin
+         W.Hash_Tab := (others => -1);
+         W.Heap_Pos := (others => -1);
          if not Pixel_Seg_Clear (Start_Px, Start_Py, I32 (SX16) * 32 + 16,
                                  I32 (SY16) * 16 + 8) then
             return;
@@ -604,18 +717,13 @@ package body SoA.Pathfinding is
          W.F_Score (0) := Heuristic (SX16, SY16, GX16, GY16);
          W.Parent_Idx (0) := -1;
          W.State (0) := 1;
+         Hash_Insert (W, 0);
+         Heap_Push (W, Heap_Size, 0);
 
          for Iter in 1 .. Max_Nodes loop
             pragma Unreferenced (Iter);
-            Best_Idx := -1;
-            Best_F := I32'Last;
-            for I in 0 .. Node_Count - 1 loop
-               if W.State (I) = 1 and then W.F_Score (I) < Best_F then
-                  Best_F := W.F_Score (I);
-                  Best_Idx := I;
-               end if;
-            end loop;
-            exit when Best_Idx < 0;
+            exit when Heap_Size = 0;
+            Heap_Pop (W, Heap_Size, Best_Idx);
 
             if W.Open_X (Best_Idx) = GX16 and then W.Open_Y (Best_Idx) = GY16 then
                Goal_Node := Best_Idx;
@@ -638,13 +746,7 @@ package body SoA.Pathfinding is
                    (Cell_Ok (I32 (NX), I32 (W.Open_Y (Best_Idx)))
                     and then Cell_Ok (I32 (W.Open_X (Best_Idx)), I32 (NY))))
                then
-                  Found_Slot := -1;
-                  for J in 0 .. Node_Count - 1 loop
-                     if W.Open_X (J) = NX and then W.Open_Y (J) = NY then
-                        Found_Slot := J;
-                        exit;
-                     end if;
-                  end loop;
+                  Found_Slot := Hash_Find (W, NX, NY);
                   if Found_Slot >= 0 then
                      if W.State (Found_Slot) = 1 and then
                         W.G_Score (Best_Idx) + Step_Cost < W.G_Score (Found_Slot)
@@ -653,6 +755,7 @@ package body SoA.Pathfinding is
                         W.F_Score (Found_Slot) := W.G_Score (Found_Slot) +
                           Heuristic (NX, NY, GX16, GY16);
                         W.Parent_Idx (Found_Slot) := I16 (Best_Idx);
+                        Heap_Decrease_Key (W, Found_Slot);
                      end if;
                   elsif Node_Count < Max_Nodes then
                      W.Open_X (Node_Count) := NX;
@@ -662,6 +765,8 @@ package body SoA.Pathfinding is
                        Heuristic (NX, NY, GX16, GY16);
                      W.Parent_Idx (Node_Count) := I16 (Best_Idx);
                      W.State (Node_Count) := 1;
+                     Hash_Insert (W, Node_Count);
+                     Heap_Push (W, Heap_Size, Node_Count);
                      Node_Count := Node_Count + 1;
                   end if;
                end if;

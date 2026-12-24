@@ -78,8 +78,39 @@ static pthread_mutex_t g_ma_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static_assert(SOA_AUDIO_RING_FRAMES >= SOA_AUDIO_PERIOD_FRAMES);
 
+static inline int64_t soa_trunc_shr16(int64_t v)
+{
+    return v < 0 ? -(int64_t)((-(uint64_t)v) >> 16) : (int64_t)((uint64_t)v >> 16);
+}
+
+static inline int32_t soa_trunc_shr15(int64_t v)
+{
+    return (int32_t)(v < 0 ? -(int64_t)((-(uint64_t)v) >> 15) : (int64_t)((uint64_t)v >> 15));
+}
+
 static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
                                     int16_t *out_stereo, uint32_t max_frames);
+
+/* round(256 * sin(i * pi / 512)) */
+static const uint16_t k_const_power_q8[257] = {
+      0,   2,   3,   5,   6,   8,   9,  11,  13,  14,  16,  17,  19,  20,  22,  24,
+     25,  27,  28,  30,  31,  33,  34,  36,  38,  39,  41,  42,  44,  45,  47,  48,
+     50,  51,  53,  55,  56,  58,  59,  61,  62,  64,  65,  67,  68,  70,  71,  73,
+     74,  76,  77,  79,  80,  82,  83,  85,  86,  88,  89,  91,  92,  94,  95,  97,
+     98,  99, 101, 102, 104, 105, 107, 108, 109, 111, 112, 114, 115, 117, 118, 119,
+    121, 122, 123, 125, 126, 128, 129, 130, 132, 133, 134, 136, 137, 138, 140, 141,
+    142, 144, 145, 146, 147, 149, 150, 151, 152, 154, 155, 156, 157, 159, 160, 161,
+    162, 164, 165, 166, 167, 168, 170, 171, 172, 173, 174, 175, 177, 178, 179, 180,
+    181, 182, 183, 184, 185, 186, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197,
+    198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 207, 208, 209, 210, 211, 212,
+    213, 214, 215, 215, 216, 217, 218, 219, 220, 220, 221, 222, 223, 224, 224, 225,
+    226, 227, 227, 228, 229, 229, 230, 231, 231, 232, 233, 233, 234, 235, 235, 236,
+    237, 237, 238, 238, 239, 239, 240, 241, 241, 242, 242, 243, 243, 244, 244, 245,
+    245, 245, 246, 246, 247, 247, 248, 248, 248, 249, 249, 249, 250, 250, 250, 251,
+    251, 251, 252, 252, 252, 252, 253, 253, 253, 253, 254, 254, 254, 254, 254, 255,
+    255, 255, 255, 255, 255, 255, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256,
+    256,
+};
 
 /* --- ADPCM Tables --- */
 static const int8_t soa_ima_index_table[16] = { -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8 };
@@ -595,12 +626,13 @@ static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak
                                        : atomic_load_explicit(&st->sfx_vol, memory_order_relaxed);
             if (bus_vol > 100u) bus_vol = 100u;
             if (sample_rate == 0) continue;
+            int32_t base_l_q15 = (int32_t)(((int64_t)gain_l * (int64_t)bus_vol * 32768LL + 12750LL) / (255LL * 100LL));
+            int32_t base_r_q15 = (int32_t)(((int64_t)gain_r * (int64_t)bus_vol * 32768LL + 12750LL) / (255LL * 100LL));
             uint64_t step = (uint64_t)v->pitch_q16 * v->sample_rate / sample_rate;
             if (step > UINT64_C(65536) * 256u) step = UINT64_C(65536) * 256u;
             if (step == 0) step = 1;
             bool pitched = step != 65536u;
             bool check_tail = !v->loop && !v->fading_out && ((uint64_t)v->total_frames * 65536u >= step * 257u);
-            uint64_t tail_thresh_q16 = step * 64u;
             if (pitched && v->frame_cursor == 0u) {
                 v->cur_l = 0; v->cur_r = 0;
                 if (!next_sample_stereo(st, v, raw, asset_sz, &v->prev_l, &v->prev_r)) continue;
@@ -608,33 +640,34 @@ static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak
                     v->cur_l = v->prev_l; v->cur_r = v->prev_r; v->last_interval = true;
                 } else if (!next_sample_stereo(st, v, raw, asset_sz, &v->cur_l, &v->cur_r)) continue;
             }
+            /* Remaining output frames at pos 0, capped beyond this chunk's tail reach. */
+            uint32_t tail_frames = 64u + chunk_sz;
+            if (check_tail) {
+                uint64_t rem_src = v->frame_cursor < v->total_frames ? v->total_frames - v->frame_cursor : 0u;
+                uint64_t rem_q16 = rem_src * 65536u;
+                if (pitched) {
+                    rem_q16 = (v->last_interval ? 1u : rem_src + 2u) * 65536u;
+                    rem_q16 = rem_q16 > v->frac_q16 ? rem_q16 - v->frac_q16 : 0u;
+                }
+                if (rem_q16 < step * (tail_frames - 1u)) tail_frames = (uint32_t)(rem_q16 / step);
+            }
             for (uint32_t pos = 0; pos < chunk_sz && v->active; ++pos) {
                 if (v->fading_out && v->fade_q16 == 0u) {
                     v->active = false;
                     break;
                 }
-                int32_t fade_scale = (int32_t)(v->fade_q16 >> 8);
-                if (check_tail) {
-                    uint64_t rem_q16 = 0u;
-                    if (!pitched) {
-                        uint64_t rem_src = v->frame_cursor < v->total_frames ? (uint64_t)(v->total_frames - v->frame_cursor) : 0u;
-                        rem_q16 = rem_src * 65536u;
-                    } else if (v->last_interval) {
-                        rem_q16 = v->frac_q16 < 65536u ? (uint64_t)(65536u - v->frac_q16) : 0u;
-                    } else {
-                        uint64_t rem_src = v->frame_cursor < v->total_frames ? (uint64_t)(v->total_frames - v->frame_cursor) : 0u;
-                        rem_q16 = (rem_src + 2u) * 65536u > (uint64_t)v->frac_q16 ? (rem_src + 2u) * 65536u - (uint64_t)v->frac_q16 : 0u;
-                    }
-                    if (rem_q16 < tail_thresh_q16) {
-                        uint32_t tail_scale = (uint32_t)((rem_q16 / step) * 4u);
-                        if (tail_scale < (uint32_t)fade_scale) fade_scale = (int32_t)tail_scale;
-                    }
+                uint32_t fade_idx = v->fade_q16 >> 8;
+                int32_t fade_scale = v->loop ? k_const_power_q8[fade_idx] : (int32_t)fade_idx;
+                if (tail_frames < pos + 64u) {
+                    uint32_t tail_left = tail_frames > pos ? tail_frames - pos : 0u;
+                    int32_t tail_scale = (int32_t)(tail_left * 4u);
+                    if (tail_scale < fade_scale) fade_scale = tail_scale;
                 }
                 int32_t l, r;
                 if (pitched) {
                     /* The cached pair brackets the fractional source phase. */
-                    l = (int32_t)v->prev_l + (int32_t)(((int64_t)v->cur_l - v->prev_l) * v->frac_q16 / 65536);
-                    r = (int32_t)v->prev_r + (int32_t)(((int64_t)v->cur_r - v->prev_r) * v->frac_q16 / 65536);
+                    l = (int32_t)v->prev_l + (int32_t)soa_trunc_shr16(((int64_t)v->cur_l - v->prev_l) * v->frac_q16);
+                    r = (int32_t)v->prev_r + (int32_t)soa_trunc_shr16(((int64_t)v->cur_r - v->prev_r) * v->frac_q16);
                     if (step > 65536u) {
                         l = (l + v->cur_l) / 2;
                         r = (r + v->cur_r) / 2;
@@ -645,8 +678,10 @@ static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak
                     l = sample_l;
                     r = sample_r;
                 }
-                st->scratch_mix[pos * 2u] += (int32_t)((int64_t)l * gain_l * fade_scale * bus_vol / (255 * 256 * 100));
-                st->scratch_mix[pos * 2u + 1u] += (int32_t)((int64_t)r * gain_r * fade_scale * bus_vol / (255 * 256 * 100));
+                int32_t eff_l = (base_l_q15 * fade_scale) >> 8;
+                int32_t eff_r = (base_r_q15 * fade_scale) >> 8;
+                st->scratch_mix[pos * 2u] += soa_trunc_shr15((int64_t)l * eff_l);
+                st->scratch_mix[pos * 2u + 1u] += soa_trunc_shr15((int64_t)r * eff_r);
                 if (v->fade_step != 0) {
                     int64_t fade = (int64_t)v->fade_q16 + v->fade_step;
                     if (fade <= 0) {

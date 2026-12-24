@@ -33,6 +33,13 @@ typedef struct SoaSortRenderItem {
     uint8_t  is_champ;
     uint8_t  blend_mode;
     uint16_t hp_pct;
+    const uint8_t *asset_data;
+    uint32_t asset_sz;
+    int32_t hp_bar_cx;
+    int16_t layered_idx; /* -1 when no resolved layer list is available */
+    uint8_t resolved_blend;
+    uint16_t resolved_tint;
+    bool layered_fallback;
 } SoaSortRenderItem;
 
 typedef struct SoaFloatingText {
@@ -154,6 +161,7 @@ void soa_draw_box_border_rgb565(
 
 void soa_lvl_render_pool_init(uint32_t threads);
 void soa_lvl_render_pool_shutdown(void);
+void soa_lvl_invalidate_floor_cache(void);
 
 void soa_lvl_render_world(
     const SoaPakMapping *pak,

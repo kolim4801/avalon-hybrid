@@ -51,6 +51,8 @@ package body SoA.World is
    Door_Triggers : array (0 .. 63) of U16 := (others => Invalid_Idx_U16);
    Last_Fog_Bytes : U64 := 0;
    Fog_Gen : U32 := 0;
+   Direct_Move_Accum : I32 := 0;
+   Pending_Quick_Heal : Boolean := False;
 
    type Saved_Container is record
       Map_Idx       : U32 := 0;
@@ -1298,6 +1300,8 @@ package body SoA.World is
       SoA.Arenas.Reset_Level_Arena;
       Reset_Entities;
       Reset_Level_Items;
+      Direct_Move_Accum := 0;
+      Pending_Quick_Heal := False;
       Cnv_State := (others => <>);
       Cnv_Speaker_Name_Id := 0;
 
@@ -1890,7 +1894,7 @@ package body SoA.World is
             S.Has_Oathword := False;
             S.Active_Charm_Mask := 0;
             S.Player_Pox_Id := Resolve_Hero_Pox (Ctx);
-            Set_Status (S, "Siege of Avalon v1.0.8 Ready", "Belagerung von Avalon v1.0.8 Bereit");
+            Set_Status (S, "Siege of Avalon v1.0.9 Ready", "Belagerung von Avalon v1.0.9 Bereit");
 
             if Has_Cfg and then Cfg.Start_Map_Hash /= 0 and then Ctx.Pak_Base /= System.Null_Address and then Has_Pak_Cache then
                Find_Map_By_Hash32 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cfg.Start_Map_Hash, Start_M, Found_M);
@@ -2062,6 +2066,7 @@ package body SoA.World is
       Trig : Lvl_Trigger;
       Attacked : Boolean := False;
       Stop : Boolean := False;
+      Direct_Move_Creep : Boolean := False;
       Wall_Hit : Boolean;
       Enemy_Stats : constant Combat_State := (others => <>);
       Item : Item_Instance;
@@ -2114,17 +2119,20 @@ package body SoA.World is
          S.Target_Npc_Slot := Invalid_Idx_U16;
          S.Target_Chest_Slot := Invalid_Idx_U16;
          declare
-            DX_64 : constant Integer_64 := Integer_64 (S.Direct_Move_X);
-            DY_64 : constant Integer_64 := Integer_64 (S.Direct_Move_Y);
-            Mag   : constant I32 := Isqrt (DX_64 * DX_64 + DY_64 * DY_64);
-            Spd   : constant I32 := I32'Max (1, I32'Min (4, (Mag * 4 + 63) / 127));
+            DX_64  : constant Integer_64 := Integer_64 (S.Direct_Move_X);
+            DY_64  : constant Integer_64 := Integer_64 (S.Direct_Move_Y);
+            Mag    : constant I32 := Isqrt (DX_64 * DX_64 + DY_64 * DY_64);
+            --  Carry the fractional speed in units of 1/127 pixel.
+            Budget : constant I32 := Direct_Move_Accum + I32'Min (Mag, 127) * 4;
+            Spd    : constant I32 := Budget / 127;
          begin
+            Direct_Move_Accum := Budget mod 127;
             X := Hero.X_Px + I32 (DX_64) * 2;
             Y := Hero.Y_Px + I32 (DY_64) * 2;
             Hero.Target_X := X; Hero.Target_Y := Y;
             Step_Toward (Ctx, S, Hero, X, Y, Spd, Allow_Nudge => True, Sticky_Facing => True);
             for I in Door_Auto_Cd'Range loop
-               exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
+               exit when Spd = 0 or else not Read_Trigger (Ctx, S, U16 (I), Trig);
                declare
                   Door_Bit : constant U64 := Shift_Left (U64'(1), I);
                   DCX, DCY : I32;
@@ -2149,7 +2157,9 @@ package body SoA.World is
                            Refresh_Fog (Ctx, S);
                            Enqueue_Audio (Ctx, Sfx_Door_Id, 200, Stereo_Pan (Hero.X_Px, DCX), 0);
                            Set_Status (S, "Door opened", "Tür geöffnet");
-                           if Hero.X_Px = Old_X and then Hero.Y_Px = Old_Y then
+                           if Hero.X_Px = Old_X and then Hero.Y_Px = Old_Y
+                             and then Hero.Sub_X = 0 and then Hero.Sub_Y = 0
+                           then
                               Step_Toward (Ctx, S, Hero, X, Y, Spd, Allow_Nudge => True, Sticky_Facing => True);
                            end if;
                         end if;
@@ -2159,6 +2169,7 @@ package body SoA.World is
                   end if;
                end;
             end loop;
+            Direct_Move_Creep := Spd = 0 or else Hero.Sub_X /= 0 or else Hero.Sub_Y /= 0;
          end;
          Stop := True;
          Dirty := True;
@@ -2267,7 +2278,10 @@ package body SoA.World is
          end loop;
          Set_Entity (Player_Ent, Hero, Ok);
          Refresh_Fog (Ctx, S);
-      elsif not Attacked and then Hero.Recovery_Ticks = 0 and then not ((S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0) and then (Hero.Sub_X /= 0 or else Hero.Sub_Y /= 0)) then Hero.Action := 0;
+      elsif Direct_Move_Creep then
+         Hero.Action := 6;
+      elsif not Attacked and then Hero.Recovery_Ticks = 0 then
+         Hero.Action := 0;
       end if;
       if Hero.Action /= Old_Action then
          if Hero.Action = 0 then
@@ -2619,6 +2633,8 @@ package body SoA.World is
    end Live_Tick;
 
    procedure Core_Tick (Ctx_Ptr : System.Address; Input_Ptr : System.Address) is
+      Stun_Action_Mask : constant U32 :=
+        In_Cast or In_Skill_1 or In_Skill_2 or In_Skill_3 or In_Skill_4 or In_Combat or In_Interact;
       Edge  : U32;
       Act   : U32;
       Rec   : Entity_Record;
@@ -2642,6 +2658,10 @@ package body SoA.World is
          S.Rng_Seed := S.Rng_Seed + 17;
 
          Get_Entity (Player_Ent, Rec, Has_P);
+         if S.Screen_Mode /= 2 or else not Has_P or else Rec.Hp <= 0 then
+            Direct_Move_Accum := 0;
+            Pending_Quick_Heal := False;
+         end if;
 
          if (Edge and In_Lang_Toggle) /= 0 then
             S.Campaign.Language := (if S.Campaign.Language = Lang_EN then Lang_DE else Lang_EN);
@@ -2703,10 +2723,9 @@ package body SoA.World is
                   Rec.Cast_Cooldown_Ticks := Rec.Cast_Cooldown_Ticks - 1;
                   Dirty := True;
                end if;
-               if (Rec.Recovery_Ticks > 0 or else Rec.CC_Ticks > 0)
-                 and then (Edge and (In_Cast or In_Skill_1 or In_Skill_2 or In_Skill_3 or In_Skill_4 or In_Combat)) /= 0
-               then
-                  Buffer_Action_During_Stun (Rec, Edge);
+               if Rec.Recovery_Ticks > 0 or else Rec.CC_Ticks > 0 then
+                  Buffer_Action_During_Stun (Rec, Edge and Stun_Action_Mask);
+                  Edge := Edge and not Stun_Action_Mask;
                end if;
                if Rec.CC_Ticks > 0 then
                   Rec.CC_Ticks := Rec.CC_Ticks - 1;
@@ -2717,6 +2736,14 @@ package body SoA.World is
                   Dirty := True;
                end if;
                if Rec.Recovery_Ticks = 0 and then Rec.CC_Ticks = 0 then
+                  if Pending_Quick_Heal then
+                     Set_Entity (Player_Ent, Rec, Ok);
+                     Pending_Quick_Heal := False;
+                     if C_Quick_Heal then
+                        Dirty := True;
+                     end if;
+                     Get_Entity (Player_Ent, Rec, Ok);
+                  end if;
                   Act := Consume_Buffered_Action (Rec);
                   if Act /= 0 then
                      Cast_Action (Ctx, S, Rec, Act, Inp.Mouse_X, Inp.Mouse_Y, Dirty);
@@ -2735,8 +2762,19 @@ package body SoA.World is
                      Dirty := True;
                   end if;
                   Cast_Action (Ctx, S, Rec, Edge, Inp.Mouse_X, Inp.Mouse_Y, Dirty);
+                  if ((Act or Edge) and In_Interact) /= 0 then
+                     Set_Entity (Player_Ent, Rec, Ok);
+                     if C_Interact_Nearest then
+                        Dirty := True;
+                     end if;
+                     Get_Entity (Player_Ent, Rec, Ok);
+                  end if;
                end if;
                Live_Tick (Ctx, S, Rec, Dirty);
+               if Rec.Hp <= 0 then
+                  Direct_Move_Accum := 0;
+                  Pending_Quick_Heal := False;
+               end if;
                --  Pause idle stance ticks so stationary frames sleep at ~0% CPU.
                if Dirty and then Has_Pak_Cache and then Ctx.Pak_Base /= System.Null_Address
                  and then Rec.Pox_Asset_Id /= Invalid_Asset_Id
@@ -3455,7 +3493,7 @@ package body SoA.World is
          end;
          SoA.Pathfinding.Find_Path (1, 2, 5, 2, 8, 8, Col_Addr, 64, Path_Res);
          if not Path_Res.Found
-           or else Path_Res.Count < 5
+           or else Path_Res.Count < 3
            or else Path_Res.X (0) /= 1
            or else Path_Res.Y (0) /= 2
            or else Path_Res.X (Natural (Path_Res.Count) - 1) /= 5
@@ -3463,11 +3501,21 @@ package body SoA.World is
          then
             return C_Bool'(False);
          end if;
-         for K in 0 .. Natural (Path_Res.Count) - 1 loop
-            if Path_Res.X (K) = 3 and then Path_Res.Y (K) <= 5 then
+         declare
+            Went_Around : Boolean := False;
+         begin
+            for K in 0 .. Natural (Path_Res.Count) - 1 loop
+               if Path_Res.X (K) = 3 and then Path_Res.Y (K) <= 5 then
+                  return C_Bool'(False);
+               end if;
+               if Path_Res.Y (K) >= 6 then
+                  Went_Around := True;
+               end if;
+            end loop;
+            if not Went_Around then
                return C_Bool'(False);
             end if;
-         end loop;
+         end;
 
          --  50 Reset_Level_Arena resets invalidate stale Entity_Handle
          Alloc_Entity (Kind_Enemy, Stale_H, Ok);
@@ -4827,6 +4875,10 @@ package body SoA.World is
             S : Save_World_Record with Address => Save_Ptr, Import => True;
          begin
             S.Screen_Mode := Screen;
+            if Screen /= 2 then
+               Direct_Move_Accum := 0;
+               Pending_Quick_Heal := False;
+            end if;
             Touch_Hud (S);
          end;
       end if;
@@ -5129,6 +5181,7 @@ package body SoA.World is
          if DX = 0 and then DY = 0
            and then (S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0)
          then
+            Direct_Move_Accum := 0;
             Get_Entity (Player_Ent, Hero, Ok);
             if Ok then
                Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px;
@@ -5228,6 +5281,8 @@ package body SoA.World is
          S.Target_Chest_Slot := Invalid_Idx_U16;
          S.Target_Enemy_Slot := Best_Slot;
          S.Direct_Move_X := 0; S.Direct_Move_Y := 0;
+         Direct_Move_Accum := 0;
+         Pending_Quick_Heal := False;
          if Best_Has_Los and then
            (Near (Hero.X_Px, Hero.Y_Px, Best_E.X_Px, Best_E.Y_Px, Radius)
             or else (not S.Gear.Using_Alt_Set and then Best_In_Cone))
@@ -5333,6 +5388,7 @@ package body SoA.World is
       if Save_Ptr = System.Null_Address then return; end if;
       declare S : Save_World_Record with Address => Save_Ptr, Import => True; begin
          S.Direct_Move_X := 0; S.Direct_Move_Y := 0;
+         Direct_Move_Accum := 0;
          Get_Entity (Player_Ent, Rec, Ok);
          if not Ok then return; end if;
          if S.Paused then
@@ -5473,6 +5529,12 @@ package body SoA.World is
          Aim_Y : constant Integer_64 := (if S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0
            then Integer_64 (S.Direct_Move_Y) else Integer_64 (Facing_Y (Natural (P_Rec.Facing mod 8))));
       begin
+         if S.Screen_Mode /= 2 or else P_Rec.Hp <= 0 then return C_Bool'(False); end if;
+         if P_Rec.Recovery_Ticks > 0 or else P_Rec.CC_Ticks > 0 then
+            Buffer_Action_During_Stun (P_Rec, In_Interact);
+            Set_Entity (Player_Ent, P_Rec, Ok);
+            return C_Bool'(False);
+         end if;
          for I in 0 .. 63 loop
             exit when not Read_Trigger (Ctx, S, U16 (I), Trig);
             if Trig.Kind = 2 then
@@ -5591,7 +5653,7 @@ package body SoA.World is
       begin
          if S.Screen_Mode /= 2 or else S.Paused then return C_Bool'(False); end if;
          Get_Entity (Player_Ent, Hero, Ok);
-         if not Ok or else Hero.Hp <= 0 or else Hero.CC_Ticks > 0 then return C_Bool'(False); end if;
+         if not Ok or else Hero.Hp <= 0 then return C_Bool'(False); end if;
 
          if Hero.Hp >= Hero.Max_Hp then
             Set_Status (S, "Already at full Health", "Bereits volle Lebenspunkte");
@@ -5607,6 +5669,10 @@ package body SoA.World is
             Set_Status (S, "Quick-Heal cooling down", "Schnellheilung lädt noch auf");
             Touch_Hud (S);
             return C_Bool'(False);
+         end if;
+         if Hero.Recovery_Ticks > 0 or else Hero.CC_Ticks > 0 then
+            Pending_Quick_Heal := True;
+            return C_Bool'(True);
          end if;
          Applied := I32'Min (Hero.Max_Hp - Hero.Hp, I32'Max (1, 12 + S.Combat.Mysticism));
          Hero.Hp := Hero.Hp + Applied;
@@ -6417,7 +6483,18 @@ package body SoA.World is
 
    function C_Interact_At (World_X : I32; World_Y : I32) return C_Bool is
    begin
-      return Parity_Api.Interact_At (World_X, World_Y);
+      if Save_Ptr = Null_Address then return C_Bool'(False); end if;
+      declare
+         S : Save_World_Record with Address => Save_Ptr, Import => True;
+         Was_Direct : constant Boolean := S.Direct_Move_X /= 0 or else S.Direct_Move_Y /= 0;
+         Result : constant C_Bool := Parity_Api.Interact_At (World_X, World_Y);
+      begin
+         if Was_Direct and then S.Direct_Move_X = 0 and then S.Direct_Move_Y = 0 then
+            Direct_Move_Accum := 0;
+            Pending_Quick_Heal := False;
+         end if;
+         return Result;
+      end;
    end C_Interact_At;
 
    procedure C_Get_Vault_Span (Out_Ptr : System.Address; Out_Bytes : System.Address) is

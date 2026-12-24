@@ -768,7 +768,7 @@ static void soa_radial(int16_t x, int16_t y, bool quadratic, float *dx, float *d
     float length = hypotf((float)x, (float)y);
     if (length <= 8000.0f) { *dx = 0.0f; *dy = 0.0f; return; }
     float strength = fminf(1.0f, (length - 8000.0f) / (32767.0f - 8000.0f));
-    if (quadratic) strength *= strength;
+    if (quadratic) strength = 0.25f * strength + 0.75f * strength * strength;
     *dx = (float)x / length * strength;
     *dy = (float)y / length * strength;
 }
@@ -1433,6 +1433,12 @@ bool soa_sdl_present_dirty(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const S
 }
 
 bool soa_sdl_present_ex(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaGlesRect *dirty_rect, const SoaGlesWorldFx *world_fx) {
+    return soa_sdl_present_overlays(p, fb_rgb565, dirty_rect, world_fx, NULL, NULL);
+}
+
+bool soa_sdl_present_overlays(SoaSdlPlatform *p, const uint16_t *fb_rgb565,
+                              const SoaGlesRect *dirty_rect, const SoaGlesWorldFx *world_fx,
+                              const SoaGlesOverlay *perf_ov, const SoaGlesOverlay *cursor_ov) {
     if (!p || !p->initialized) return false;
     if (p->headless) return true;
     if (!fb_rgb565) return false;
@@ -1469,9 +1475,10 @@ bool soa_sdl_present_ex(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaG
                 tdirty = true;
             }
         }
-        if (!soa_gles_present_ex((SoaGlesContext *)p->gles_ctx, fb_rgb565, p->width, p->height,
+        if (!soa_gles_present_overlays((SoaGlesContext *)p->gles_ctx, fb_rgb565, p->width, p->height,
                                     dirty_rect, world_fx, ring_rects, ring_n, toast_vis ? g_toast_px : NULL,
-                                    SOA_TOAST_W, SOA_TOAST_H, toast_x, 12, draw_width, tdirty)) {
+                                    SOA_TOAST_W, SOA_TOAST_H, toast_x, 12, draw_width, tdirty,
+                                    perf_ov, cursor_ov)) {
             return false;
         }
         if (tdirty) p->toast_dirty = false;
@@ -1479,6 +1486,8 @@ bool soa_sdl_present_ex(SoaSdlPlatform *p, const uint16_t *fb_rgb565, const SoaG
         return true;
     }
     (void)world_fx;
+    (void)perf_ov;
+    (void)cursor_ov;
     if (!p->renderer) return false;
     if (!p->texture && !soa_sdl_apply_display(p, p->width, p->height)) return false;
     if (!p->toast_tex) (void)soa_prepare_toast_texture(p);

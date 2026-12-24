@@ -234,13 +234,16 @@ void soa_pox_blit_span_fast(uint16_t *dst, const uint16_t *src, uint32_t count, 
 
 bool soa_pox_blit_frame(const SoaPakMapping *pak, uint32_t pox_asset_id, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
 {
-    if (!pak || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) {
-        return false;
-    }
-    if ((size_t)fb_h > SIZE_MAX / sizeof(*fb_rgb565) / (size_t)fb_w) return false;
-
+    if (!pak || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) return false;
     uint32_t asset_sz = 0;
     const uint8_t *data = soa_pak_asset_ptr(pak, pox_asset_id, &asset_sz);
+    return soa_pox_blit_frame_ptr(data, asset_sz, frame_idx, screen_x, screen_y, light_rgb565, blend_mode, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, out_pixels_drawn);
+}
+
+bool soa_pox_blit_frame_ptr(const uint8_t *data, uint32_t asset_sz, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
+{
+    if (!fb_rgb565 || fb_w <= 0 || fb_h <= 0) return false;
+    if ((size_t)fb_h > SIZE_MAX / sizeof(*fb_rgb565) / (size_t)fb_w) return false;
     if (!data || asset_sz < sizeof(SoaPoxHeader)) {
         return false;
     }
@@ -397,89 +400,85 @@ static bool soa_is_layer_back(const SoaPoxHeader *hdr, uint16_t frame_idx)
     return (hdr->back_layer_mask[frame_idx >> 3] & (1u << (frame_idx & 7))) != 0;
 }
 
-SOA_COLD_OS bool soa_pox_blit_character_layered(const SoaPakMapping *pak, uint32_t pox_alc_asset_id, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, const uint32_t equip_overrides[17], uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
+static void soa_resolved_add(SoaResolvedLayered *out, const uint8_t *data, uint32_t size)
 {
-    if (!pak || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) {
-        return false;
-    }
+    out->layer_data[out->count] = data;
+    out->layer_size[out->count] = size;
+    ++out->count;
+}
 
+bool soa_pox_resolve_character_layered(const SoaPakMapping *pak, uint32_t pox_alc_asset_id, uint16_t frame_idx, const uint32_t equip_overrides[17], SoaResolvedLayered *out)
+{
+    if (!out) return false;
+    out->count = 0;
+    if (!pak) return false;
     uint32_t asset_sz = 0;
     const uint8_t *data = soa_pak_asset_ptr(pak, pox_alc_asset_id, &asset_sz);
-    if (!data || asset_sz < sizeof(SoaPoxHeader)) {
-        return false;
-    }
-
-    const SoaPoxHeader *hdr = (const SoaPoxHeader *)data;
-    if (hdr->magic != 0x31584F50u) {
-        return false;
-    }
-
-    uint32_t layer_assets[17];
-    for (int i = 0; i < 17; ++i) {
-        if (equip_overrides && equip_overrides[i] != SOA_INVALID_ASSET_ID) {
-            layer_assets[i] = equip_overrides[i];
-        } else {
-            layer_assets[i] = hdr->layer_equip_asset_ids[i];
-        }
-    }
-
-    uint32_t head_id = hdr->head_asset_id;
-    uint32_t active_id_10 = layer_assets[10];
+    if (!data || asset_sz < sizeof(SoaPoxHeader)) return false;
+    SoaPoxHeader hdr;
+    memcpy(&hdr, data, sizeof(hdr));
+    if (hdr.magic != 0x31584F50u) return false;
 
     static const int layer_order[17] = { 0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 12, 14, 15, 16 };
-
-    uint64_t total_drawn = 0;
-
-    /* 1. Draw back layers */
-    for (int idx = 0; idx < 17; ++idx) {
-        int slot = layer_order[idx];
-        uint32_t aid = layer_assets[slot];
-        if (aid != SOA_INVALID_ASSET_ID) {
-            uint32_t lsz = 0;
-            const uint8_t *ldata = soa_pak_asset_ptr(pak, aid, &lsz);
-            const SoaPoxHeader *lh = (ldata && lsz >= sizeof(SoaPoxHeader)) ? (const SoaPoxHeader *)ldata : NULL;
-            if (soa_is_layer_back(lh, frame_idx)) {
-                if (!soa_pox_blit_frame(pak, aid, frame_idx, screen_x, screen_y, light_rgb565, blend_mode, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, &total_drawn)) {
-                    return false;
-                }
+    uint32_t layer_assets[17];
+    const uint8_t *layer_data[17];
+    uint32_t layer_size[17];
+    bool back[17];
+    for (int i = 0; i < 17; ++i) {
+        layer_assets[i] = equip_overrides && equip_overrides[i] != SOA_INVALID_ASSET_ID
+            ? equip_overrides[i] : hdr.layer_equip_asset_ids[i];
+        layer_data[i] = NULL;
+        layer_size[i] = 0;
+        back[i] = false;
+        if (layer_assets[i] != SOA_INVALID_ASSET_ID) {
+            layer_data[i] = soa_pak_asset_ptr(pak, layer_assets[i], &layer_size[i]);
+            if (layer_data[i] && layer_size[i] >= sizeof(SoaPoxHeader)) {
+                SoaPoxHeader layer_hdr;
+                memcpy(&layer_hdr, layer_data[i], sizeof(layer_hdr));
+                back[i] = soa_is_layer_back(&layer_hdr, frame_idx);
             }
         }
     }
-
-    /* 2. Naked asset */
-    if (hdr->naked_asset_id != SOA_INVALID_ASSET_ID) {
-        if (!soa_pox_blit_frame(pak, hdr->naked_asset_id, frame_idx, screen_x, screen_y, light_rgb565, blend_mode, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, &total_drawn)) {
-            return false;
-        }
+    for (int i = 0; i < 17; ++i) {
+        int slot = layer_order[i];
+        if (layer_assets[slot] != SOA_INVALID_ASSET_ID && back[slot])
+            soa_resolved_add(out, layer_data[slot], layer_size[slot]);
     }
-
-    /* 3. Head asset (if not slot 10) */
-    if (head_id != SOA_INVALID_ASSET_ID && head_id != active_id_10) {
-        if (!soa_pox_blit_frame(pak, head_id, frame_idx, screen_x, screen_y, light_rgb565, blend_mode, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, &total_drawn)) {
-            return false;
-        }
+    if (hdr.naked_asset_id != SOA_INVALID_ASSET_ID) {
+        uint32_t size = 0;
+        const uint8_t *ptr = soa_pak_asset_ptr(pak, hdr.naked_asset_id, &size);
+        soa_resolved_add(out, ptr, size);
     }
-
-    /* 4. Draw front layers */
-    for (int idx = 0; idx < 17; ++idx) {
-        int slot = layer_order[idx];
-        uint32_t aid = layer_assets[slot];
-        if (aid != SOA_INVALID_ASSET_ID) {
-            uint32_t lsz = 0;
-            const uint8_t *ldata = soa_pak_asset_ptr(pak, aid, &lsz);
-            const SoaPoxHeader *lh = (ldata && lsz >= sizeof(SoaPoxHeader)) ? (const SoaPoxHeader *)ldata : NULL;
-            if (!soa_is_layer_back(lh, frame_idx)) {
-                if (!soa_pox_blit_frame(pak, aid, frame_idx, screen_x, screen_y, light_rgb565, blend_mode, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, &total_drawn)) {
-                    return false;
-                }
-            }
-        }
+    if (hdr.head_asset_id != SOA_INVALID_ASSET_ID && hdr.head_asset_id != layer_assets[10]) {
+        uint32_t size = 0;
+        const uint8_t *ptr = soa_pak_asset_ptr(pak, hdr.head_asset_id, &size);
+        soa_resolved_add(out, ptr, size);
     }
-
-    if (out_pixels_drawn) {
-        *out_pixels_drawn = total_drawn;
+    for (int i = 0; i < 17; ++i) {
+        int slot = layer_order[i];
+        if (layer_assets[slot] != SOA_INVALID_ASSET_ID && !back[slot])
+            soa_resolved_add(out, layer_data[slot], layer_size[slot]);
     }
     return true;
+}
+
+bool soa_pox_blit_resolved_layered(const SoaResolvedLayered *res, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
+{
+    if (!res || res->count > 19 || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) return false;
+    uint64_t total_drawn = 0;
+    for (uint8_t i = 0; i < res->count; ++i) {
+        if (!soa_pox_blit_frame_ptr(res->layer_data[i], res->layer_size[i], frame_idx, screen_x, screen_y, light_rgb565, blend_mode, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, &total_drawn)) return false;
+    }
+    if (out_pixels_drawn) *out_pixels_drawn = total_drawn;
+    return true;
+}
+
+bool soa_pox_blit_character_layered(const SoaPakMapping *pak, uint32_t pox_alc_asset_id, uint16_t frame_idx, int16_t screen_x, int16_t screen_y, uint16_t light_rgb565, SoaBlendMode blend_mode, const uint32_t equip_overrides[17], uint16_t *fb_rgb565, int32_t fb_w, int32_t fb_h, int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1, uint64_t *out_pixels_drawn)
+{
+    if (!pak || !fb_rgb565 || fb_w <= 0 || fb_h <= 0) return false;
+    SoaResolvedLayered res;
+    if (!soa_pox_resolve_character_layered(pak, pox_alc_asset_id, frame_idx, equip_overrides, &res)) return false;
+    return soa_pox_blit_resolved_layered(&res, frame_idx, screen_x, screen_y, light_rgb565, blend_mode, fb_rgb565, fb_w, fb_h, clip_x0, clip_y0, clip_x1, clip_y1, out_pixels_drawn);
 }
 
 SOA_COLD_OS bool soa_write_rgb565_ppm(const char *path, const uint16_t *fb_rgb565, int32_t w, int32_t h)
