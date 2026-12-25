@@ -56,20 +56,23 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 
 Stripped binary sizes (`FORBIDDEN_SYMS=[]`, 0 warnings): `build/release/avalon` **601,872 B** (`402aaa054416b51bc0548db42360ddc2d7174afa3a2476568dd4bc0a16fe59db`) · `soa-pack` **166,696 B** · `avalon-setup-gui` **43,912 B**; `build/aarch64/avalon` **601,704 B** (`1e0d4156792baad3d4a9abb4bf429aa2037017594416b5959c4b6e9f1237bfda`) · `soa-pack` **199,464 B** · `avalon-setup-gui` **68,576 B**.
 
-Khadas VIM1S cool-start session (`39.4°C → 40.6°C`) · `SOA_HEADLESS_NOSLEEP=1` · `--frames 120` headless · median of 3 · `/proc/uptime` 10 ms precision:
+Khadas VIM1S cool-start session (`38.7°C → 40.3°C`; `16:9 fx=auto` settled at `40.7°C`) · deployed `v1.2.0` binary above · `SOA_HEADLESS_NOSLEEP=1` · `SOA_RENDER_THREADS=4` (`1` for the 1T baseline) · `--frames 120` headless · median of 3 · `/proc/uptime` 10 ms precision:
 
 | Mode | Median | FPS |
 | --- | ---: | ---: |
-| 4:3 4T `--fx off` | 1,850 ms | 64.86 FPS |
-| 4:3 4T `--fx auto` | 1,900 ms | 63.16 FPS |
-| 4:3 4T `--fx high` | 1,960 ms | 61.22 FPS |
-| 4:3 4T `--fx ultra` | 1,970 ms | 60.91 FPS |
-| 4:3 `--borders` 4T `--fx auto` | 1,910 ms | 62.83 FPS |
-| 4:3 `--borders` 4T `--fx ultra` | 1,990 ms | 60.30 FPS |
-| 16:9 4T `--fx off` | 2,230 ms | 53.81 FPS |
-| 16:9 4T `--fx auto` | 2,310 ms | 51.95 FPS |
-| 16:9 4T `--fx high` | 2,370 ms | 50.63 FPS |
-| 16:9 4T `--fx ultra` | 2,390 ms | 50.21 FPS |
+| 4:3 1T `--fx off` | 1,880 ms | 63.83 FPS |
+| 4:3 4T `--fx off` | 1,070 ms | 112.15 FPS |
+| 4:3 4T `--fx auto` | 1,130 ms | 106.19 FPS |
+| 4:3 4T `--fx high` | 1,340 ms | 89.55 FPS |
+| 4:3 4T `--fx ultra` | 1,420 ms | 84.51 FPS |
+| 4:3 `--borders` 4T `--fx auto` | 1,270 ms | 94.49 FPS |
+| 4:3 `--borders` 4T `--fx ultra` | 1,430 ms | 83.92 FPS |
+| 16:9 4T `--fx off` | 1,370 ms | 87.59 FPS |
+| 16:9 4T `--fx auto` | 1,400 ms | 85.71 FPS |
+| 16:9 4T `--fx high` | 1,510 ms | 79.47 FPS |
+| 16:9 4T `--fx ultra` | 1,590 ms | 75.47 FPS |
+
+The 4:3 4T `--fx off` result is +90 ms (+0.75 ms/frame) vs `v1.1.0` (980 ms, 122.45 FPS): cold files use `-Oz` to stay below 600 KiB on both arches, while `lvl_render.o` uses `-Os` and `pox_blit.o` uses `-O3`.
 
 Deployed v1.2.0 SHA-256: `1e0d4156792baad3d4a9abb4bf429aa2037017594416b5959c4b6e9f1237bfda`.
 
