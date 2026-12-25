@@ -946,18 +946,30 @@ void soa_ui_render_panel_overlay(
             for (uint32_t i = 0; i < n; ++i) {
                 int x = pan_x + 40 + (int)(i % 6) * 100, y = 90 + (int)(i / 6) * 50;
                 draw_spell_glyph(pak, spells[i].glyph_idx, x, y, !spells[i].learned, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-                if (i == ui->spell_sel) focus_outline(fb_rgb565, fb_w, fb_h, x, y, 96, 46);
                 for (int q = 0; q < 4; ++q) if (quick[q] == spells[i].id) {
+                    if (spells[i].learned) {
+                        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x + 2, y + 2, 92, 1, 0xC588u);
+                        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x + 2, y + 43, 92, 1, 0xC588u);
+                        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x + 2, y + 2, 1, 42, 0xC588u);
+                        soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x + 93, y + 2, 1, 42, 0xC588u);
+                    }
                     snprintf(line, sizeof(line), "[%d]", q + 1);
                     soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, x + 34, y, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+                }
+                if (i == ui->spell_sel) {
+                    soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x, y, 96, 2, 0xFFE0u);
+                    soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x, y + 44, 96, 2, 0xFFE0u);
+                    soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x, y, 2, 46, 0xFFE0u);
+                    soa_fill_rect_rgb565(fb_rgb565, fb_w, fb_h, x + 94, y, 2, 46, 0xFFE0u);
                 }
                 if (spells[i].learned) snprintf(line, sizeof(line), "OK");
                 else snprintf(line, sizeof(line), "%u TP", (unsigned)spells[i].tp_cost);
                 soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, x + 34, y + 18, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
             }
-            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, pan_x + 40, 348, 600, 110, 0x5288, 0x2104);
+            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, pan_x + 40, 348, 600, 110, 0xDED3, 0x6B05);
             if (ui->spell_sel < n) {
                 const SoaSpellSnap *s = &spells[ui->spell_sel];
+                /* 0xFFFF is neutral multiplicative tint (bmp_font.c); SOA_BFNT_13 glyphs are dark ink. */
                 soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 48, 352, s->name, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
                 soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13, pan_x + 48, pan_x + 630, 370, 405, s->info, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
                 snprintf(line, sizeof(line), de ? "Mana %u  Abklingzeit %.1fs  Aktiv %.1fs" : "Mana %u  Cooldown %.1fs  Buff %.1fs", (unsigned)s->mana_cost, s->cooldown_ticks / 25.0, s->buff_rem_ticks / 25.0);

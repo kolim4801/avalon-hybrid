@@ -88,6 +88,18 @@ static bool parse_visual(const char *value, uint8_t *mode)
     return false;
 }
 
+static bool parse_fx_level(const char *v, uint8_t *out)
+{
+    static const char *const names[] = { "off", "auto", "high", "ultra" };
+    for (uint8_t i = 0; i < 4u; ++i) {
+        if (strcmp(v, names[i]) == 0 || (v[0] == (char)('0' + i) && v[1] == '\0')) {
+            *out = i;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool parse_aspect(const char *value, uint8_t *mode)
 {
     static const char *const names[] = { "4:3", "16:10", "16:9" };
@@ -546,6 +558,17 @@ static void render_headless_frame(
     soa_sdl_present(sdl, fb_rgb565);
 }
 
+static uint8_t map_biome_for_reverb_preset(uint8_t preset)
+{
+    switch (preset) {
+    case SOA_REVERB_HALL: return 1u;
+    case SOA_REVERB_CAVERN: return 2u;
+    case SOA_REVERB_ETHEREAL: return 3u;
+    case SOA_REVERB_COURTYARD:
+    default: return 0u;
+    }
+}
+
 static void update_reverb_map(SoaAudioStream *audio, const SoaPakMapping *pak, uint32_t id, uint8_t mode) {
     uint32_t len = 0;
     const char *name = soa_pak_string_ptr(pak, id, SOA_LANG_EN, &len);
@@ -554,7 +577,9 @@ static void update_reverb_map(SoaAudioStream *audio, const SoaPakMapping *pak, u
     if (len >= sizeof(buf)) len = sizeof(buf) - 1u;
     if (len) memcpy(buf, name, len);
     buf[len] = '\0';
-    soa_audio_set_reverb(audio, mode, soa_audio_preset_for_map(buf));
+    uint8_t preset = soa_audio_preset_for_map(buf);
+    soa_audio_set_reverb(audio, mode, preset);
+    soa_lvl_set_biome(map_biome_for_reverb_preset(preset));
 }
 
 int main(int argc, char **argv)
@@ -562,6 +587,8 @@ int main(int argc, char **argv)
     const char *pak_path = "/srv/storage/tmp/avalon_base_1.pak";
     uint8_t lang_arg = SOA_LANG_EN;
     uint8_t reverb_mode = 1;
+    uint8_t fx_level = 1u;
+    bool fx_override = false;
     uint32_t boot_flags = 0;
     bool headless = false;
     bool perf_overlay = false;
@@ -595,10 +622,14 @@ int main(int argc, char **argv)
              strcmp(argv[i], "--import-sav") == 0 ||
              strcmp(argv[i], "--map-name") == 0 || strcmp(argv[i], "--screen") == 0 ||
              strcmp(argv[i], "--save-dir") == 0 || strcmp(argv[i], "--visual") == 0 ||
-             strcmp(argv[i], "--aspect") == 0 || strcmp(argv[i], "--touch-overlay") == 0 || strcmp(argv[i], "--reverb") == 0) && i + 1 >= argc) {
+             strcmp(argv[i], "--aspect") == 0 || strcmp(argv[i], "--touch-overlay") == 0 || strcmp(argv[i], "--reverb") == 0 || strcmp(argv[i], "--fx") == 0) && i + 1 >= argc) {
             fprintf(stderr, "Missing value for %s\n", argv[i]); return 1;
         }
-        if (strcmp(argv[i], "--reverb") == 0) {
+        if (strcmp(argv[i], "--fx") == 0) {
+            const char *v = argv[++i];
+            if (!parse_fx_level(v, &fx_level)) { fprintf(stderr, "Invalid --fx value: %s\n", v); return 1; }
+            fx_override = true;
+        } else if (strcmp(argv[i], "--reverb") == 0) {
             const char *v = argv[++i];
             if (!strcmp(v, "off")) reverb_mode = 0;
             else if (!strcmp(v, "auto")) reverb_mode = 1;
@@ -702,6 +733,16 @@ int main(int argc, char **argv)
     int32_t fb_h = legacy_framebuffer ? 480 : 600;
 
     if (!frames_set && (headless || dump_ppm != NULL)) max_frames = 1;
+
+    if (!fx_override) {
+        const char *fx_env = getenv("SOA_FX");
+        if (fx_env != NULL) {
+            if (!parse_fx_level(fx_env, &fx_level)) { fprintf(stderr, "Invalid SOA_FX value: %s\n", fx_env); return 1; }
+        } else if (headless && dump_ppm == NULL && max_frames >= 0) {
+            fx_level = 0u;
+        }
+    }
+    soa_lvl_set_fx_level(fx_level);
 
     uint8_t *slab = (uint8_t *)mmap(NULL, SOA_SLAB_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (slab == MAP_FAILED) return 1;
@@ -977,6 +1018,9 @@ int main(int argc, char **argv)
         uint32_t fade_start_ms = 0;
         uint32_t shake_start_ms = 0u;
         uint32_t shake_until_ms = 0u;
+        uint32_t shock_start_ms = 0u;
+        int32_t shock_x = 0, shock_y = 0;
+        bool shock_active = false;
         int32_t pan_off_x = 0, pan_off_y = 0;
         int64_t scout_rem_x = 0, scout_rem_y = 0;
         uint32_t hold_move_next_ms = 0;
@@ -1354,6 +1398,11 @@ int main(int argc, char **argv)
                     if (fx[i].kind == 1u) {
                         shake_start_ms = now_ms;
                         shake_until_ms = now_ms + 120u;
+                        if (fx_level >= 2u) {
+                            shock_start_ms = now_ms;
+                            shock_x = fx[i].x; shock_y = fx[i].y;
+                            shock_active = true;
+                        }
                     }
                 }
                 if (st.cur_map_idx != last_map_idx || st.lvl_asset_id != last_lvl_idx) {
@@ -1635,6 +1684,31 @@ int main(int argc, char **argv)
                     .subpix_x = 0.0f, .subpix_y = 0.0f,
                     .fade_alpha = gpu_world_fx_ok ? fade_alpha : 0u
                 };
+                if (st.screen_mode == SOA_SCREEN_IN_GAME && fx_level > 0u) {
+                    int32_t lm_w = 0, lm_h = 0;
+                    const uint8_t *lm = soa_lvl_get_lightmap(&lm_w, &lm_h);
+                    world_fx.fx_level = fx_level;
+                    world_fx.biome = soa_lvl_get_biome();
+                    world_fx.sharp_bilinear = (disp.visual_mode == SOA_VISUAL_LINEAR || disp.visual_mode == SOA_VISUAL_SHARP) ? 1u : 0u;
+                    world_fx.time_s = (float)(now_ms % 600000u) * 0.001f;
+                    world_fx.lightmap_rgb = lm;
+                    world_fx.lm_w = lm_w;
+                    world_fx.lm_h = lm_h;
+                    uint32_t shock_age = now_ms - shock_start_ms;
+                    if (shock_active && fx_level >= 2u && shock_age < 280u && vp_w > 0 && vp_h > 0) {
+                        world_fx.shock_alpha = (uint8_t)(180u * (280u - shock_age) / 280u);
+                        world_fx.shock_u = (float)((int64_t)shock_x - ui.cam_x) / (float)vp_w;
+                        world_fx.shock_v = (float)((int64_t)shock_y - ui.cam_y) / (float)vp_h;
+                    } else if (shock_age >= 280u) shock_active = false;
+                }
+                if (ui.active_panel != SOA_PANEL_NONE || st.cnv_active) {
+                    world_fx.fx_level = 0u;
+                    world_fx.lightmap_rgb = NULL;
+                    world_fx.lm_w = 0;
+                    world_fx.lm_h = 0;
+                    world_fx.shock_alpha = 0u;
+                    world_fx.sharp_bilinear = 0u;
+                }
                 if (subpix_mode) {
                     float sx = cam_clamped_fx - (float)ui.cam_x;
                     float sy = cam_clamped_fy - (float)ui.cam_y;
@@ -1644,7 +1718,8 @@ int main(int argc, char **argv)
                     world_fx.subpix_y = fabsf(sy) < 1e-4f ? 0.0f : sy;
                 }
                 bool use_world_fx = gpu_world_fx_ok && (world_fx.fade_alpha > 0u ||
-                    world_fx.subpix_x != 0.0f || world_fx.subpix_y != 0.0f);
+                    world_fx.subpix_x != 0.0f || world_fx.subpix_y != 0.0f ||
+                    world_fx.fx_level > 0u || world_fx.lightmap_rgb != NULL || world_fx.shock_alpha > 0u);
                 bool use_cursor_ov = gpu_world_fx_ok && !hide_sw_cursor_logical && g_cursor_rgba_ready;
                 SoaGlesOverlay cursor_ov = {g_cursor_rgba, 32, 32, mx, my, 32, 32, cursor_ov_dirty};
                 uint64_t t_pres0 = soa_mono_ns();

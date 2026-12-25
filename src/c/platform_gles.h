@@ -19,6 +19,14 @@ typedef struct SoaGlesWorldFx {
     float subpix_x; /* [-0.5, +0.5], 0 in Sharp/Integer or when stopped */
     float subpix_y; /* [-0.5, +0.5], 0 in Sharp/Integer or when stopped */
     uint8_t fade_alpha; /* 0=normal, 1..255 darken */
+    uint8_t fx_level; /* 0=off, 1=auto, 2=high, 3=ultra */
+    uint8_t biome; /* 0=courtyard, 1=hall, 2=cavern, 3=ethereal */
+    uint8_t sharp_bilinear;
+    uint8_t shock_alpha;
+    float time_s;
+    float shock_u, shock_v; /* normalized world-screen coordinates */
+    const uint8_t *lightmap_rgb; /* RGB888, lm_w * lm_h * 3 bytes */
+    int32_t lm_w, lm_h;
 } SoaGlesWorldFx;
 
 typedef struct SoaGlesOverlay {

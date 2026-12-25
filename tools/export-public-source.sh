@@ -54,5 +54,5 @@ GIT_AUTHOR_NAME='avalon-hybrid Contributors' \
 GIT_AUTHOR_EMAIL='noreply@goodoldgames.dev' \
 GIT_COMMITTER_NAME='avalon-hybrid Contributors' \
 GIT_COMMITTER_EMAIL='noreply@goodoldgames.dev' \
-    git -C "$stage" -c core.hooksPath=/dev/null commit -q -m 'Initial public source import (Mega-Avalon v1.1.0)'
+    git -C "$stage" -c core.hooksPath=/dev/null commit -q -m 'Initial public source import (Mega-Avalon v1.2.0)'
 mv -T -- "$stage" "$out"

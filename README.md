@@ -1,4 +1,4 @@
-# avalon-hybrid — Mega-Avalon v1.1.0
+# avalon-hybrid — Mega-Avalon v1.2.0
 
 A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bilingual SoAmigos Anthology campaign set.
 
@@ -6,11 +6,13 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 
 `avalon-hybrid` is `GPL-3.0-or-later` clean-room software. It ships **zero** original game data, artwork, maps, audio, dialogue, videos, or original executables. To play, you need your own legal copy of [Siege of Avalon: Anthology on GOG](https://www.gog.com/game/siege_of_avalon_anthology). This is an independent non-commercial preservation project by **Hedgehog Studios**, unaffiliated with Digital Tome, SNEG, or GOG.com. See [LEGAL.md](LEGAL.md).
 
-## Official Links (v1.0.9)
+## Official Links (v1.2.0)
 
-- Website, Guides & Downloads (`v1.0.0 .. v1.0.9`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
+- Website, Guides & Downloads (`v1.0.0 .. v1.2.0`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
 - Good Old Games Dev Portal: https://goodoldgames.dev
 - Documentation Subpages: [Guides & Screenshots](https://goodoldgames.dev/en/page/siege-of-avalon-guides-and-screenshots) · [7 Bilingual Mods](https://goodoldgames.dev/en/page/siege-of-avalon-mods-and-campaigns) · [D2 ARPG & Combat](https://goodoldgames.dev/en/page/siege-of-avalon-arpg-and-mechanics) · [Engine & Controls](https://goodoldgames.dev/en/page/siege-of-avalon-architecture-and-controls) · [Changelog & Credits](https://goodoldgames.dev/en/page/siege-of-avalon-changelog-and-credits)
+- YouTube v1.1.0 Deep-Dive (1:46): https://youtu.be/E92DNJsQHM0
+- YouTube v1.1.0 Short (0:26): https://youtube.com/shorts/l0J3gIMFY0Q
 - YouTube Deep-Dive (2:47): https://www.youtube.com/watch?v=rM7n_u1JdK0
 - YouTube Companion Short (0:28): https://youtube.com/shorts/1BISLfCPxPk
 - Earlier 9:00 Walkthrough: https://www.youtube.com/watch?v=hUoAsi7Aops
@@ -20,8 +22,9 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 - Support / Donate: [Donate & Support](https://goodoldgames.dev/en/page/donate)
 - Public Source Repository: [kolim4801/avalon-hybrid](https://github.com/kolim4801/avalon-hybrid)
 
-## Key Features (v1.1.0)
+## Key Features (v1.2.0)
 
+- **v1.2.0 Cinematic HD-2D & Spellbook Polish:** GPU post-processing (sharp-bilinear, CRT aperture grille/halation, biome grading, IGN RGB565 de-banding, bloom, specular glints, crypt mist, god-rays, water ripples, shockwave distortion, UI panel bypass) · quarter-res `los16` dynamic lightmap · grounded contact shadows, fog/LOS-masked additive halos & weather particles, and ground decals under foreground sprites · `--fx off|auto|high|ultra` / `SOA_FX` · warm parchment Spellbook description box with dark ink and bronze `[1]`–`[4]` quick-cast borders · `< 600 KiB` stripped on both arches via `DT_RELR` + `-Oz`/`-Os`/`-O3`. See [CHANGELOG.md](CHANGELOG.md) for verification and benchmarks.
 - **v1.1.0 Complete Original Parity:** Typed combat and full statistics · authentic 30-spell Spellbook · dual-grid merchant trading · expanded conversation opcodes · Win32 save import and automatic skippable cutscenes · zero-heap Q15 SFX room reverb (`--reverb off|auto|high`) with map presets and micro SFX pitch/volume jitter. See [CHANGELOG.md](CHANGELOG.md) for verification and benchmarks.
 - **v1.0.9 Smoothness:** Scrollable floor cache and work-stealing render strips · faster pathfinding and layered blits · GLES fence/PBO pipelining · smoother idle wake and controls · optimized audio mixing and DRM-KMS scanout.
 - **v1.0.8 Smoothness & Responsiveness:** Low-latency adaptive ALSA DMA (`512×3`, `32.0 ms` total buffer vs `170.7 ms`, automatic runtime xrun step-up to `1024×3`, lock-free stats, `15 ms` worker wait, `512×3` miniaudio fallback) · zero-copy NEON/SSE2 RLE blitter (unaligned `vld1q_u8` / `movdqu` loads directly from mmap'd `.pak`, zero `span_buf`/`tmp_src`/`tmp_dst` stack copies, blend-specialized loops) · zero per-frame `glGetError()` stalls and `GL_UNPACK_ROW_LENGTH` direct dirty-rect upload, GPU map-transition fade (`u_fx`), sub-pixel camera scrolling in Linear/CRT modes clamped strictly inside the world rect, and post-swap `glFinish()` low-latency VSync sync (disable with `SOA_GL_NOSYNC=1`) · minimap terrain cache (`soa_core_get_fog_gen()` invalidation, zero inner divisions), per-frame entity position/fog cache (`O(1)` same-slot fast path), and cached tile-light lookups for hero & entities · directional forward-cone (±45°, `96 px`) soft combat/interact magnetism for gamepad and touch tap magnetism (mouse clicks untouched) · `--perf` / `SOA_PERF=1` / `F8` / `Shift+F9` frametime HUD (`1%` low ms, CPU/GL ms, live audio buffer fill & xruns; bare `F9` stays Quick Load).
@@ -47,7 +50,30 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 - **JA2-Style Display Modes, Seamless Parchment Widescreen, Gamepad & Touch:** `F10` panel; `Shift+F11` for Linear, Sharp Pixel, Integer Sharp or CRT Scanlines; `Alt+F11` for `4:3` `800x600`, `16:10` `960x600` or `16:9` `1064x600`; `F11`/`Alt+Enter` fullscreen; `Ctrl+F11` stretch; `N` minimap. SDL2 controller bindings: Left Stick/D-Pad, Right Stick, A/B/X/Y, LT+A/B/X/Y, LB swap, RB/RT cast, Start pause, LB+Start display, Back inventory, LB+Back mods, L3 stats and R3 minimap. Touch supports tap, long-press, pan and pinch.
 - **Original-Style 4:3 Citadel Parchment Borders & Pillarbox Touchscreen Controls:** Centered 800x600 4:3 presentation framed inside 1064x600 with 132px bottombar.bmp parchment side panels, screen-matched crimson-mahogany stone (menus) and carved bronze-wood (in-game) trims, and engraved sepia plaques (Decorative Folio mode for mouse/gamepad, and the v1.0.2 innovative zero-duplicate 4:3 Touch Bezel removing duplicate HUD buttons (`Inv`, `Char`, `Map`, `Cast`, `Save`, double `Disp`) while adding context-aware `BORDER_TOUCH_GAME`, `BORDER_TOUCH_DIALOGUE` (Choices `1-6`), and `BORDER_TOUCH_PANEL` (`Close` / `Confirm` / `Swap`), Instant Right-Click Tap Latch, Dual-Mode Compass Rose (Walk vs. Scout camera panning even while paused + auto recenter), Stealth Sync, Companion Doctrine, Loot Labels, `2x2` Quick-Cast `5-8`, Live `EN/DE` toggle, and Smart Action). Toggled via F10 Display (4:3 Borders), `--borders` / `--no-borders`, `--touch-overlay on|off|auto`, or `SOA_BORDERS`. Widescreen `16:10` (`960x600`) and `16:9` (`1064x600`) stay 100% border-free.
 - **Pure-C11 SDL2 Setup Wizard (`avalon-setup-gui`) & Offline `.run` / `.tar.gz` Installers:** `--cli` supports `--gog-installer`, `--original`, `--data-dir`, `--mods-dir`, `--lang`, `--ruleset`, `--visual`, `--aspect`, `--fullscreen`, `--no-launcher`, `--game-dir`, `--cover-overwrite` and `--force`.
-- **Platform Status:** `v1.1.0` is live-verified on Khadas VIM1S ARM64 (Mali-G31 Panfrost). MSI Claw was offline during the rollout and remains verified on `v1.0.6`.
+- **Platform Status:** `v1.2.0` is live-verified on Khadas VIM1S ARM64 (Mali-G31 Panfrost). MSI Claw was offline during the rollout and remains verified on `v1.0.6`.
+
+## v1.2.0 Cinematic HD-2D & VIM1S Benchmark
+
+Stripped binary sizes (`FORBIDDEN_SYMS=[]`, 0 warnings): `build/release/avalon` **601,872 B** (`402aaa054416b51bc0548db42360ddc2d7174afa3a2476568dd4bc0a16fe59db`) · `soa-pack` **166,696 B** · `avalon-setup-gui` **43,912 B**; `build/aarch64/avalon` **601,704 B** (`1e0d4156792baad3d4a9abb4bf429aa2037017594416b5959c4b6e9f1237bfda`) · `soa-pack` **199,464 B** · `avalon-setup-gui` **68,576 B**.
+
+Khadas VIM1S cool-start session (`39.4°C → 40.6°C`) · `SOA_HEADLESS_NOSLEEP=1` · `--frames 120` headless · median of 3 · `/proc/uptime` 10 ms precision:
+
+| Mode | Median | FPS |
+| --- | ---: | ---: |
+| 4:3 4T `--fx off` | 1,850 ms | 64.86 FPS |
+| 4:3 4T `--fx auto` | 1,900 ms | 63.16 FPS |
+| 4:3 4T `--fx high` | 1,960 ms | 61.22 FPS |
+| 4:3 4T `--fx ultra` | 1,970 ms | 60.91 FPS |
+| 4:3 `--borders` 4T `--fx auto` | 1,910 ms | 62.83 FPS |
+| 4:3 `--borders` 4T `--fx ultra` | 1,990 ms | 60.30 FPS |
+| 16:9 4T `--fx off` | 2,230 ms | 53.81 FPS |
+| 16:9 4T `--fx auto` | 2,310 ms | 51.95 FPS |
+| 16:9 4T `--fx high` | 2,370 ms | 50.63 FPS |
+| 16:9 4T `--fx ultra` | 2,390 ms | 50.21 FPS |
+
+Deployed v1.2.0 SHA-256: `1e0d4156792baad3d4a9abb4bf429aa2037017594416b5959c4b6e9f1237bfda`.
+
+Live smoke (`--fx ultra --perf`): `gles2-direct (Mali-G31 (Panfrost); OpenGL ES 3.1 Mesa 25.0.7-2+deb13u1; hw=1; vsync=1; unpack_row=1; fence=1; pbo=1)` · `alsa-mmap-hw (dev=default; rate=48000; period=512; periods=3; buf=1536)` · `/mnt/games ext4 (ro,noatime)` · `RO_STATE=1/1` · `PS_AFTER=NONE`.
 
 ## v1.0.9 Smoothness & VIM1S Benchmark
 
@@ -110,11 +136,11 @@ Live 4s smoke: `gles2-direct (Mali-G31 (Panfrost); OpenGL ES 3.1 Mesa 25.0.7-2+d
 
 ## Quick Start (.run Setup Wizard)
 ```sh
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.9-linux-x86_64.run &&
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.0.9-SHA256SUMS-x86_64.txt &&
-grep '  avalon-native-port-1.0.9-linux-x86_64\.run$' avalon-native-port-1.0.9-SHA256SUMS-x86_64.txt | sha256sum -c - &&
-chmod +x avalon-native-port-1.0.9-linux-x86_64.run &&
-./avalon-native-port-1.0.9-linux-x86_64.run
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.2.0-linux-x86_64.run &&
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.2.0-SHA256SUMS-x86_64.txt &&
+grep '  avalon-native-port-1.2.0-linux-x86_64\.run$' avalon-native-port-1.2.0-SHA256SUMS-x86_64.txt | sha256sum -c - &&
+chmod +x avalon-native-port-1.2.0-linux-x86_64.run &&
+./avalon-native-port-1.2.0-linux-x86_64.run
 ```
 
 ## Build from source
@@ -151,6 +177,8 @@ The runtime accepts these exact options from `src/c/main.c`:
 | `--ruleset` | `classic` or `arpg` |
 | `--difficulty` | `blood` or `doom` (default is Siege) |
 | `--visual` | `linear`, `sharp`, `integer`, or `crt` |
+| `--fx` | Cinematic HD-2D FX tier: `off`, `auto`, `high`, or `ultra` (`SOA_FX` env) |
+| `--reverb` | Zero-heap Q15 SFX room reverb: `off`, `auto`, or `high` |
 | `--aspect` | `4:3`, `16:10`, or `16:9` |
 | `--fullscreen`, `--windowed` | fullscreen selection |
 | `--stretch`, `--no-stretch` | stretch selection |

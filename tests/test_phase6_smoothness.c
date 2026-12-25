@@ -2352,6 +2352,42 @@ cleanup:
     return result;
 }
 
+static int check_v120_graphics(const SoaPakMapping *pak, const SoaCoreState *st,
+                               uint16_t *fb, int32_t fb_w, int32_t fb_h) {
+    const uint8_t old_fx = soa_lvl_get_fx_level(), old_biome = soa_lvl_get_biome();
+    int32_t lw = 0, lh = 0;
+    alignas(16) static uint8_t scratch[2048u * sizeof(SoaSortRenderItem) + 64u];
+    const SoaRenderView view = {.now_ms = 2000u};
+    CHECK(old_fx == 0u && soa_lvl_get_lightmap(&lw, &lh) == NULL);
+    soa_lvl_set_fx_level(1u);
+    soa_lvl_set_biome(2u);
+    CHECK(soa_lvl_get_fx_level() == 1u && soa_lvl_get_biome() == 2u);
+    CHECK(soa_lvl_get_lightmap(&lw, &lh) == NULL);
+    soa_lvl_spawn_decal(st->player_x, st->player_y, 0u, 1000u);
+    for (unsigned i = 0; i < 80u; ++i)
+        soa_lvl_spawn_decal(st->player_x, st->player_y, 0u, 1000u);
+    soa_lvl_set_fx_level(3u);
+    memset(fb, 0, (size_t)fb_w * (size_t)fb_h * sizeof(*fb));
+    soa_lvl_render_world_ex(pak, st, NULL, 0u, 0u, 0u, 0u, 0u, scratch, sizeof(scratch),
+                            fb, fb_w, fb_h, fb_w, fb_h, &view);
+    CHECK(soa_lvl_get_lightmap(&lw, &lh) != NULL && lw == 120 && lh == 75);
+    bool nonzero = false;
+    for (size_t i = 0; i < (size_t)fb_w * (size_t)fb_h; ++i) nonzero |= fb[i] != 0u;
+    CHECK(nonzero);
+    soa_lvl_set_fx_level(2u);
+    soa_lvl_set_biome(0u);
+    soa_lvl_render_world_ex(pak, st, NULL, 0u, 0u, 0u, 0u, 0u, scratch, sizeof(scratch),
+                            fb, fb_w, fb_h, fb_w, fb_h, &view);
+    CHECK(soa_lvl_get_lightmap(&lw, &lh) != NULL);
+    soa_lvl_set_fx_level(0u);
+    soa_lvl_set_biome(0u);
+    soa_lvl_reset_fx_state();
+    CHECK(soa_lvl_get_lightmap(&lw, &lh) == NULL);
+    soa_lvl_set_fx_level(old_fx);
+    soa_lvl_set_biome(old_biome);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *pak_path = argc > 1 ? argv[1] : "/srv/storage/tmp/avalon_base_1.pak";
     const char *avalon_bin = argc > 2 ? argv[2] : "build/release/avalon";
@@ -2405,6 +2441,32 @@ int main(int argc, char **argv) {
     CHECK(check_v108_upgrades(pak_path, avalon_bin) == 0);
     CHECK(check_v109_upgrades(pak_path) == 0);
     CHECK(check_v110_parity(pak_path) == 0);
+    SoaPakMapping pak = {0};
+    CHECK(soa_pak_open(&pak, pak_path));
+    alignas(16) static uint8_t slab[SOA_SLAB_BYTES];
+    uint8_t *queues = slab + SOA_STATIC_CAP + SOA_SAVE_CAP + SOA_LEVEL_CAP;
+    SoaSharedContext ctx = {
+        .pak_base = pak.base, .pak_size = pak.size,
+        .static_arena = slab, .static_cap = SOA_STATIC_CAP,
+        .save_slab = slab + SOA_STATIC_CAP, .save_cap = SOA_SAVE_CAP,
+        .level_arena = slab + SOA_STATIC_CAP + SOA_SAVE_CAP, .level_cap = SOA_LEVEL_CAP,
+        .world_draw_queue = (SoaDrawCmd *)queues, .world_draw_cap = 2048u,
+        .hud_draw_queue = (SoaDrawCmd *)(queues + 32768u), .hud_draw_cap = 512u,
+        .audio_queue = (SoaAudioCmd *)(queues + 40960u), .audio_cap = 128u,
+        .prefetch_map_asset_id = SOA_INVALID_ASSET_ID,
+    };
+    soa_init();
+    CHECK(soa_core_init(&ctx));
+    soa_core_start_new_game(1, 1, 0, SOA_LANG_EN);
+    CHECK(soa_core_trigger_campaign_action(1, 1));
+    const SoaInputState inp = {.tick_dt_ms = 40u};
+    soa_core_tick(&ctx, &inp);
+    SoaCoreState st;
+    soa_core_get_state(&st);
+    static uint16_t fb[400u * 300u];
+    CHECK(check_v120_graphics(&pak, &st, fb, 400, 300) == 0);
+    soa_final();
+    soa_pak_close(&pak);
     printf("PHASE6_SMOOTHNESS_OK\n");
     return 0;
 }

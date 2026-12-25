@@ -19,6 +19,13 @@ typedef struct SoaHeroAppearance {
 
 void soa_lvl_set_hero_appearance(const SoaHeroAppearance *app);
 void soa_lvl_get_hero_appearance(SoaHeroAppearance *out_app);
+void soa_lvl_set_fx_level(uint8_t level);
+uint8_t soa_lvl_get_fx_level(void);
+void soa_lvl_set_biome(uint8_t biome);
+uint8_t soa_lvl_get_biome(void);
+void soa_lvl_spawn_decal(int32_t wx, int32_t wy, uint8_t kind, uint32_t now_ms);
+const uint8_t *soa_lvl_get_lightmap(int32_t *out_w, int32_t *out_h);
+void soa_lvl_reset_fx_state(void);
 
 typedef struct SoaSortRenderItem {
     int32_t  world_y;

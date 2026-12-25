@@ -100,6 +100,8 @@ struct SoaGlesContext {
     GLuint prog;
     GLuint vbo;
     GLuint tex[2];
+    GLuint lm_tex;
+    int lm_w, lm_h;
     GLuint toast_tex;
     GLuint perf_tex, cursor_tex;
     int perf_tw, perf_th, cursor_tw, cursor_th;
@@ -114,6 +116,7 @@ struct SoaGlesContext {
     GLint u_tex;
     GLint u_crt;
     GLint u_world, u_world_clamp, u_fx;
+    GLint u_lm_tex, u_fx2, u_grade, u_shock, u_texsz;
     int log_w;
     int log_h;
     uint8_t tex_idx;
@@ -468,21 +471,61 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
         "varying vec2 v_uv;\n"
         "void main() { v_uv = u_src.xy + a_p * u_src.zw; gl_Position = vec4(u_dst.xy + a_p * u_dst.zw, 0.0, 1.0); }\n";
     static const char *const kFs =
-        "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
-        "precision highp float;\n"
-        "#else\n"
-        "precision mediump float;\n"
-        "#endif\n"
-        "varying vec2 v_uv; uniform sampler2D u_tex;\n"
-        "uniform vec4 u_crt; uniform vec4 u_world; uniform vec4 u_world_clamp; uniform vec4 u_fx;\n"
-        "void main() { vec2 uv = v_uv; float in_world = 0.0;\n"
-        "if (u_fx.w > 0.5 && v_uv.x >= u_world.x && v_uv.x < u_world.z && v_uv.y >= u_world.y && v_uv.y < u_world.w) {\n"
-        "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
-        "uv = clamp(v_uv + u_fx.xy, u_world_clamp.xy, u_world_clamp.zw);\n"
-        "#endif\n"
-        "in_world = 1.0; }\n"
-        "vec4 c = texture2D(u_tex, uv); if (in_world > 0.5) c.rgb *= u_fx.z;\n"
-        "if (u_crt.x > 0.0) { float s = 1.0 - u_crt.x * (0.5 - 0.5 * sin(v_uv.y * u_crt.y * 6.2831853)); c.rgb *= s; } gl_FragColor = c; }\n";
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;"
+        "\n#else\nprecision mediump float;"
+        "\n#endif\nvarying vec2 v_uv;"
+        "uniform sampler2D u_tex,u_lm_tex;"
+        "uniform vec4 u_crt,u_world,u_world_clamp,u_fx,u_fx2,u_grade,u_shock,u_texsz;"
+        "float L(vec3 c){return dot(c,vec3(0.299,0.587,0.114));"
+        "}void main(){vec2 uv=v_uv;"
+        "float iw=0.0;"
+        "if(u_fx.w>0.5 && v_uv.x>=u_world.x && v_uv.x<u_world.z && v_uv.y>=u_world.y && v_uv.y<u_world.w){iw=1.0;"
+        "uv=clamp(uv + u_fx.xy,u_world_clamp.xy,u_world_clamp.zw);"
+        "if(u_grade.w>0.5){vec2 p=uv*u_texsz.xy,pf=floor(p)+ 0.5,f=p - pf;"
+        "uv=(pf + clamp(f*3.0,-0.5,0.5))*u_texsz.zw;"
+        "}if(u_shock.z>0.001){vec2 ct=mix(u_world.xy,u_world.zw,u_shock.xy);"
+        "vec2 d=uv - ct;"
+        "float ds=length(d),rg=exp(-abs(ds - 0.16)*35.0);"
+        "uv +=d/max(ds,0.0001)*sin(ds*80.0 - u_fx2.w*12.0)*rg*u_shock.z*0.004;"
+        "}uv=clamp(uv,u_world_clamp.xy,u_world_clamp.zw);"
+        "if(u_fx2.x>=2.5){vec3 wa=texture2D(u_tex,uv).rgb;"
+        "if(wa.b>wa.r*1.3 && wa.b>wa.g*1.05 && wa.b<0.72)uv.x +=sin(uv.y*120.0 + u_fx2.w*3.0)*u_texsz.z*0.35;"
+        "}uv=clamp(uv,u_world_clamp.xy,u_world_clamp.zw);"
+        "}vec4 c=texture2D(u_tex,uv);"
+        "if(iw>0.5 && u_fx2.x>=0.5){float lum=L(c.rgb);"
+        "if(u_fx2.x>=1.5){vec2 dx=vec2(u_texsz.z*1.5,0.0),dy=vec2(0.0,u_texsz.w*1.5);"
+        "vec3 b=texture2D(u_tex,clamp(uv + dx,u_world_clamp.xy,u_world_clamp.zw)).rgb;"
+        "b +=texture2D(u_tex,clamp(uv - dx,u_world_clamp.xy,u_world_clamp.zw)).rgb;"
+        "b +=texture2D(u_tex,clamp(uv + dy,u_world_clamp.xy,u_world_clamp.zw)).rgb;"
+        "b +=texture2D(u_tex,clamp(uv - dy,u_world_clamp.xy,u_world_clamp.zw)).rgb;"
+        "b*=0.25;"
+        "c.rgb +=b*max(L(b)- 0.68,0.0)*(u_fx2.x>=2.5?0.55:0.35);"
+        "}if(u_fx2.x>=2.5){float nx=L(texture2D(u_tex,clamp(uv + vec2(u_texsz.z,0.0),u_world_clamp.xy,u_world_clamp.zw)).rgb)- lum;"
+        "float ny=L(texture2D(u_tex,clamp(uv + vec2(0.0,u_texsz.w),u_world_clamp.xy,u_world_clamp.zw)).rgb)- lum;"
+        "vec3 n=normalize(vec3(-nx*2.0,-ny*2.0,1.0));"
+        "vec3 lt=normalize(vec3(sin(u_fx2.w*1.7)*0.4,cos(u_fx2.w*1.3)*0.3,0.85));"
+        "c.rgb +=vec3(1.0,0.82,0.6)*pow(max(dot(n,lt),0.0),8.0)*0.07*lum;"
+        "}vec2 wp=clamp((uv - u_world.xy)/max(u_world.zw - u_world.xy,vec2(0.0001)),0.0,1.0);"
+        "if(u_fx2.y>0.5){vec3 lm=texture2D(u_lm_tex,wp).rgb;"
+        "c.rgb*=mix(vec3(1.0),lm*1.45,u_fx2.x>=2.5?0.65:0.42);"
+        "}if(u_fx2.x>=1.5 && u_fx2.z>=1.5){float bd=smoothstep(0.25,0.65,wp.y)*(1.0 - smoothstep(0.85,1.0,wp.y));"
+        "float mi=(sin(wp.x*12.0 + u_fx2.w*0.3)+ sin(wp.x*21.0 - wp.y*8.0 - u_fx2.w*0.2)+ 2.0)*0.012*bd;"
+        "c.rgb +=vec3(0.65,0.72,1.0)*mi;"
+        "}if(u_fx2.x>=2.5 && u_fx2.z<0.5){float ra=pow(max(sin(wp.x*18.0 + wp.y*7.0 + u_fx2.w*0.1),0.0),8.0);"
+        "c.rgb +=vec3(1.0,0.8,0.5)*ra*(1.0 - wp.y)*0.025;"
+        "}c.rgb=clamp((c.rgb - 0.5)*u_shock.w + 0.5,0.0,1.0)*u_grade.rgb;"
+        "c.rgb=clamp(c.rgb,0.0,1.0);"
+        "float ign=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))- 0.5;"
+        "c.rgb +=ign*vec3(1.0/63.0,1.0/127.0,1.0/63.0);"
+        "vec2 co=abs(wp*2.0 - 1.0);"
+        "c.rgb*=1.0 - u_crt.w*smoothstep(0.5,2.0,dot(co,co));"
+        "}if(iw>0.5)c.rgb*=u_fx.z;"
+        "if(u_crt.x>0.0){float sc=1.0 - u_crt.x*(0.5 - 0.5*sin(v_uv.y*u_crt.y*6.2831853));"
+        "vec3 gr=1.0 - u_crt.z*(0.5 + 0.5*cos(gl_FragCoord.x*2.0943951 + vec3(0.0,2.0943951,4.1887902)));"
+        "vec2 ed=abs(v_uv*2.0 - 1.0);"
+        "c.rgb*=sc*gr*(1.0 - u_crt.w*0.5*smoothstep(0.5,2.0,dot(ed,ed)));"
+        "}gl_FragColor=vec4(clamp(c.rgb,0.0,1.0),c.a);"
+        "}";
 
     GLuint vs = compile_shader(GL_VERTEX_SHADER, kVs);
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFs);
@@ -521,6 +564,11 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
     g_gles.u_world = g_gl.glGetUniformLocation(g_gles.prog, "u_world");
     g_gles.u_world_clamp = g_gl.glGetUniformLocation(g_gles.prog, "u_world_clamp");
     g_gles.u_fx = g_gl.glGetUniformLocation(g_gles.prog, "u_fx");
+    g_gles.u_lm_tex = g_gl.glGetUniformLocation(g_gles.prog, "u_lm_tex");
+    g_gles.u_fx2 = g_gl.glGetUniformLocation(g_gles.prog, "u_fx2");
+    g_gles.u_grade = g_gl.glGetUniformLocation(g_gles.prog, "u_grade");
+    g_gles.u_shock = g_gl.glGetUniformLocation(g_gles.prog, "u_shock");
+    g_gles.u_texsz = g_gl.glGetUniformLocation(g_gles.prog, "u_texsz");
 
     static const float kQuad[8] = {
         0.0f, 0.0f,
@@ -571,6 +619,7 @@ void soa_gles_shutdown(SoaGlesContext *ctx) {
             }
             if (ctx->perf_tex) g_gl.glDeleteTextures(1, &ctx->perf_tex);
             if (ctx->cursor_tex) g_gl.glDeleteTextures(1, &ctx->cursor_tex);
+            if (ctx->lm_tex) g_gl.glDeleteTextures(1, &ctx->lm_tex);
         }
         if (g_gl.glDeleteBuffers) {
             if (ctx->vbo) g_gl.glDeleteBuffers(1, &ctx->vbo);
@@ -869,13 +918,63 @@ bool soa_gles_present_overlays(SoaGlesContext *ctx, const uint16_t *fb_rgb565, i
     g_gl.glBindBuffer(GL_ARRAY_BUFFER, ctx->vbo);
     g_gl.glEnableVertexAttribArray(0);
     g_gl.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-    g_gl.glUniform1i(ctx->u_tex, 0);
+    if (ctx->u_tex >= 0) g_gl.glUniform1i(ctx->u_tex, 0);
+    if (ctx->u_lm_tex >= 0) g_gl.glUniform1i(ctx->u_lm_tex, 1);
+    bool has_lm = false;
+    if (world_fx && world_fx->lightmap_rgb && world_fx->lm_w > 0 && world_fx->lm_h > 0) {
+        g_gl.glActiveTexture(GL_TEXTURE1);
+        if (!ctx->lm_tex) g_gl.glGenTextures(1, &ctx->lm_tex);
+        if (ctx->lm_tex) {
+            g_gl.glBindTexture(GL_TEXTURE_2D, ctx->lm_tex);
+            apply_tex_params(true);
+            if (ctx->has_unpack_row_length) g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            if (ctx->lm_w != world_fx->lm_w || ctx->lm_h != world_fx->lm_h)
+                g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, world_fx->lm_w, world_fx->lm_h,
+                                  0, GL_RGB, GL_UNSIGNED_BYTE, world_fx->lightmap_rgb);
+            else
+                g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, world_fx->lm_w, world_fx->lm_h,
+                                     GL_RGB, GL_UNSIGNED_BYTE, world_fx->lightmap_rgb);
+            g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+            if (g_gl.glGetError() == GL_NO_ERROR) {
+                ctx->lm_w = world_fx->lm_w;
+                ctx->lm_h = world_fx->lm_h;
+                has_lm = true;
+            } else {
+                ctx->lm_w = ctx->lm_h = 0;
+                while (g_gl.glGetError() != GL_NO_ERROR) {}
+            }
+        }
+        g_gl.glActiveTexture(GL_TEXTURE0);
+    }
     float max_lines = (float)vh * 0.5f;
     float crt_lines = ((float)ctx->log_h <= max_lines) ? (float)ctx->log_h : max_lines;
-    g_gl.glUniform4f(ctx->u_crt, ctx->crt ? 0.16f : 0.0f, crt_lines, 0.0f, 0.0f);
+    static const float grades[4][5] = {
+        {1.03f, 1.01f, 0.97f, 1.04f, 0.10f},
+        {1.05f, 0.99f, 0.92f, 1.06f, 0.16f},
+        {0.94f, 0.98f, 1.07f, 1.08f, 0.24f},
+        {1.02f, 0.97f, 1.10f, 1.09f, 0.20f}
+    };
+    unsigned biome = world_fx && world_fx->biome < 4 ? world_fx->biome : 0;
+    const float *grade = grades[biome];
+    float vignette = world_fx && world_fx->fx_level ? grade[4] : (ctx->crt ? 0.10f : 0.0f);
+    if (ctx->u_crt >= 0) g_gl.glUniform4f(ctx->u_crt, ctx->crt ? 0.16f : 0.0f, crt_lines,
+                                           ctx->crt ? 0.08f : 0.0f, vignette);
     g_gl.glUniform4f(ctx->u_fx, 0.0f, 0.0f, 1.0f, 0.0f);
+    if (ctx->u_fx2 >= 0) g_gl.glUniform4f(ctx->u_fx2, world_fx ? (float)world_fx->fx_level : 0.0f,
+                                          has_lm ? 1.0f : 0.0f, (float)biome,
+                                          world_fx ? world_fx->time_s : 0.0f);
+    if (ctx->u_grade >= 0) g_gl.glUniform4f(ctx->u_grade, grade[0], grade[1], grade[2],
+                                           world_fx && world_fx->sharp_bilinear ? 1.0f : 0.0f);
+    if (ctx->u_shock >= 0) g_gl.glUniform4f(ctx->u_shock, world_fx ? world_fx->shock_u : 0.0f,
+                                           world_fx ? world_fx->shock_v : 0.0f,
+                                           world_fx ? (float)world_fx->shock_alpha / 255.0f : 0.0f, grade[3]);
+    if (ctx->u_texsz >= 0) g_gl.glUniform4f(ctx->u_texsz, (float)fb_w, (float)fb_h,
+                                           1.0f / (float)fb_w, 1.0f / (float)fb_h);
     if (world_fx && world_fx->world_w > 0 && world_fx->world_h > 0 &&
-        (world_fx->fade_alpha > 0 || world_fx->subpix_x != 0.0f || world_fx->subpix_y != 0.0f)) {
+        (world_fx->fx_level > 0 || world_fx->fade_alpha > 0 || world_fx->subpix_x != 0.0f ||
+         world_fx->subpix_y != 0.0f || world_fx->shock_alpha > 0 || world_fx->lightmap_rgb ||
+         world_fx->sharp_bilinear)) {
         int64_t x0 = SDL_max(0, SDL_min((int64_t)world_fx->world_x, (int64_t)fb_w));
         int64_t x1 = SDL_max(0, SDL_min((int64_t)world_fx->world_x + world_fx->world_w, (int64_t)fb_w));
         int64_t y0 = SDL_max(0, SDL_min((int64_t)world_fx->world_y, (int64_t)fb_h));
@@ -899,6 +998,8 @@ bool soa_gles_present_overlays(SoaGlesContext *ctx, const uint16_t *fb_rgb565, i
     g_gl.glUniform4f(ctx->u_src, 0.0f, 1.0f, 1.0f, -1.0f);
     g_gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     g_gl.glUniform4f(ctx->u_fx, 0.0f, 0.0f, 1.0f, 0.0f);
+    if (ctx->u_fx2 >= 0) g_gl.glUniform4f(ctx->u_fx2, 0.0f, 0.0f, 0.0f, 0.0f);
+    if (ctx->u_shock >= 0) g_gl.glUniform4f(ctx->u_shock, 0.0f, 0.0f, 0.0f, 1.0f);
 
     draw_rgba_overlay(ctx, &ctx->perf_tex, &ctx->perf_tw, &ctx->perf_th, perf_ov);
 
