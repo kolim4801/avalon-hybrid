@@ -61,6 +61,26 @@ static void blit_bmp_alpha(
     }
 }
 
+static void draw_spell_glyph(const SoaPakMapping *pak, unsigned glyph_idx, int32_t dx, int32_t dy,
+                             bool dim, uint16_t *fb, int32_t fb_w, int32_t fb_h,
+                             int32_t clip_x1, int32_t clip_y1) {
+    if (!pak || !fb || glyph_idx >= 50) return;
+    uint32_t aid = soa_pak_find_asset_by_name(pak, "interface/spellglyphs.bmp"), size = 0;
+    const uint8_t *data = aid == SOA_INVALID_ASSET_ID ? NULL : soa_pak_asset_ptr(pak, aid, &size);
+    if (!data || size < sizeof(SoaBmpHeader)) return;
+    const SoaBmpHeader *h = (const SoaBmpHeader *)data;
+    if (h->magic != SOA_BMP_MAGIC || h->width != 800 || h->height != 64 ||
+        sizeof(*h) + 800u * 64u * sizeof(uint16_t) > size) return;
+    const uint16_t *pix = (const uint16_t *)(data + sizeof(*h));
+    for (int32_t y = 0; y < 32; ++y) for (int32_t x = 0; x < 32; ++x) {
+        int32_t px = dx + x, py = dy + y;
+        if (px < 0 || py < 0 || px >= fb_w || py >= fb_h || px >= clip_x1 || py >= clip_y1) continue;
+        uint16_t v = pix[(glyph_idx / 25u * 32u + (unsigned)y) * 800u + glyph_idx % 25u * 32u + (unsigned)x];
+        if ((h->flags & SOA_BMP_FLAG_COLORKEY) && v == h->transparent_rgb565) continue;
+        fb[(size_t)py * (size_t)fb_w + (size_t)px] = dim ? (uint16_t)((v >> 1) & 0x7BEFu) : v;
+    }
+}
+
 static void blit_inv_icon_centered(
     const SoaPakMapping *pak, const char *asset_name,
     int32_t cx, int32_t cy, uint16_t tint_rgb565,
@@ -377,7 +397,7 @@ void soa_ui_render_panel_overlay(
     int32_t vp_w,
     int32_t vp_h)
 {
-    if (!ui || !st || !fb_rgb565 || ui->active_panel == SOA_PANEL_NONE) {
+    if (!ui || !st || !fb_rgb565) {
         return;
     }
 
@@ -387,10 +407,69 @@ void soa_ui_render_panel_overlay(
 
     switch ((SoaPanelId)ui->active_panel) {
         case SOA_PANEL_NONE:
-            return;
+            break;
+
+        case SOA_PANEL_MERCHANT: {
+            SoaItemSnap items[80], bp[120]; uint32_t prices[80];
+            uint32_t n = soa_core_get_merchant_items(items, prices, 80);
+            uint32_t bn = soa_core_get_backpack_items(bp, 120);
+            if (n > 80) n = 80;
+            if (bn > 120) bn = 120;
+            soa_ui_draw_bmp_bilingual(pak, st->lang, "merchant.bmp", pan_x, 0, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_GOLD, pan_x + 30, 25, de ? "Händler" : "Merchant", 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            snprintf(line, sizeof(line), de ? "%u Kronen" : "%u Crowns", (unsigned)st->crowns);
+            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 320, 40, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            int zone = ui->merch_zone, focus = ui->merch_focus;
+            if (ui->mouse_x >= pan_x + 30 && ui->mouse_x < pan_x + 286 && ui->mouse_y >= 100 && ui->mouse_y < 228) {
+                zone = 0; focus = ui->merch_scroll + (ui->mouse_y - 100) / 32 * 8 + (ui->mouse_x - pan_x - 30) / 32;
+            } else if (ui->mouse_x >= pan_x + 320 && ui->mouse_x < pan_x + 536 && ui->mouse_y >= 70 && ui->mouse_y < 322) {
+                zone = 1; focus = (ui->mouse_y - 70) / 18 * 12 + (ui->mouse_x - pan_x - 320) / 18;
+            } else if (ui->mouse_x >= pan_x + 30 && ui->mouse_x < pan_x + 630 && ui->mouse_y >= 350 && ui->mouse_y < 382) {
+                zone = 2; focus = (ui->mouse_x - pan_x - 30) / 150;
+            }
+            const SoaItemSnap *selected = NULL; uint32_t price = 0;
+            for (int i = 0; i < 32; ++i) {
+                int x = pan_x + 30 + i % 8 * 32, y = 100 + i / 8 * 32;
+                int idx = ui->merch_scroll + i;
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, y, 32, 32, 0x5288, 0x2104);
+                if ((uint32_t)idx < n) blit_inv_pox_grid(pak, items[idx].inv_pox_asset_id, x, y, 32, 32, items[idx].tint_rgb565, fb_rgb565, fb_w, fb_h, pan_x + 30, 100, pan_x + 286, 228);
+                if (zone == 0 && focus == idx) { focus_outline(fb_rgb565, fb_w, fb_h, x, y, 32, 32); if ((uint32_t)idx < n) { selected = &items[idx]; price = prices[idx]; } }
+            }
+            for (int i = 0; i < 168; ++i) {
+                int x = pan_x + 320 + i % 12 * 18, y = 70 + i / 12 * 18;
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, y, 18, 18, 0x5288, 0x2104);
+            }
+            for (uint32_t i = 0; i < bn; ++i) {
+                int x = pan_x + 320 + bp[i].slot_or_x * 18, y = 70 + bp[i].grid_y * 18;
+                int w = (bp[i].inv_w ? bp[i].inv_w : 1) * 18, h = (bp[i].inv_h ? bp[i].inv_h : 1) * 18;
+                blit_inv_pox_grid(pak, bp[i].inv_pox_asset_id, x, y, w, h, bp[i].tint_rgb565, fb_rgb565, fb_w, fb_h, pan_x + 320, 70, pan_x + 536, 322);
+                if (zone == 1 && focus % 12 >= bp[i].slot_or_x && focus % 12 < bp[i].slot_or_x + w / 18 && focus / 12 >= bp[i].grid_y && focus / 12 < bp[i].grid_y + h / 18) { selected = &bp[i]; price = soa_core_get_backpack_sell_price((uint8_t)i); }
+            }
+            if (zone == 1 && focus < 168) focus_outline(fb_rgb565, fb_w, fb_h, pan_x + 320 + focus % 12 * 18, 70 + focus / 12 * 18, 18, 18);
+            static const char *const services[] = {"[1] Heal (10)", "[2] Mana (10)", "[3] Rune (25)", "[4] Equip (20)"};
+            for (int i = 0; i < 4; ++i) {
+                int x = pan_x + 30 + i * 150;
+                soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, 350, 150, 32, 0x5288, 0x2104);
+                if (zone == 2 && focus == i) focus_outline(fb_rgb565, fb_w, fb_h, x, 350, 150, 32);
+                soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_13, x, x + 150, 357, services[i], 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            }
+            if (selected) {
+                uint32_t len = 0; const SoaItemRecord *rec = soa_pak_get_item_record(pak, selected->base_id);
+                uint32_t id = selected->name_str_id ? selected->name_str_id : (rec ? rec->name_str_id : 0);
+                const char *name = id ? soa_pak_string_ptr(pak, id, de ? SOA_LANG_DE : SOA_LANG_EN, &len) : NULL;
+                char namebuf[36]; copy_item_name(namebuf, sizeof(namebuf), name, len);
+                soa_ui_draw_bmp_bilingual(pak, st->lang, zone == 0 ? "merbuyitem.bmp" : "mersellitem.bmp", pan_x + (zone == 0 ? 30 : 320), 325, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+                snprintf(line, sizeof(line), "%s: %u", zone == 0 ? "Buy" : "Sell", (unsigned)price);
+                soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + (zone == 0 ? 120 : 410), 328, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+                snprintf(line, sizeof(line), "%s - %u", namebuf, (unsigned)price);
+                soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 30, 392, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            }
+            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 30, 410, "[LB/RB] Zone  [A] Buy/Sell  [B] Close", 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            break;
+        }
 
         case SOA_PANEL_JOURNAL:
-        case SOA_PANEL_MERCHANT: {
+        {
             const bool merchant = ui->active_panel == SOA_PANEL_MERCHANT;
             const char *asset = merchant ? "merchant.bmp" : "logscreen.bmp";
             if (!soa_ui_draw_bmp_bilingual(pak, st->lang, asset, pan_x + 0, 0,
@@ -859,7 +938,37 @@ void soa_ui_render_panel_overlay(
             break;
         }
 
+        case SOA_PANEL_SPELLBOOK: {
+            SoaSpellSnap spells[30] = {0}; uint32_t mask = 0; uint8_t quick[4] = {0}; uint16_t buffs[10] = {0};
+            uint32_t n = soa_core_get_spellbook(st->lang, spells, &mask, quick, buffs);
+            if (n > 30) n = 30;
+            draw_parchment_panel(pak, st, fb_rgb565, fb_w, fb_h, vp_w, vp_h, "Spellbook", "Zauberbuch");
+            for (uint32_t i = 0; i < n; ++i) {
+                int x = pan_x + 40 + (int)(i % 6) * 100, y = 90 + (int)(i / 6) * 50;
+                draw_spell_glyph(pak, spells[i].glyph_idx, x, y, !spells[i].learned, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
+                if (i == ui->spell_sel) focus_outline(fb_rgb565, fb_w, fb_h, x, y, 96, 46);
+                for (int q = 0; q < 4; ++q) if (quick[q] == spells[i].id) {
+                    snprintf(line, sizeof(line), "[%d]", q + 1);
+                    soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, x + 34, y, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+                }
+                if (spells[i].learned) snprintf(line, sizeof(line), "OK");
+                else snprintf(line, sizeof(line), "%u TP", (unsigned)spells[i].tp_cost);
+                soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, x + 34, y + 18, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            }
+            soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, pan_x + 40, 348, 600, 110, 0x5288, 0x2104);
+            if (ui->spell_sel < n) {
+                const SoaSpellSnap *s = &spells[ui->spell_sel];
+                soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 48, 352, s->name, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+                soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13, pan_x + 48, pan_x + 630, 370, 405, s->info, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+                snprintf(line, sizeof(line), de ? "Mana %u  Abklingzeit %.1fs  Aktiv %.1fs" : "Mana %u  Cooldown %.1fs  Buff %.1fs", (unsigned)s->mana_cost, s->cooldown_ticks / 25.0, s->buff_rem_ticks / 25.0);
+                soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 48, 410, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            }
+            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 48, 434, "[Enter/A] Select/Learn  [1-4/X] Bind  [Esc/B] Close", 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            break;
+        }
+
         case SOA_PANEL_STATS: {
+            SoaCombatDetails det; soa_core_get_combat_details(&det);
             int32_t stat_clip_x = ui->fb_w >= 800 ? ui->fb_w - 97 : ui->fb_w;
             int32_t stat_clip_y = fb_h >= 600 ? 511 : fb_h;
             soa_ui_draw_bmp_bilingual(pak, st->lang, "statistics.bmp", pan_x, 0, fb_rgb565, fb_w, fb_h, stat_clip_x, stat_clip_y);
@@ -890,21 +999,20 @@ void soa_ui_render_panel_overlay(
                                left_alpha, 0x07FF, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
                 blit_bmp_alpha(pak, "interface/starightarrow.bmp", pan_x + 190, y + 2,
                                right_alpha, 0x07FF, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-                snprintf(line, sizeof(line), "%d", primary[r]);
+                snprintf(line, sizeof(line), "%d", det.base_primary[r]);
                 soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_STAT, pan_x + 118, pan_x + 156, y,
                                            line, 0xFFFF, fb_rgb565, fb_w, fb_h, pan_x, 0, vp_w, vp_h);
+                snprintf(line, sizeof(line), "%d", primary[r]);
                 soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_STAT, pan_x + 156, pan_x + 194, y,
                                            line, 0xFFFF, fb_rgb565, fb_w, fb_h, pan_x + 0, 0, vp_w, vp_h);
             }
 
             const int32_t secondary[9] = {
-                st->attack_bonus, st->defense, st->atk_rec, st->restr, 5,
-                0, 0, st->hp, st->mana
+                st->attack_bonus, st->defense, st->atk_rec, st->restr, det.movement_rate,
+                det.healing_rate, det.recharge_rate, st->hp, st->mana
             };
             for (int32_t r = 0; r < 9; ++r) {
-                if (r == 5 || r == 6) {
-                    snprintf(line, sizeof(line), "*");
-                } else if ((r == 7 && st->hp != st->max_hp) ||
+                if ((r == 7 && st->hp != st->max_hp) ||
                            (r == 8 && st->mana != st->max_mana)) {
                     snprintf(line, sizeof(line), "%d/%d", secondary[r],
                              r == 7 ? st->max_hp : st->max_mana);
@@ -915,15 +1023,20 @@ void soa_ui_render_panel_overlay(
                                            line, 0xFFFF, fb_rgb565, fb_w, fb_h, pan_x + 0, 0, vp_w, vp_h);
             }
 
+            static const uint8_t channels[8] = {0, 1, 2, 3, 4, 5, 7, 9};
             for (int32_t r = 0; r < 8; ++r) {
                 int32_t y = 104 + r * 24;
+                unsigned ch = channels[r];
                 for (int32_t c = 0; c < 2; ++c) {
+                    if (c == 0) snprintf(line, sizeof(line), "%d", det.res_inv[ch]);
+                    else snprintf(line, sizeof(line), "%d%%", det.res_pct[ch]);
                     soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_STAT,
                                                pan_x + 439 + c * 39, pan_x + 478 + c * 39, y,
-                                               "-", 0xFFFF, fb_rgb565, fb_w, fb_h, pan_x, 0, vp_w, vp_h);
+                                               line, 0xFFFF, fb_rgb565, fb_w, fb_h, pan_x, 0, vp_w, vp_h);
                 }
+                snprintf(line, sizeof(line), "%d-%d", det.dmg_min[ch], det.dmg_max[ch]);
                 soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_STAT, pan_x + 588, pan_x + 646, y,
-                                           "-", 0xFFFF,
+                                           line, 0xFFFF,
                                            fb_rgb565, fb_w, fb_h, pan_x, 0, vp_w, vp_h);
             }
 
@@ -1311,5 +1424,28 @@ void soa_ui_render_panel_overlay(
             soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_13, x, right, vp_h - 28, "[Click/A: Next | Left: Prev | B/Esc: Close]", 0xFEA0u, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
             break;
         }
+    }
+    SoaScriptEvents ev = {0}; soa_core_peek_script_events(&ev);
+    if (ev.fade_ticks > 0) {
+        /* Symmetric fade-out (24..13), black hold (12), fade-in (11..1). */
+        unsigned t = (unsigned)ev.fade_ticks;
+        unsigned keep = t > 12u ? (t - 13u) : (12u - t);
+        int32_t w = vp_w < fb_w ? vp_w : fb_w, h = vp_h < fb_h ? vp_h : fb_h;
+        for (int32_t y = 0; y < h; ++y) for (int32_t x = 0; x < w; ++x) {
+            uint16_t p = fb_rgb565[(size_t)y * (size_t)fb_w + (size_t)x];
+            fb_rgb565[(size_t)y * (size_t)fb_w + (size_t)x] = (uint16_t)((((p >> 11) & 31u) * keep / 11u << 11) | (((p >> 5) & 63u) * keep / 11u << 5) | ((p & 31u) * keep / 11u));
+        }
+    }
+    if (st->hp <= 0 && st->screen_mode == SOA_SCREEN_IN_GAME && ui->active_panel == SOA_PANEL_NONE) {
+        static const char *const paths[] = {"interface/death.bmp", "interface/ch3death.bmp", "interface/ch4death.bmp", "interface/ch5death.bmp", "interface/ch6death.bmp"};
+        unsigned id = ev.death_screen_id <= 4 ? ev.death_screen_id : 0;
+        uint32_t aid = soa_pak_find_asset_by_name(pak, paths[id]), size = 0;
+        const uint8_t *data = aid == SOA_INVALID_ASSET_ID ? NULL : soa_pak_asset_ptr(pak, aid, &size);
+        if (data && size >= sizeof(SoaBmpHeader)) {
+            const SoaBmpHeader *h = (const SoaBmpHeader *)data;
+            if (h->magic == SOA_BMP_MAGIC && h->width <= 16384 && h->height <= 16384)
+                soa_bmp_blit(pak, paths[id], (vp_w - (int32_t)h->width) / 2, (vp_h - (int32_t)h->height) / 2, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h, false, -1);
+        }
+        soa_bmp_font_draw_centered(pak, st->lang, SOA_BFNT_13, 0, vp_w, vp_h - 40, de ? "[R/A] Wiederbeleben   [L/X] Spiel laden" : "[R/A] Respawn   [L/X] Load Save", 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
     }
 }

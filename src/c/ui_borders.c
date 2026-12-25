@@ -301,6 +301,7 @@ static bool panel_needs_confirm(uint8_t panel) {
 static const char *panel_title(uint8_t panel, bool de) {
     switch ((SoaPanelId)panel) {
         case SOA_PANEL_INVENTORY: return de ? "Inventar" : "Inventory";
+        case SOA_PANEL_SPELLBOOK: return de ? "Zauberbuch" : "Spellbook";
         case SOA_PANEL_STATS:     return de ? "Charakter" : "Stats";
         case SOA_PANEL_RELIQUARY: return de ? "Reliquien" : "Reliquary";
         case SOA_PANEL_CRUCIBLE:  return de ? "Tiegel" : "Crucible";

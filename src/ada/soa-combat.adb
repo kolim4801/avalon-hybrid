@@ -120,6 +120,58 @@ package body SoA.Combat is
       Out_Stat := S;
    end Recalculate_Stats;
 
+   procedure Recalculate_Combat_Details
+     (Pak_Base   : System.Address;
+      Pak_Size   : U64;
+      Header     : Pak_Header;
+      Base       : Entity_Record;
+      Gear       : Hero_Gear_State;
+      Combat_On  : Boolean;
+      Buff_Ticks : Buff_Ticks_Array_10;
+      Stat       : Combat_State;
+      Out_Det    : out Combat_Details_Record)
+   is
+      Tot : Gear_Totals;
+      All_Bonus : constant I32 := (if Buff_Ticks (5) > 0 then 25 else 0);
+      Physical_Bonus : constant I32 :=
+        (if Buff_Ticks (6) > 0 then 20 else 0) +
+        (if Buff_Ticks (7) > 0 then 40 else 0);
+   begin
+      Compute_Gear_Totals (Pak_Base, Pak_Size, Header, Gear, Combat_On, Tot);
+
+      Out_Det.Base_Primary :=
+        (I32 (Base.Base_Stats (0)) + 7,
+         I32 (Base.Base_Stats (1)) + 7,
+         I32 (Base.Base_Stats (2)) + 7,
+         I32 (Base.Base_Stats (9)) + 10,
+         I32 (Base.Base_Stats (10)) + 10,
+         I32 (Base.Base_Stats (3)) + 5,
+         I32 (Base.Base_Stats (4)) + 5,
+         I32 (Base.Base_Stats (5)) + 5);
+      Out_Det.Healing_Rate := Stat.Healing_Rate;
+      Out_Det.Recharge_Rate := Stat.Recharge_Rate;
+      Out_Det.Movement_Rate := I32 (I64'Max (1, I64'Min
+        (10, 5 + (I64 (Stat.Coordination) - 10) / 8 - I64 (Stat.Restriction) / 35)));
+
+      for C in Dmg_I32_Array_11'Range loop
+         Out_Det.Dmg_Min (C) := I32 (Tot.Dmg_Min (Dmg_Index (C)));
+         Out_Det.Dmg_Max (C) := I32 (Tot.Dmg_Max (Dmg_Index (C)));
+      end loop;
+      if not Tot.Has_Weapon and then (for all Max_Dmg of Out_Det.Dmg_Max => Max_Dmg = 0) then
+         Out_Det.Dmg_Min (1) := 1;
+         Out_Det.Dmg_Max (1) := I32'Max (2, 2 + Stat.Strength / 6);
+      end if;
+
+      for C in Res_I32_Array_10'Range loop
+         Out_Det.Res_Inv (C) := I32 (Tot.Res_Inv (Res_Index (C)));
+         Out_Det.Res_Pct (C) := I32'Max (-100, I32'Min
+           (95, I32 (Tot.Res_Pct (Res_Index (C))) + All_Bonus +
+              (if C <= 2 then Physical_Bonus
+               elsif C <= 7 and then Buff_Ticks (C - 3) > 0 then 40
+               else 0)));
+      end loop;
+   end Recalculate_Combat_Details;
+
    procedure Apply_Hit
      (Ruleset       : Ruleset_Mode;
       Attacker_Stat : Combat_State;
@@ -202,6 +254,80 @@ package body SoA.Combat is
       end if;
       Triggered_CC := CC;
    end Apply_Hit;
+
+   procedure Apply_Typed_Hit
+     (Ruleset       : Ruleset_Mode;
+      Attacker_Stat : Combat_State;
+      Attacker_Seed : U16;
+      Attacker      : in out Entity_Record;
+      Defender      : in out Entity_Record;
+      Dmg_Min_Arr   : Dmg_I32_Array_11;
+      Dmg_Max_Arr   : Dmg_I32_Array_11;
+      Def_Res_Inv   : Res_I32_Array_10;
+      Def_Res_Pct   : Res_I32_Array_10;
+      Def_Pain_Thr  : I32;
+      Stun_Ticks    : I32;
+      Is_Melee      : Boolean;
+      Final_Dmg     : out I32;
+      Triggered_CC  : out I32)
+   is
+      Old_Alert : constant U16 := Defender.Alert_Cone_Ticks;
+      Old_CC_Count : constant U8 := Defender.CC_Count;
+      Total_Dmg : I64 := 0;
+      Stun_Ch_Dmg : I64 := 0;
+      Hit_Stun_Ticks : I32;
+   begin
+      for C in Dmg_I32_Array_11'Range loop
+         declare
+            Lo : constant I32 := I32'Max (0, Dmg_Min_Arr (C));
+            Hi : constant I32 := I32'Max (Lo, Dmg_Max_Arr (C));
+         begin
+            if Hi > 0 then
+               declare
+                  --  The numerator wraps at 32 bits. The span can reach 2**31.
+                  Span : constant U32 := U32 (I64 (Hi) - I64 (Lo) + 1);
+                  Roll : constant U32 := U32 (Attacker_Seed) * 1103515245 + U32 (C) * 12345;
+                  Rolled : constant I64 := I64 (Lo) + I64 (Roll mod Span);
+                  Ch_Dmg : I64 := Rolled;
+               begin
+                  if C in Res_I32_Array_10'Range then
+                     declare
+                        After_Inv : constant I64 := I64'Max (0, Rolled - I64 (Def_Res_Inv (C)));
+                        Eff_Pct : constant I64 := I64'Max (-100, I64'Min (95, I64 (Def_Res_Pct (C))));
+                     begin
+                        Ch_Dmg := After_Inv * (100 - Eff_Pct) / 100;
+                     end;
+                  end if;
+                  Total_Dmg := Total_Dmg + Ch_Dmg;
+                  if C = 9 then
+                     Stun_Ch_Dmg := Ch_Dmg;
+                  end if;
+               end;
+            end if;
+         end;
+      end loop;
+
+      Hit_Stun_Ticks := I32 (I64'Min
+        (I64 (I32'Last),
+         I64 (Stun_Ticks) + (if Stun_Ch_Dmg > 0 and then Stun_Ch_Dmg >= I64'Max (1, I64 (Def_Pain_Thr)) then 12 else 0)));
+      Apply_Hit
+        (Ruleset, Attacker_Stat, Attacker_Seed, Attacker, Defender,
+         Base_Dmg     => I32 (I64'Min (I64 (I32'Last), Total_Dmg)),
+         Stun_Ticks   => Hit_Stun_Ticks,
+         Is_Melee     => Is_Melee,
+         Final_Dmg    => Final_Dmg,
+         Triggered_CC => Triggered_CC);
+
+      if Ruleset = Classic_Purist then
+         Defender.Alert_Cone_Ticks := Old_Alert;
+         Defender.CC_Count := Old_CC_Count;
+         if Hit_Stun_Ticks > 0 and then Defender.Hp > 0 then
+            Triggered_CC := I32'Min (I32 (U16'Last), Hit_Stun_Ticks);
+            Defender.CC_Ticks := U16'Max (Defender.CC_Ticks, U16 (Triggered_CC));
+            Defender.Recovery_Ticks := I32'Max (Defender.Recovery_Ticks, I32 (Defender.CC_Ticks));
+         end if;
+      end if;
+   end Apply_Typed_Hit;
 
    procedure Buffer_Action_During_Stun
      (E         : in out Entity_Record;

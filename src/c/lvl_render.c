@@ -2070,7 +2070,8 @@ void soa_lvl_render_world_ex(
             int64_t hsx_chk = (int64_t)hero_x - cam_x;
             int64_t hsy_chk = (int64_t)hero_y - cam_y;
             bool xray = ((p->flags & SOA_PROP_FLAG_XRAYABLE) != 0 ||
-                         (ph && (ph->flags & SOA_POX_FLAG_XRAYABLE) != 0)) &&
+                         (ph && (ph->flags & SOA_POX_FLAG_XRAYABLE) != 0) ||
+                         (img_h >= 120 && img_w >= 48 && world_y > hero_y)) &&
                         world_y >= hero_y &&
                         (int64_t)sx < hsx_chk + 40 && (int64_t)sx + img_w > hsx_chk - 40 &&
                         (int64_t)sy < hsy_chk + 12 && (int64_t)sy + img_h > hsy_chk - 96;

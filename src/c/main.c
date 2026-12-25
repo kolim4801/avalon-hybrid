@@ -16,12 +16,15 @@
 #include "lvl_render.h"
 #include "ui_panels.h"
 #include "ui_borders.h"
+#include "sav_import.h"
 #include <SDL2/SDL.h>
+#include <dirent.h>
 #include <sys/mman.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
@@ -39,6 +42,32 @@ static SoaAudioStream g_audio;
 #define SOA_STATIC_CAP (2u * 1024u * 1024u)
 #define SOA_LEVEL_CAP (12u * 1024u * 1024u)
 #define TICK_NS 40000000ULL
+
+static bool find_movie_case_insensitive(const char *base_dir, const char *movie_name,
+                                        char *out, size_t out_cap)
+{
+    static const char *const dirs[] = { "Movies", "movies" };
+    char dir[PATH_MAX];
+    for (size_t i = 0; i < 2; ++i) {
+        int n = snprintf(dir, sizeof(dir), "%s/%s", base_dir, dirs[i]);
+        if (n < 0 || (size_t)n >= sizeof(dir)) continue;
+        n = snprintf(out, out_cap, "%s/%s", dir, movie_name);
+        if (n >= 0 && (size_t)n < out_cap && access(out, R_OK) == 0) return true;
+        DIR *d = opendir(dir);
+        if (!d) continue;
+        struct dirent *entry;
+        while ((entry = readdir(d)) != NULL) {
+            if (strcasecmp(entry->d_name, movie_name) != 0) continue;
+            n = snprintf(out, out_cap, "%s/%s", dir, entry->d_name);
+            if (n >= 0 && (size_t)n < out_cap && access(out, R_OK) == 0) {
+                closedir(d);
+                return true;
+            }
+        }
+        closedir(d);
+    }
+    return false;
+}
 
 static bool parse_long_arg(const char *value, long min, long max, long *out)
 {
@@ -517,10 +546,22 @@ static void render_headless_frame(
     soa_sdl_present(sdl, fb_rgb565);
 }
 
+static void update_reverb_map(SoaAudioStream *audio, const SoaPakMapping *pak, uint32_t id, uint8_t mode) {
+    uint32_t len = 0;
+    const char *name = soa_pak_string_ptr(pak, id, SOA_LANG_EN, &len);
+    char buf[128];
+    if (!name) len = 0;
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1u;
+    if (len) memcpy(buf, name, len);
+    buf[len] = '\0';
+    soa_audio_set_reverb(audio, mode, soa_audio_preset_for_map(buf));
+}
+
 int main(int argc, char **argv)
 {
     const char *pak_path = "/srv/storage/tmp/avalon_base_1.pak";
     uint8_t lang_arg = SOA_LANG_EN;
+    uint8_t reverb_mode = 1;
     uint32_t boot_flags = 0;
     bool headless = false;
     bool perf_overlay = false;
@@ -529,6 +570,8 @@ int main(int argc, char **argv)
     bool use_kms = false;
     const char *dump_ppm = NULL;
     const char *intro_path = NULL;
+    const char *import_sav_path = NULL;
+    bool no_intro = false;
     bool use_gpu = false;
     uint32_t map_idx = 0;
     const char *map_name = NULL;
@@ -549,12 +592,19 @@ int main(int argc, char **argv)
              strcmp(argv[i], "--dump-ppm") == 0 || strcmp(argv[i], "--pak") == 0 ||
              strcmp(argv[i], "--lang") == 0 || strcmp(argv[i], "--ruleset") == 0 ||
              strcmp(argv[i], "--difficulty") == 0 || strcmp(argv[i], "--play-intro") == 0 ||
+             strcmp(argv[i], "--import-sav") == 0 ||
              strcmp(argv[i], "--map-name") == 0 || strcmp(argv[i], "--screen") == 0 ||
              strcmp(argv[i], "--save-dir") == 0 || strcmp(argv[i], "--visual") == 0 ||
-             strcmp(argv[i], "--aspect") == 0 || strcmp(argv[i], "--touch-overlay") == 0) && i + 1 >= argc) {
+             strcmp(argv[i], "--aspect") == 0 || strcmp(argv[i], "--touch-overlay") == 0 || strcmp(argv[i], "--reverb") == 0) && i + 1 >= argc) {
             fprintf(stderr, "Missing value for %s\n", argv[i]); return 1;
         }
-        if (strcmp(argv[i], "--pak") == 0 && i + 1 < argc) pak_path = argv[++i];
+        if (strcmp(argv[i], "--reverb") == 0) {
+            const char *v = argv[++i];
+            if (!strcmp(v, "off")) reverb_mode = 0;
+            else if (!strcmp(v, "auto")) reverb_mode = 1;
+            else if (!strcmp(v, "high")) reverb_mode = 2;
+            else { fprintf(stderr, "Invalid --reverb value: %s\n", v); return 1; }
+        } else if (strcmp(argv[i], "--pak") == 0 && i + 1 < argc) pak_path = argv[++i];
         else if (strcmp(argv[i], "--lang") == 0 && i + 1 < argc) {
             if (strcmp(argv[++i], "de") == 0) lang_arg = SOA_LANG_DE;
         } else if (strcmp(argv[i], "--ruleset") == 0 && i + 1 < argc) {
@@ -567,6 +617,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--kms") == 0) use_kms = true;
         else if (strcmp(argv[i], "--dump-ppm") == 0 && i + 1 < argc) dump_ppm = argv[++i];
         else if (strcmp(argv[i], "--play-intro") == 0 && i + 1 < argc) intro_path = argv[++i];
+        else if (strcmp(argv[i], "--no-intro") == 0) no_intro = true;
+        else if (strcmp(argv[i], "--import-sav") == 0 && i + 1 < argc) import_sav_path = argv[++i];
         else if (strcmp(argv[i], "--gpu") == 0) use_gpu = true;
         else if (strcmp(argv[i], "--map") == 0 && i + 1 < argc) {
             const char *value = argv[++i];
@@ -751,6 +803,50 @@ int main(int argc, char **argv)
     soa_core_get_state(&init_st);
     if (init_st.screen_mode == SOA_SCREEN_IN_GAME) ui.has_active_game = true;
 
+    if (import_sav_path != NULL) {
+        SoaImportedSav sav;
+        char err[256] = {0};
+        if (!soa_import_parse_win32_sav(import_sav_path, &pak, &sav, err, sizeof(err)) ||
+            !soa_core_apply_imported_sav(&sav, sizeof(sav))) {
+            fprintf(stderr, "[avalon] failed to import Win32 save %s: %s\n", import_sav_path,
+                    err[0] ? err : "could not apply save");
+            soa_final(); soa_pak_close(&pak); munmap(slab, SOA_SLAB_BYTES); return 1;
+        }
+        ui.has_active_game = true;
+        uint8_t slot = 0;
+        while (slot < 3 && soa_ui_slot_exists(&ui, slot)) ++slot;
+        if (slot == 3) {
+            fprintf(stderr, "[avalon] all save slots occupied; not overwriting slot 0\n");
+            if (headless) {
+                soa_final(); soa_pak_close(&pak); munmap(slab, SOA_SLAB_BYTES); return 1;
+            }
+        }
+        if (slot < 3 && !soa_ui_save_slot(&ui, slot)) {
+            fprintf(stderr, "[avalon] %s: failed to save imported game in slot %u\n",
+                    headless ? "error" : "warning", (unsigned)slot);
+            if (headless) {
+                soa_final(); soa_pak_close(&pak); munmap(slab, SOA_SLAB_BYTES); return 1;
+            }
+        }
+        fprintf(stderr, "[avalon] imported Win32 save: %s\n", import_sav_path);
+        if (headless && max_frames == 0 && dump_ppm == NULL) {
+            soa_final(); soa_pak_close(&pak); munmap(slab, SOA_SLAB_BYTES); return 0;
+        }
+    }
+
+    char movie_base[PATH_MAX];
+    const char *data_dir = getenv("SOA_DATA_DIR");
+    if (data_dir && data_dir[0]) {
+        (void)snprintf(movie_base, sizeof(movie_base), "%s", data_dir);
+    } else {
+        const char *slash = strrchr(pak_path, '/');
+        size_t len = slash ? (size_t)(slash - pak_path) : 1u;
+        if (!slash) { movie_base[0] = '.'; movie_base[1] = '\0'; }
+        else if (len == 0u) { movie_base[0] = '/'; movie_base[1] = '\0'; }
+        else if (len < sizeof(movie_base)) { memcpy(movie_base, pak_path, len); movie_base[len] = '\0'; }
+        else movie_base[0] = '\0';
+    }
+
     SoaKmsPlaneState kms;
     soa_kms_init(&kms, fb_w, fb_h);
     if (use_kms && !headless && dump_ppm == NULL) soa_kms_enable_scanout(&kms);
@@ -771,6 +867,13 @@ int main(int argc, char **argv)
     bool intro_quit = false;
     if (intro_path != NULL && !headless && dump_ppm == NULL && (!sdl.headless || kms.scanout_active)) {
         intro_quit = play_intro_wmv(intro_path, &sdl, &kms, fb_rgb565, fb_w, fb_h);
+    } else if (intro_path == NULL && !no_intro && !headless && dump_ppm == NULL &&
+               max_frames < 0 && (!sdl.headless || kms.scanout_active)) {
+        const char *env_ni = getenv("SOA_NO_INTRO");
+        char movie[PATH_MAX];
+        if ((!env_ni || env_ni[0] != '1') && movie_base[0] &&
+            find_movie_case_insensitive(movie_base, "SiegeOpening.wmv", movie, sizeof(movie)))
+            intro_quit = play_intro_wmv(movie, &sdl, &kms, fb_rgb565, fb_w, fb_h);
     }
     SoaAudioDma dma;
     soa_alsa_dma_init(&dma, headless);
@@ -782,6 +885,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "[avalon] audio playback backend unavailable; audio disabled\n");
     }
     soa_audio_set_volumes(&g_audio, sdl.disp.music_vol, sdl.disp.sfx_vol);
+    soa_audio_set_reverb(&g_audio, reverb_mode, SOA_REVERB_COURTYARD);
     SoaGpuRle gpu;
     memset(&gpu, 0, sizeof(gpu));
     bool gpu_ok = false;
@@ -823,6 +927,9 @@ int main(int argc, char **argv)
             SoaInputState input;
             memset(&input, 0, sizeof(input));
             soa_core_tick(&ctx, &input);
+            SoaScriptEvents ev;
+            soa_core_take_script_events(&ev);
+            if (ev.pending_autosave && ui.has_active_game) (void)soa_ui_auto_save(&ui);
             if (ctx.audio_count > 0) {
                 soa_audio_submit_cmds(&g_audio, &pak, ctx.audio_queue, ctx.audio_count);
                 ctx.audio_count = 0;
@@ -853,6 +960,7 @@ int main(int argc, char **argv)
         cam_fx = clamp_camera(cam_fx, (int32_t)st.map_width * 64 - cam_w);
         cam_fy = clamp_camera(cam_fy, (int32_t)st.map_height * 32 - cam_h);
         uint32_t last_map_idx = st.cur_map_idx, last_lvl_idx = st.lvl_asset_id;
+        update_reverb_map(&g_audio, &pak, st.cur_map_name_str_id, reverb_mode);
         uint32_t last_map_id = UINT32_MAX, last_lvl_id = SOA_INVALID_ASSET_ID;
         bool pending_autosave = false; uint32_t autosave_retry_ms = 0u;
         struct timespec last_ts;
@@ -1069,6 +1177,7 @@ int main(int argc, char **argv)
             }
             soa_sdl_set_text_input(&sdl, st.screen_mode == SOA_SCREEN_CHAR_CREATE && ui.char_name_editing);
             if (st.cur_map_idx != last_map_idx) {
+                update_reverb_map(&g_audio, &pak, st.cur_map_name_str_id, reverb_mode);
                 pending_edges = 0u;
                 click_head = click_count = 0u;
             }
@@ -1192,6 +1301,20 @@ int main(int argc, char **argv)
                     --click_count;
                 }
                 soa_core_tick(&ctx, &core_in);
+                SoaScriptEvents ev;
+                soa_core_take_script_events(&ev);
+                if (ev.pending_autosave && ui.has_active_game) (void)soa_ui_auto_save(&ui);
+                if (ev.pending_closing_movie && !no_intro && !headless && dump_ppm == NULL &&
+                    max_frames < 0 && (!sdl.headless || kms.scanout_active)) {
+                    const char *env_ni = getenv("SOA_NO_INTRO");
+                    char movie[PATH_MAX];
+                    if ((!env_ni || env_ni[0] != '1') && movie_base[0] &&
+                        find_movie_case_insensitive(movie_base, "SiegeClosing.wmv", movie, sizeof(movie))) {
+                        if (play_intro_wmv(movie, &sdl, &kms, fb_rgb565, fb_w, fb_h)) quit = true;
+                        else { (void)clock_gettime(CLOCK_MONOTONIC, &last_ts); accum_ns = 0u; break; }
+                    }
+                }
+                if (quit) break;
                 soa_core_get_state(&st);
                 core_in.pressed_edge_mask = 0u;
                 accum_ns -= TICK_NS;

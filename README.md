@@ -1,4 +1,4 @@
-# avalon-hybrid — Mega-Avalon v1.0.9
+# avalon-hybrid — Mega-Avalon v1.1.0
 
 A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bilingual SoAmigos Anthology campaign set.
 
@@ -20,8 +20,9 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 - Support / Donate: [Donate & Support](https://goodoldgames.dev/en/page/donate)
 - Public Source Repository: [kolim4801/avalon-hybrid](https://github.com/kolim4801/avalon-hybrid)
 
-## Key Features (v1.0.9)
+## Key Features (v1.1.0)
 
+- **v1.1.0 Complete Original Parity:** Typed combat and full statistics · authentic 30-spell Spellbook · dual-grid merchant trading · expanded conversation opcodes · Win32 save import and automatic skippable cutscenes · zero-heap Q15 SFX room reverb (`--reverb off|auto|high`) with map presets and micro SFX pitch/volume jitter. See [CHANGELOG.md](CHANGELOG.md) for verification and benchmarks.
 - **v1.0.9 Smoothness:** Scrollable floor cache and work-stealing render strips · faster pathfinding and layered blits · GLES fence/PBO pipelining · smoother idle wake and controls · optimized audio mixing and DRM-KMS scanout.
 - **v1.0.8 Smoothness & Responsiveness:** Low-latency adaptive ALSA DMA (`512×3`, `32.0 ms` total buffer vs `170.7 ms`, automatic runtime xrun step-up to `1024×3`, lock-free stats, `15 ms` worker wait, `512×3` miniaudio fallback) · zero-copy NEON/SSE2 RLE blitter (unaligned `vld1q_u8` / `movdqu` loads directly from mmap'd `.pak`, zero `span_buf`/`tmp_src`/`tmp_dst` stack copies, blend-specialized loops) · zero per-frame `glGetError()` stalls and `GL_UNPACK_ROW_LENGTH` direct dirty-rect upload, GPU map-transition fade (`u_fx`), sub-pixel camera scrolling in Linear/CRT modes clamped strictly inside the world rect, and post-swap `glFinish()` low-latency VSync sync (disable with `SOA_GL_NOSYNC=1`) · minimap terrain cache (`soa_core_get_fog_gen()` invalidation, zero inner divisions), per-frame entity position/fog cache (`O(1)` same-slot fast path), and cached tile-light lookups for hero & entities · directional forward-cone (±45°, `96 px`) soft combat/interact magnetism for gamepad and touch tap magnetism (mouse clicks untouched) · `--perf` / `SOA_PERF=1` / `F8` / `Shift+F9` frametime HUD (`1%` low ms, CPU/GL ms, live audio buffer fill & xruns; bare `F9` stays Quick Load).
 
@@ -46,7 +47,7 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 - **JA2-Style Display Modes, Seamless Parchment Widescreen, Gamepad & Touch:** `F10` panel; `Shift+F11` for Linear, Sharp Pixel, Integer Sharp or CRT Scanlines; `Alt+F11` for `4:3` `800x600`, `16:10` `960x600` or `16:9` `1064x600`; `F11`/`Alt+Enter` fullscreen; `Ctrl+F11` stretch; `N` minimap. SDL2 controller bindings: Left Stick/D-Pad, Right Stick, A/B/X/Y, LT+A/B/X/Y, LB swap, RB/RT cast, Start pause, LB+Start display, Back inventory, LB+Back mods, L3 stats and R3 minimap. Touch supports tap, long-press, pan and pinch.
 - **Original-Style 4:3 Citadel Parchment Borders & Pillarbox Touchscreen Controls:** Centered 800x600 4:3 presentation framed inside 1064x600 with 132px bottombar.bmp parchment side panels, screen-matched crimson-mahogany stone (menus) and carved bronze-wood (in-game) trims, and engraved sepia plaques (Decorative Folio mode for mouse/gamepad, and the v1.0.2 innovative zero-duplicate 4:3 Touch Bezel removing duplicate HUD buttons (`Inv`, `Char`, `Map`, `Cast`, `Save`, double `Disp`) while adding context-aware `BORDER_TOUCH_GAME`, `BORDER_TOUCH_DIALOGUE` (Choices `1-6`), and `BORDER_TOUCH_PANEL` (`Close` / `Confirm` / `Swap`), Instant Right-Click Tap Latch, Dual-Mode Compass Rose (Walk vs. Scout camera panning even while paused + auto recenter), Stealth Sync, Companion Doctrine, Loot Labels, `2x2` Quick-Cast `5-8`, Live `EN/DE` toggle, and Smart Action). Toggled via F10 Display (4:3 Borders), `--borders` / `--no-borders`, `--touch-overlay on|off|auto`, or `SOA_BORDERS`. Widescreen `16:10` (`960x600`) and `16:9` (`1064x600`) stay 100% border-free.
 - **Pure-C11 SDL2 Setup Wizard (`avalon-setup-gui`) & Offline `.run` / `.tar.gz` Installers:** `--cli` supports `--gog-installer`, `--original`, `--data-dir`, `--mods-dir`, `--lang`, `--ruleset`, `--visual`, `--aspect`, `--fullscreen`, `--no-launcher`, `--game-dir`, `--cover-overwrite` and `--force`.
-- **3-Round Win32 VM Parity & Platform Status:** `v1.0.9` is deployed/live-verified on Khadas VIM1S ARM64 (Mali-G31 Panfrost). MSI Claw was offline during the rollout and remains verified on `v1.0.6` pending its next wakeup.
+- **Platform Status:** `v1.1.0` is live-verified on Khadas VIM1S ARM64 (Mali-G31 Panfrost). MSI Claw was offline during the rollout and remains verified on `v1.0.6`.
 
 ## v1.0.9 Smoothness & VIM1S Benchmark
 
@@ -168,6 +169,8 @@ The runtime accepts these exact options from `src/c/main.c`:
 | `--gpu` | enable GPU path |
 | `--dump-ppm` | write a PPM frame |
 | `--play-intro` | intro media path |
+| `--no-intro` | disable automatic intro playback (`SOA_NO_INTRO=1` also disables it) |
+| `--import-sav <path>` | import a Win32 `.sav` file |
 | `--frames` | maximum frame count |
 
 ## Controls

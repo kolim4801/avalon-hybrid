@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Mega-Avalon v1.0.9: native engine only; the user supplies all game data.
+# Mega-Avalon v1.1.0: native engine only; the user supplies all game data.
 set -eu
 # Never use a RAM-backed /tmp for extracted game data.
 TMPDIR=${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/avalon-native-tmp}
@@ -47,7 +47,7 @@ trap 'exit 143' TERM
 
 usage() {
     cat <<'HELP'
-Mega-Avalon v1.0.9 (ships zero game data)
+Mega-Avalon v1.1.0 (ships zero game data)
 Usage: ./install --gog-installer <game-exe> | --original <data-dir>
   --data-dir <data-dir>     Alias for --original (ArtLib + Maps, or app/)
   --mods-dir <data-dir>     Optional staged SoAmigos Anthology mods
@@ -218,7 +218,7 @@ main() {
     "$PKG_DIR/bin/soa-pack" "$@" >/dev/null 2>&1 || die 'Could not create <pak-file> from <data-dir>.'
     say 'Verifying <pak-file>...'
     "$PKG_DIR/bin/soa-pack" --verify "$PAK_TMP" >/dev/null 2>&1 || die '<pak-file> verification failed.'
-    say 'Installing native Mega-Avalon v1.0.9 binaries...'
+    say 'Installing native Mega-Avalon v1.1.0 binaries...'
     mkdir -p "$INSTALL_ROOT/bin" "$CONFIG_DIR" "$BIN_DIR" "$SAVE_DIR"
     for binary in avalon soa-pack avalon-setup-gui; do
         publish_copy "$PKG_DIR/bin/$binary" "$INSTALL_ROOT/bin/$binary" 0755
@@ -306,7 +306,7 @@ DESKTOP
         mv -fT -- "$PAK_TMP" "$PAK_PATH"
     fi
     PAK_TMP=
-    say 'Mega-Avalon v1.0.9 installed successfully.'
+    say 'Mega-Avalon v1.1.0 installed successfully.'
 }
 # Raw utility errors can contain proprietary filenames or build/user paths.
 # Emit only the controlled, generic messages above.

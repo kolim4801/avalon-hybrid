@@ -5,6 +5,7 @@
 #include "soa_abi.h"
 #include "soa_core_api.h"
 #include "pak_mmap.h"
+#include "sav_import.h"
 #include "platform_kms.h"
 #include "platform_sdl.h"
 #include "input_touch.h"
@@ -1158,6 +1159,7 @@ static int check_core_audio(const char *pak_path) {
     const uint8_t music_vols[] = {100, 100, 0, 0, 100, 100};
     const uint8_t sfx_vols[] = {100, 1, 100, 100, 0, 0};
     const bool audible[] = {true, true, false, true, true, false};
+    soa_audio_set_reverb(&aud, 0u, SOA_REVERB_OFF);
     for (size_t t = 0; t < sizeof(assets) / sizeof(assets[0]); ++t) {
         memset(aud.voices, 0, sizeof(aud.voices));
         soa_audio_set_volumes(&aud, music_vols[t], sfx_vols[t]);
@@ -1174,6 +1176,25 @@ static int check_core_audio(const char *pak_path) {
         }
         CHECK(nonzero == audible[t]);
     }
+    CHECK(soa_audio_preset_for_map("village") == SOA_REVERB_COURTYARD);
+    CHECK(soa_audio_preset_for_map("okeep1") == SOA_REVERB_HALL);
+    CHECK(soa_audio_preset_for_map("cave2") == SOA_REVERB_CAVERN);
+    CHECK(soa_audio_preset_for_map("astral") == SOA_REVERB_ETHEREAL);
+    memset(aud.voices, 0, sizeof(aud.voices));
+    soa_audio_set_reverb(&aud, 1u, SOA_REVERB_CAVERN);
+    soa_audio_set_volumes(&aud, 100, 100);
+    CHECK(soa_audio_play_asset(&aud, &pak, next, 180u, 0, false));
+    for (size_t chunk = 0; chunk < 400u && aud.voices[0].active; ++chunk)
+        CHECK(soa_audio_mix_frames(&aud, &pak, mixed, 1024u) == 1024u);
+    CHECK(!aud.voices[0].active);
+    CHECK(soa_audio_mix_frames(&aud, &pak, mixed, 1024u) == 1024u);
+    CHECK(atomic_load(&aud.reverb_tail_frames) > 0u);
+    soa_audio_set_volumes(&aud, 100, 0);
+    CHECK(soa_audio_mix_frames(&aud, &pak, mixed, 1024u) == 1024u);
+    for (size_t i = 0; i < 2048u; ++i) CHECK(mixed[i] == 0);
+    CHECK(atomic_load(&aud.reverb_tail_frames) == 0u);
+    soa_audio_set_reverb(&aud, 0u, SOA_REVERB_OFF);
+    soa_audio_set_volumes(&aud, 100, 100);
     memset(aud.voices, 0, sizeof(aud.voices));
     aud.frames_mixed = 0;
     soa_audio_set_volumes(&aud, 100, 100);
@@ -2218,6 +2239,119 @@ static int check_v109_upgrades(const char *pak_path) {
     return 0;
 }
 
+static int check_v110_parity(const char *pak_path) {
+    const char *td = getenv("TMPDIR");
+    if (!td || !td[0]) td = "/tmp";
+    char path[4096];
+    const char fixture[] = "CharacterName=TestHero\nChapter=2\nStrength=12\nCrowns=123\nTrainingPoints=15\n";
+    SoaPakMapping pak = {0};
+    uint8_t *slab = MAP_FAILED;
+    FILE *file = NULL;
+    bool initialized = false, have_file = false;
+    int result = 1;
+#define PARITY_CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "CHECK failed (%s:%d): %s\n", __FILE__, __LINE__, #cond); \
+    goto cleanup; \
+} } while (0)
+    PARITY_CHECK(soa_pak_open(&pak, pak_path));
+    slab = mmap(NULL, SOA_SLAB_BYTES, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    PARITY_CHECK(slab != MAP_FAILED);
+    uint8_t *queues = slab + SOA_STATIC_CAP + SOA_SAVE_CAP + SOA_LEVEL_CAP;
+    SoaSharedContext ctx = {
+        .pak_base = pak.base, .pak_size = pak.size,
+        .static_arena = slab, .static_cap = SOA_STATIC_CAP,
+        .save_slab = slab + SOA_STATIC_CAP, .save_cap = SOA_SAVE_CAP,
+        .level_arena = slab + SOA_STATIC_CAP + SOA_SAVE_CAP, .level_cap = SOA_LEVEL_CAP,
+        .world_draw_queue = (SoaDrawCmd *)queues, .world_draw_cap = 2048u,
+        .hud_draw_queue = (SoaDrawCmd *)(queues + 32768u), .hud_draw_cap = 512u,
+        .audio_queue = (SoaAudioCmd *)(queues + 40960u), .audio_cap = 128u,
+        .prefetch_map_asset_id = SOA_INVALID_ASSET_ID,
+    };
+    soa_init();
+    initialized = true;
+    PARITY_CHECK(soa_core_init(&ctx));
+    soa_core_start_new_game(2, 0, 0, 0);
+
+    SoaCombatDetails det;
+    soa_core_get_combat_details(&det);
+    PARITY_CHECK(det.base_primary[0] > 0 && det.healing_rate > 0 && det.recharge_rate > 0);
+    PARITY_CHECK(det.movement_rate >= 1 && det.movement_rate <= 10);
+    SoaSpellSnap spells[30];
+    uint32_t mask = 0, seen = 0;
+    uint8_t quick4[4];
+    uint16_t buff10[10];
+    PARITY_CHECK(soa_core_get_spellbook(0, spells, &mask, quick4, buff10) == 30u);
+    PARITY_CHECK((mask & 0x37u) == 0x37u);
+    for (unsigned i = 0; i < 30u; ++i) {
+        PARITY_CHECK(spells[i].id >= 1u && spells[i].id <= 30u && spells[i].name[0]);
+        seen |= 1u << (spells[i].id - 1u);
+    }
+    PARITY_CHECK(seen == 0x3fffffffu);
+    PARITY_CHECK(soa_core_learn_spell(12));
+    PARITY_CHECK(soa_core_bind_quick_spell(0, 12));
+    PARITY_CHECK(soa_core_get_spellbook(0, spells, &mask, quick4, buff10) == 30u);
+    PARITY_CHECK(quick4[0] == 12 && (mask & (1u << 11)));
+    const SoaInputState inp = {.buttons_mask = SOA_IN_SKILL_1,
+                               .pressed_edge_mask = SOA_IN_SKILL_1, .tick_dt_ms = 40u};
+    soa_core_tick(&ctx, &inp);
+    PARITY_CHECK(soa_core_get_spellbook(0, spells, &mask, quick4, buff10) == 30u);
+    PARITY_CHECK(buff10[0] > 0);
+
+    SoaItemSnap items[1];
+    uint32_t prices[1];
+    PARITY_CHECK(soa_core_get_merchant_items(items, prices, 1) == 0u);
+    (void)soa_core_get_backpack_sell_price(0);
+    PARITY_CHECK(!soa_core_merchant_buy_idx(0));
+    PARITY_CHECK(soa_core_get_legacy_save_bytes() == 44936u);
+    PARITY_CHECK(soa_core_get_legacy_save_bytes_v109() == 44967u);
+    void *save = NULL;
+    uint32_t bytes = 0;
+    soa_core_get_save_span(&save, &bytes);
+    PARITY_CHECK(save && soa_core_validate_save_buffer(save, bytes));
+    SoaScriptEvents ev;
+    soa_core_take_script_events(&ev);
+    PARITY_CHECK(ev.max_party_size >= 1 && ev.max_party_size <= 4);
+
+    int path_len = snprintf(path, sizeof(path), "%s/test_v110_XXXXXX", td);
+    PARITY_CHECK(path_len >= 0 && (size_t)path_len < sizeof(path));
+    int fd = mkstemp(path);
+    PARITY_CHECK(fd >= 0);
+    have_file = true;
+    file = fdopen(fd, "w");
+    if (!file) close(fd);
+    PARITY_CHECK(file != NULL);
+    PARITY_CHECK(fwrite(fixture, 1, sizeof(fixture) - 1u, file) == sizeof(fixture) - 1u);
+    int close_result = fclose(file);
+    file = NULL;
+    PARITY_CHECK(close_result == 0);
+    SoaImportedSav sav;
+    char err[128];
+    PARITY_CHECK(soa_import_parse_win32_sav(path, &pak, &sav, err, sizeof(err)));
+    PARITY_CHECK(sav.magic == 0x53415631u && strcmp(sav.hero_name, "TestHero") == 0);
+    PARITY_CHECK(sav.crowns == 123 && sav.training_pts == 15);
+    PARITY_CHECK(soa_core_apply_imported_sav(&sav, sizeof(sav)));
+    SoaCoreState st;
+    soa_core_get_state(&st);
+    PARITY_CHECK(st.crowns == 123 && st.training_pts == 15);
+    file = fopen(path, "w");
+    PARITY_CHECK(file != NULL);
+    PARITY_CHECK(fputs("garbage\n", file) >= 0);
+    close_result = fclose(file);
+    file = NULL;
+    PARITY_CHECK(close_result == 0);
+    PARITY_CHECK(!soa_import_parse_win32_sav(path, &pak, &sav, err, sizeof(err)));
+    result = 0;
+cleanup:
+    if (file && fclose(file) != 0) result = 1;
+    if (have_file && unlink(path) != 0) result = 1;
+    if (initialized) soa_final();
+    if (slab != MAP_FAILED && munmap(slab, SOA_SLAB_BYTES) != 0) result = 1;
+    soa_pak_close(&pak);
+#undef PARITY_CHECK
+    return result;
+}
+
 int main(int argc, char **argv) {
     const char *pak_path = argc > 1 ? argv[1] : "/srv/storage/tmp/avalon_base_1.pak";
     const char *avalon_bin = argc > 2 ? argv[2] : "build/release/avalon";
@@ -2270,6 +2404,7 @@ int main(int argc, char **argv) {
     CHECK(check_paket_b_render_and_caches(pak_path) == 0);
     CHECK(check_v108_upgrades(pak_path, avalon_bin) == 0);
     CHECK(check_v109_upgrades(pak_path) == 0);
+    CHECK(check_v110_parity(pak_path) == 0);
     printf("PHASE6_SMOOTHNESS_OK\n");
     return 0;
 }

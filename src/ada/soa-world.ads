@@ -305,4 +305,50 @@ package SoA.World is
    procedure C_Post_Load_Refresh
      with Export => True, Convention => C, External_Name => "soa_core_post_load_refresh";
 
+   procedure C_Get_Combat_Details (Out_Det : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_get_combat_details";
+
+   function C_Get_Spellbook
+     (Lang : U8; Out_30, Out_Learned_Mask, Out_Quick_4, Out_Buff_Ticks_10 : System.Address) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_spellbook";
+
+   function C_Learn_Spell (Spell_Id : U8) return C_Bool
+     with Export => True, Convention => C, External_Name => "soa_core_learn_spell";
+
+   function C_Bind_Quick_Spell (Slot_0_3, Spell_Id : U8) return C_Bool
+     with Export => True, Convention => C, External_Name => "soa_core_bind_quick_spell";
+
+   function C_Get_Merchant_Items (Out_Arr, Out_Prices : System.Address; Cap : U32) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_merchant_items";
+
+   function C_Get_Backpack_Sell_Price (Bp_Idx : U8) return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_backpack_sell_price";
+
+   function C_Merchant_Buy_Idx (Merch_Idx : U8) return C_Bool
+     with Export => True, Convention => C, External_Name => "soa_core_merchant_buy_idx";
+
+   function C_Merchant_Sell_Backpack (Bp_Idx : U8) return C_Bool
+     with Export => True, Convention => C, External_Name => "soa_core_merchant_sell_backpack";
+
+   procedure C_Take_Script_Events (Out_Ev : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_take_script_events";
+
+   procedure C_Peek_Script_Events (Out_Ev : System.Address)
+     with Export => True, Convention => C, External_Name => "soa_core_peek_script_events";
+
+   function C_Is_Trainer_Open return C_Bool
+     with Export => True, Convention => C, External_Name => "soa_core_is_trainer_open";
+
+   procedure C_Close_Trainer
+     with Export => True, Convention => C, External_Name => "soa_core_close_trainer";
+
+   function C_Get_Legacy_Save_Bytes_V109 return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_legacy_save_bytes_v109";
+
+   function C_Apply_Imported_Sav (Sav_Ptr : System.Address; Sav_Bytes : U32) return C_Bool
+     with Export => True, Convention => C, External_Name => "soa_core_apply_imported_sav";
+
+   function C_Respawn_Hero return C_Bool
+     with Export => True, Convention => C, External_Name => "soa_core_respawn_hero";
+
 end SoA.World;

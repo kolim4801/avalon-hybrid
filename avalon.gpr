@@ -20,6 +20,7 @@ project Avalon is
             "SoA.Pathfinding",
             "SoA.Cnv_VM",
             "SoA.Combat",
+            "SoA.Spells",
             "SoA.World",
             "SoA.Campaign");
       when "release" =>

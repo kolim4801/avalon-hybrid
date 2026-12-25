@@ -40,6 +40,28 @@ package SoA.Combat is
       Breakpoints       : Breakpoint_Summary;
    end record;
 
+   type I32_Array_8 is array (0 .. 7) of I32 with Convention => C;
+   type Dmg_I32_Array_11 is array (0 .. 10) of I32 with Convention => C;
+   type Res_I32_Array_10 is array (0 .. 9) of I32 with Convention => C;
+
+   --  Fire, Cold, Lightning, Poison, Magic, All, Iron, Steel, Deflect, Reserved.
+   type Buff_Ticks_Array_10 is array (0 .. 9) of U16;
+
+   type Combat_Details_Record is record
+      Base_Primary  : I32_Array_8 := (others => 0);
+      Healing_Rate  : I32 := 10;
+      Recharge_Rate : I32 := 10;
+      Movement_Rate : I32 := 5;
+      Dmg_Min       : Dmg_I32_Array_11 := (others => 0);
+      Dmg_Max       : Dmg_I32_Array_11 := (others => 0);
+      Res_Inv       : Res_I32_Array_10 := (others => 0);
+      Res_Pct       : Res_I32_Array_10 := (others => 0);
+   end record with Convention => C, Size => 1696, Object_Size => 1696;
+   pragma Compile_Time_Error
+     (Combat_Details_Record'Size /= 1696 or else
+      Combat_Details_Record'Object_Size /= 1696,
+      "Combat_Details_Record must be 212 bytes");
+
    procedure Recalculate_Stats
      (Pak_Base  : System.Address;
       Pak_Size  : U64;
@@ -48,6 +70,17 @@ package SoA.Combat is
       Gear      : Hero_Gear_State;
       Combat_On : Boolean;
       Out_Stat  : out Combat_State);
+
+   procedure Recalculate_Combat_Details
+     (Pak_Base   : System.Address;
+      Pak_Size   : U64;
+      Header     : Pak_Header;
+      Base       : Entity_Record;
+      Gear       : Hero_Gear_State;
+      Combat_On  : Boolean;
+      Buff_Ticks : Buff_Ticks_Array_10;
+      Stat       : Combat_State;
+      Out_Det    : out Combat_Details_Record);
 
    function Compute_Breakpoints (C : Combat_State) return Breakpoint_Summary;
 
@@ -58,6 +91,22 @@ package SoA.Combat is
       Attacker      : in out Entity_Record;
       Defender      : in out Entity_Record;
       Base_Dmg      : I32;
+      Stun_Ticks    : I32;
+      Is_Melee      : Boolean;
+      Final_Dmg     : out I32;
+      Triggered_CC  : out I32);
+
+   procedure Apply_Typed_Hit
+     (Ruleset       : Ruleset_Mode;
+      Attacker_Stat : Combat_State;
+      Attacker_Seed : U16;
+      Attacker      : in out Entity_Record;
+      Defender      : in out Entity_Record;
+      Dmg_Min_Arr   : Dmg_I32_Array_11;
+      Dmg_Max_Arr   : Dmg_I32_Array_11;
+      Def_Res_Inv   : Res_I32_Array_10;
+      Def_Res_Pct   : Res_I32_Array_10;
+      Def_Pain_Thr  : I32;
       Stun_Ticks    : I32;
       Is_Melee      : Boolean;
       Final_Dmg     : out I32;

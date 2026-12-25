@@ -40,7 +40,7 @@ package SoA.Cnv_VM is
       Chronicle_Exit     : Boolean := False;
       Extra_Added        : Extra_Title_Array := [others => 0];
       Capacity_Exceeded  : Boolean := False;
-      --  Implemented script actions, in bytecode order.
+      --  Script actions for World, in bytecode order with their original operands.
       Queued_Actions     : Action_Queue := [others => (0, 0, 0)];
       Queued_Action_Count : U8 := 0;
    end record;

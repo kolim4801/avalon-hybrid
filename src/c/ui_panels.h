@@ -27,7 +27,8 @@ typedef enum SoaPanelId {
     SOA_PANEL_DISPLAY   = 12,
     SOA_PANEL_CONTAINER = 13,
     SOA_PANEL_HISTORY   = 14,
-    SOA_PANEL_CREDITS   = 15
+    SOA_PANEL_CREDITS   = 15,
+    SOA_PANEL_SPELLBOOK = 16
 } SoaPanelId;
 
 enum { SOA_HISTORY_LINES = 20, SOA_HISTORY_VISIBLE = 13 };
@@ -115,6 +116,9 @@ typedef struct SoaUiState {
     uint16_t ui_notice_ticks;
     char     save_dir[256];
     char     ui_notice[128];
+    uint8_t spell_sel, merch_zone, merch_focus, merch_scroll;
+    bool has_sav_import;
+    char sav_import_path[256];
 } SoaUiState;
 
 void soa_ui_init(SoaUiState *ui, const char *save_dir);

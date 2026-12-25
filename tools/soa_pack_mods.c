@@ -1300,6 +1300,10 @@ static void mod_emit_i(bool *ok, SoaPackCtx *ctx, uint8_t op, uint8_t arg_type, 
 }
 
 static void mod_emit_i24(bool *ok, SoaPackCtx *ctx, uint8_t op, uint32_t id) {
+    if (id > 0xFFFFFFu) {
+        *ok = false;
+        return;
+    }
     mod_emit_i(ok, ctx, op, (uint8_t)((id >> 16) & 0xFFu), (uint16_t)(id & 0xFFFFu));
 }
 
@@ -1442,6 +1446,23 @@ static void mod_parse_stmt_cmd(char *stmt, char *cmd, size_t cmd_sz, char **out_
     for (size_t i = 0; cmd[i]; i++) cmd[i] = (char)tolower((unsigned char)cmd[i]);
 }
 
+static uint16_t mod_cnv_max_party(const char *arg) {
+    char *end;
+    long count = strtol(arg, &end, 10);
+    if (end == arg || *end) return 3;
+    if (count < 1) return 1;
+    if (count > 4) return 4;
+    return (uint16_t)count;
+}
+
+static uint16_t mod_cnv_death_screen(const char *arg) {
+    if (strcasecmp(arg, "ch3death") == 0) return 1;
+    if (strcasecmp(arg, "ch4death") == 0) return 2;
+    if (strcasecmp(arg, "ch5death") == 0) return 3;
+    if (strcasecmp(arg, "ch6death") == 0) return 4;
+    return 0;
+}
+
 static void mod_compile_script(bool *ok, SoaPackCtx *ctx, const char *en_sc, bool en_u8, const char *de_sc, bool de_u8) {
     if (!en_sc || !*en_sc) return;
     char *dup = strdup(en_sc);
@@ -1494,7 +1515,15 @@ static void mod_compile_script(bool *ok, SoaPackCtx *ctx, const char *en_sc, boo
                 else if (strcmp(cmd, "addtoparty") == 0) mod_emit_i(ok, ctx, CNV_OP_ADD_PARTY, 0, 0);
                 else if (strcmp(cmd, "removefromparty") == 0) mod_emit_i(ok, ctx, CNV_OP_REMOVE_PARTY, 0, 0);
                 else if (*arg && strcmp(cmd, "showmessage") == 0) mod_emit_i24(ok, ctx, CNV_OP_SHOW_MSG, intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8));
-                else if (strcmp(cmd, "setprop") == 0) mod_emit_i(ok, ctx, CNV_OP_ADJUST_STAT, 0, 0);
+                else if (strcmp(cmd, "setprop") == 0) mod_emit_i24(ok, ctx, CNV_OP_SET_PROP, intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8));
+                else if (strcmp(cmd, "setpos") == 0) mod_emit_i24(ok, ctx, CNV_OP_SET_POS, intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8));
+                else if (strcmp(cmd, "makeenemy") == 0) mod_emit_i24(ok, ctx, CNV_OP_MAKE_ENEMY, *arg ? intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8) : 0);
+                else if (strcmp(cmd, "savegame") == 0) mod_emit_i24(ok, ctx, CNV_OP_SAVE_GAME, *arg ? intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8) : 0);
+                else if (strcmp(cmd, "doaction") == 0) mod_emit_i24(ok, ctx, CNV_OP_DO_ACTION, intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8));
+                else if (strcmp(cmd, "setmaxparty") == 0) mod_emit_i(ok, ctx, CNV_OP_SET_MAX_PARTY, 0, mod_cnv_max_party(arg));
+                else if (strcmp(cmd, "setdeathscreen") == 0) mod_emit_i(ok, ctx, CNV_OP_SET_DEATH_SCREEN, 0, mod_cnv_death_screen(arg));
+                else if (strcmp(cmd, "fadetoblack") == 0) mod_emit_i(ok, ctx, CNV_OP_FADE_BLACK, 0, 0);
+                else if (strcmp(cmd, "spawn") == 0) mod_emit_i24(ok, ctx, CNV_OP_SPAWN, *arg ? intern_bilingual_auto(&ctx->strs, arg, en_u8, de_arg, du8) : 0);
                 else if (strcmp(cmd, "bridge_imprison") == 0) mod_emit_i(ok, ctx, CNV_OP_BRIDGE_IMPRISON, 0, 0);
                 else if (strcmp(cmd, "chronicle_enter") == 0) mod_emit_i(ok, ctx, CNV_OP_CHRONICLE_ENTER, 0, 0);
                 else if (strcmp(cmd, "chronicle_exit") == 0) mod_emit_i(ok, ctx, CNV_OP_CHRONICLE_EXIT, 0, 0);

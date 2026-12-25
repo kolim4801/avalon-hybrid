@@ -84,11 +84,12 @@ package body SoA.Cnv_VM is
       V24 : constant U32 := U32 (Ins.Arg_Val) + U32 (Ins.Arg_Type) * 65536;
    begin
       case Ins.Op is
+         --  Op_Add_Title (12) through Op_Spawn (47) are queued for Apply_Cnv_Effects.
          when Op_Add_Title | Op_Remove_Title | Op_Give_Item | Op_Take_Item |
               Op_Load_Map | Op_Add_Quest | Op_Remove_Quest | Op_Merchant |
               Op_Train | Op_Add_Party | Op_Remove_Party | Op_Show_Msg |
               Op_Bridge_Imprison | Op_Chronicle_Enter | Op_Chronicle_Exit |
-              Op_Class_Switch => null;
+              Op_Class_Switch | Op_Set_Prop .. Op_Spawn => null;
          when others => return;
       end case;
       if Natural (VM.Queued_Action_Count) >= VM.Queued_Actions'Length then
@@ -120,6 +121,8 @@ package body SoA.Cnv_VM is
          when Op_Chronicle_Enter => VM.Chronicle_Enter := True;
          when Op_Chronicle_Exit  => VM.Chronicle_Exit := True;
          when Op_Class_Switch    => VM.Class_Switched := True;
+         --  Op_Add_Title (line 99) is already handled and queued below.
+         when Op_Set_Prop .. Op_Spawn => null;
          when others             => return;
       end case;
       VM.Queued_Actions (Natural (VM.Queued_Action_Count)) := Ins;

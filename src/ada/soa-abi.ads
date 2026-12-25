@@ -297,6 +297,16 @@ package SoA.ABI is
    end record with Convention => C, Size => 64 * 8;
    pragma Compile_Time_Error (Title_Record'Size /= 64 * 8, "Title_Record must be 64B");
 
+   Op_Set_Prop         : constant U8 := 39;
+   Op_Set_Pos          : constant U8 := 40;
+   Op_Make_Enemy       : constant U8 := 41;
+   Op_Save_Game        : constant U8 := 42;
+   Op_Do_Action        : constant U8 := 43;
+   Op_Set_Max_Party    : constant U8 := 44;
+   Op_Set_Death_Screen : constant U8 := 45;
+   Op_Fade_Black       : constant U8 := 46;
+   Op_Spawn            : constant U8 := 47;
+
    type Cnv_Instr is record
       Op       : U8;
       Arg_Type : U8;

@@ -143,6 +143,48 @@ typedef struct SoaItemSnap {
 } SoaItemSnap;
 static_assert(sizeof(SoaItemSnap) == 20, "SoaItemSnap must be 20 bytes");
 
+typedef struct SoaCombatDetails {
+    int32_t base_primary[8];
+    int32_t healing_rate;
+    int32_t recharge_rate;
+    int32_t movement_rate;
+    int32_t dmg_min[11];
+    int32_t dmg_max[11];
+    int32_t res_inv[10];
+    int32_t res_pct[10];
+} SoaCombatDetails;
+static_assert(sizeof(SoaCombatDetails) == 212, "SoaCombatDetails must be 212 bytes");
+
+typedef struct SoaSpellSnap {
+    uint8_t  id;
+    uint8_t  glyph_idx;
+    uint8_t  mana_cost;
+    uint8_t  tp_cost;
+    uint8_t  min_myst;
+    uint8_t  kind;
+    uint8_t  learned;
+    uint8_t  buff_slot;
+    uint16_t cooldown_ticks;
+    uint16_t rem_cooldown_ticks;
+    uint16_t buff_rem_ticks;
+    int16_t  base_power;
+    char     name[40];
+    char     info[64];
+} SoaSpellSnap;
+static_assert(sizeof(SoaSpellSnap) == 120, "SoaSpellSnap must be 120 bytes");
+
+typedef struct SoaScriptEvents {
+    uint8_t  pending_autosave;
+    uint8_t  pending_closing_movie;
+    uint8_t  death_screen_id;
+    uint8_t  fade_ticks;
+    uint8_t  max_party_size;
+    uint8_t  hero_frozen;
+    uint8_t  trainer_open;
+    uint8_t  reserved;
+} SoaScriptEvents;
+static_assert(sizeof(SoaScriptEvents) == 8, "SoaScriptEvents must be 8 bytes");
+
 
 extern void     soa_core_move_dir(int8_t dx, int8_t dy);
 extern void     soa_core_set_auto_pickup(bool enabled);
@@ -218,6 +260,22 @@ extern bool     soa_core_inv_move_backpack(uint8_t bp_idx, uint8_t gx, uint8_t g
 extern bool     soa_core_pickup_ground_idx(uint8_t idx);
 extern bool     soa_core_interact_at(int32_t world_x, int32_t world_y);
 extern void     soa_core_post_load_refresh(void);
+
+extern void     soa_core_get_combat_details(SoaCombatDetails *out_det);
+extern uint32_t soa_core_get_spellbook(uint8_t lang, SoaSpellSnap *out_30, uint32_t *out_learned_mask, uint8_t *out_quick_4, uint16_t *out_buff_ticks_10);
+extern bool     soa_core_learn_spell(uint8_t spell_id);
+extern bool     soa_core_bind_quick_spell(uint8_t slot_0_3, uint8_t spell_id);
+extern uint32_t soa_core_get_merchant_items(SoaItemSnap *out_arr, uint32_t *out_prices, uint32_t cap);
+extern uint32_t soa_core_get_backpack_sell_price(uint8_t bp_idx);
+extern bool     soa_core_merchant_buy_idx(uint8_t merch_idx);
+extern bool     soa_core_merchant_sell_backpack(uint8_t bp_idx);
+extern void     soa_core_take_script_events(SoaScriptEvents *out_ev);
+extern void     soa_core_peek_script_events(SoaScriptEvents *out_ev);
+extern bool     soa_core_is_trainer_open(void);
+extern void     soa_core_close_trainer(void);
+extern uint32_t soa_core_get_legacy_save_bytes_v109(void);
+extern bool     soa_core_apply_imported_sav(const void *sav_ptr, uint32_t sav_bytes);
+extern bool     soa_core_respawn_hero(void);
 
 #ifdef __cplusplus
 }

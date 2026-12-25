@@ -15,6 +15,8 @@
 
 enum { SOA_AUDIO_CMD_RING_CAP = 64 };
 
+typedef enum SoaReverbPreset { SOA_REVERB_OFF = 0, SOA_REVERB_COURTYARD = 1, SOA_REVERB_HALL = 2, SOA_REVERB_CAVERN = 3, SOA_REVERB_ETHEREAL = 4 } SoaReverbPreset;
+
 typedef struct SoaAudioPlayCmd {
     const SoaPakMapping *pak;
     uint32_t asset_id;
@@ -76,6 +78,9 @@ typedef struct SoaAudioStream {
     _Atomic uint32_t sample_rate;
     _Atomic uint8_t music_vol;
     _Atomic uint8_t sfx_vol;
+    _Atomic uint8_t reverb_mode, reverb_preset;
+    _Atomic uint32_t reverb_tail_frames;
+    _Atomic bool reverb_reset;
     uint32_t rng_state;
     bool headless;
     _Atomic bool miniaudio_active;
@@ -90,6 +95,8 @@ bool soa_audio_stream_init(SoaAudioStream *st, SoaAudioDma *dma, bool headless);
 bool soa_audio_stream_attach_pak(SoaAudioStream *st, const SoaPakMapping *pak);
 void soa_audio_stream_shutdown(SoaAudioStream *st);
 void soa_audio_set_volumes(SoaAudioStream *st, uint8_t music_pct, uint8_t sfx_pct);
+void soa_audio_set_reverb(SoaAudioStream *st, uint8_t mode, uint8_t preset);
+uint8_t soa_audio_preset_for_map(const char *map_name);
 bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t asset_id, uint8_t volume, int8_t pan, bool loop);
 void soa_audio_submit_cmds(SoaAudioStream *st, const SoaPakMapping *pak, const SoaAudioCmd *cmds, uint32_t cmd_count);
 /* Manual consumer for streams without a running audio backend. */

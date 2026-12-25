@@ -255,8 +255,22 @@ static bool cnv_number(const char *text, long min, long max, long *value) {
     return true;
 }
 
-/* Reserved after the current shared conversation opcode range. */
-enum { CNV_OP_SET_PROP = 39 };
+static uint16_t cnv_max_party(const char *arg) {
+    char *end;
+    long count = strtol(arg, &end, 10);
+    if (end == arg || *end) return 3;
+    if (count < 1) return 1;
+    if (count > 4) return 4;
+    return (uint16_t)count;
+}
+
+static uint16_t cnv_death_screen(const char *arg) {
+    if (strcasecmp(arg, "ch3death") == 0) return 1;
+    if (strcasecmp(arg, "ch4death") == 0) return 2;
+    if (strcasecmp(arg, "ch5death") == 0) return 3;
+    if (strcasecmp(arg, "ch6death") == 0) return 4;
+    return 0;
+}
 
 static bool compile_stat_cond(SoaPackCtx *ctx, char *arg) {
     char *op = strpbrk(arg, "<>=");
@@ -517,6 +531,28 @@ static bool compile_script(SoaPackCtx *ctx, const char *en_script, const char *d
                 } else if (strcmp(cmd, "setprop") == 0) {
                     uint32_t sid = intern_cnv_auto(&ctx->strs, arg, de_arg);
                     if (!emit_i24(ctx, CNV_OP_SET_PROP, sid)) goto script_fail;
+                } else if (strcmp(cmd, "setpos") == 0) {
+                    if (!emit_i24(ctx, CNV_OP_SET_POS, intern_cnv_auto(&ctx->strs, cnv_trim(arg), de_arg))) goto script_fail;
+                } else if (strcmp(cmd, "makeenemy") == 0) {
+                    arg = cnv_trim(arg);
+                    uint32_t sid = *arg ? intern_cnv_auto(&ctx->strs, arg, de_arg) : 0;
+                    if (!emit_i24(ctx, CNV_OP_MAKE_ENEMY, sid)) goto script_fail;
+                } else if (strcmp(cmd, "savegame") == 0) {
+                    arg = cnv_trim(arg);
+                    uint32_t sid = *arg ? intern_cnv_auto(&ctx->strs, arg, de_arg) : 0;
+                    if (!emit_i24(ctx, CNV_OP_SAVE_GAME, sid)) goto script_fail;
+                } else if (strcmp(cmd, "doaction") == 0) {
+                    if (!emit_i24(ctx, CNV_OP_DO_ACTION, intern_cnv_auto(&ctx->strs, cnv_trim(arg), de_arg))) goto script_fail;
+                } else if (strcmp(cmd, "setmaxparty") == 0) {
+                    if (!emit_i(ctx, CNV_OP_SET_MAX_PARTY, 0, cnv_max_party(cnv_trim(arg)))) goto script_fail;
+                } else if (strcmp(cmd, "setdeathscreen") == 0) {
+                    if (!emit_i(ctx, CNV_OP_SET_DEATH_SCREEN, 0, cnv_death_screen(cnv_trim(arg)))) goto script_fail;
+                } else if (strcmp(cmd, "fadetoblack") == 0) {
+                    if (!emit_i(ctx, CNV_OP_FADE_BLACK, 0, 0)) goto script_fail;
+                } else if (strcmp(cmd, "spawn") == 0) {
+                    arg = cnv_trim(arg);
+                    uint32_t sid = *arg ? intern_cnv_auto(&ctx->strs, arg, de_arg) : 0;
+                    if (!emit_i24(ctx, CNV_OP_SPAWN, sid)) goto script_fail;
                 } else if (strcmp(cmd, "bridge_imprison") == 0) {
                     if (!emit_i(ctx, CNV_OP_BRIDGE_IMPRISON, 0, 0)) goto script_fail;
                 } else if (strcmp(cmd, "chronicle_enter") == 0) {
