@@ -612,7 +612,7 @@ static void render_folio_borders(
         draw_menu_plaque(pak, lang, fb, w, h, 14, 20, 104, 48,
                          de ? "Belagerung" : "Siege of", de ? "von Avalon" : "Avalon", false);
         draw_menu_plaque(pak, lang, fb, w, h, 946, 20, 104, 48,
-                         de ? "Zitadelle" : "Citadel", "v1.2.0", false);
+                         de ? "Zitadelle" : "Citadel", "v1.2.1", false);
         const char *source = ui->input_source == 1 ? "Pad" : (ui->input_source == 2 ? "Touch" : (de ? "Maus" : "Mouse"));
         const char *hint = ui->input_source == 1 ? (de ? "A: Auswahl" : "A: Select") :
                            (ui->input_source == 2 ? (de ? "Tippen" : "Tap") : (de ? "Klicken" : "Click"));
@@ -631,7 +631,7 @@ static void render_folio_borders(
                           de ? "Avalon" : "Siege of", de ? "Zitadelle" : "Avalon",
                           false, false, false);
     draw_parchment_plaque(pak, lang, fb, w, h, 946, 20, 104, 44,
-                          de ? "Chronik" : "Citadel", "v1.2.0",
+                          de ? "Chronik" : "Citadel", "v1.2.1",
                           false, false, false);
 
     static const char *const src_en[3] = {"Mouse", "Pad", "Touch"};
