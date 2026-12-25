@@ -56,23 +56,23 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 
 Stripped binary sizes (`FORBIDDEN_SYMS=[]`, 0 warnings): `build/release/avalon` **601,872 B** (`402aaa054416b51bc0548db42360ddc2d7174afa3a2476568dd4bc0a16fe59db`) · `soa-pack` **166,696 B** · `avalon-setup-gui` **43,912 B**; `build/aarch64/avalon` **601,704 B** (`1e0d4156792baad3d4a9abb4bf429aa2037017594416b5959c4b6e9f1237bfda`) · `soa-pack` **199,464 B** · `avalon-setup-gui` **68,576 B**.
 
-Khadas VIM1S cool-start session (`38.7°C → 40.3°C`; `16:9 fx=auto` settled at `40.7°C`) · deployed `v1.2.0` binary above · `SOA_HEADLESS_NOSLEEP=1` · `SOA_RENDER_THREADS=4` (`1` for the 1T baseline) · `--frames 120` headless · median of 3 · `/proc/uptime` 10 ms precision:
+Khadas VIM1S back-to-back `v1.1.0` (`5d509396...`) vs `v1.2.0` (`1e0d4156...`), identical thermal window (`39.4°C → 40.3°C`): 4:3 4T **1,060 ms (113.21 FPS)** vs `--fx off` **1,060 ms (113.21 FPS)** · **0 ms (0% regression)**; 16:9 4T **1,170 ms (102.56 FPS)** vs `--fx off` **1,160 ms (103.45 FPS)** · **−10 ms (+0.9%)**.
 
-| Mode | Median | FPS |
-| --- | ---: | ---: |
-| 4:3 1T `--fx off` | 1,880 ms | 63.83 FPS |
-| 4:3 4T `--fx off` | 1,070 ms | 112.15 FPS |
-| 4:3 4T `--fx auto` | 1,130 ms | 106.19 FPS |
-| 4:3 4T `--fx high` | 1,340 ms | 89.55 FPS |
-| 4:3 4T `--fx ultra` | 1,420 ms | 84.51 FPS |
-| 4:3 `--borders` 4T `--fx auto` | 1,270 ms | 94.49 FPS |
-| 4:3 `--borders` 4T `--fx ultra` | 1,430 ms | 83.92 FPS |
-| 16:9 4T `--fx off` | 1,370 ms | 87.59 FPS |
-| 16:9 4T `--fx auto` | 1,400 ms | 85.71 FPS |
-| 16:9 4T `--fx high` | 1,510 ms | 79.47 FPS |
-| 16:9 4T `--fx ultra` | 1,590 ms | 75.47 FPS |
+Warm-cache FX sweep (`39.2°C → 40.3°C`) · live `vim1s-compositor`/`vim1s-launcher` + 1.65 GB `avalon.pak` · `SOA_HEADLESS_NOSLEEP=1` · `SOA_RENDER_THREADS=4` · `--frames 120` headless · median of 3 · `/proc/uptime` 10 ms precision (also applies to the back-to-back runs):
 
-The 4:3 4T `--fx off` result is +90 ms (+0.75 ms/frame) vs `v1.1.0` (980 ms, 122.45 FPS): cold files use `-Oz` to stay below 600 KiB on both arches, while `lvl_render.o` uses `-Os` and `pox_blit.o` uses `-O3`.
+| Mode | Median | FPS | Change |
+| --- | ---: | ---: | --- |
+| 4:3 4T `--fx off` | 1,060 ms | 113.21 FPS | baseline |
+| 4:3 4T `--fx auto` | 1,110 ms | 108.11 FPS | +0.42 ms/frame |
+| 4:3 4T `--fx high` | 1,180 ms | 101.69 FPS | +1.00 ms/frame |
+| 4:3 4T `--fx ultra` | 1,190 ms | 100.84 FPS | +1.08 ms/frame |
+| 4:3 `--borders` 4T `--fx off` | 1,070 ms | 112.15 FPS | baseline |
+| 4:3 `--borders` 4T `--fx auto` | 1,120 ms | 107.14 FPS | +0.42 ms/frame |
+| 4:3 `--borders` 4T `--fx ultra` | 1,200 ms | 100.00 FPS | +1.08 ms/frame |
+| 16:9 4T `--fx off` | 1,160 ms | 103.45 FPS | −10 ms vs `v1.1.0` |
+| 16:9 4T `--fx auto` | 1,210 ms | 99.17 FPS | +0.42 ms/frame |
+| 16:9 4T `--fx high` | 1,280 ms | 93.75 FPS | +1.00 ms/frame |
+| 16:9 4T `--fx ultra` | 1,280 ms | 93.75 FPS | +1.00 ms/frame |
 
 Deployed v1.2.0 SHA-256: `1e0d4156792baad3d4a9abb4bf429aa2037017594416b5959c4b6e9f1237bfda`.
 
