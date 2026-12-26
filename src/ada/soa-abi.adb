@@ -221,10 +221,26 @@ package body SoA.ABI is
    is
       Tab_Off  : U64;
       Ent      : Pak_String_Entry;
-      Rel_Off  : U32;
       Raw_Len  : U32;
       Pool_Off : U64;
       N        : Natural;
+
+      function Pool_String_Fits (Off, Len : U32) return Boolean is
+         Bytes : constant U64 := U64 (Len) + 1;
+      begin
+         if not Span_In_Bounds (U64 (Off), Bytes, Header.String_Pool_Size)
+           or else not Safe_Span (Base, Header.String_Pool_Off, 1, U64 (Off), Bytes,
+                                  Size, Pool_Off)
+         then
+            return False;
+         end if;
+         declare
+            Terminator : Storage_Element
+              with Address => Base + Storage_Offset (Pool_Off + U64 (Len)), Import => True;
+         begin
+            return Terminator = 0;
+         end;
+      end Pool_String_Fits;
    begin
       Out_Len := 0;
       if Out_Buf'Length > 0 then
@@ -240,26 +256,19 @@ package body SoA.ABI is
       end if;
       Copy_Pak_String_Entry (Base + Storage_Offset (Tab_Off), Ent);
 
-      if Lang = Lang_DE and then Ent.De_Len > 0 then
-         Rel_Off := Ent.De_Off;
+      if not Table_Fits (Header.String_Pool_Off, Header.String_Pool_Size, 1, Size) then
+         return;
+      end if;
+
+      if Lang = Lang_DE and then Ent.De_Len > 0
+        and then Pool_String_Fits (Ent.De_Off, Ent.De_Len)
+      then
          Raw_Len := Ent.De_Len;
       else
-         Rel_Off := Ent.En_Off;
-         Raw_Len := Ent.En_Len;
-      end if;
-
-      if not Span_In_Bounds (U64 (Rel_Off), U64 (Raw_Len), Header.String_Pool_Size) then
-         Rel_Off := Ent.En_Off;
-         Raw_Len := Ent.En_Len;
-         if not Span_In_Bounds (U64 (Rel_Off), U64 (Raw_Len), Header.String_Pool_Size) then
+         if not Pool_String_Fits (Ent.En_Off, Ent.En_Len) then
             return;
          end if;
-      end if;
-
-      if not Table_Fits (Header.String_Pool_Off, Header.String_Pool_Size, 1, Size)
-        or else not Safe_Span (Base, Header.String_Pool_Off, 1, U64 (Rel_Off), U64 (Raw_Len), Size, Pool_Off)
-      then
-         return;
+         Raw_Len := Ent.En_Len;
       end if;
 
       N := Natural (U64'Min (U64 (Raw_Len), U64 (Out_Buf'Length)));

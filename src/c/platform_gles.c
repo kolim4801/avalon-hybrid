@@ -491,10 +491,12 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
         "uv +=d/max(ds,0.0001)*sin(ds*80.0 - u_fx2.w*12.0)*rg*u_shock.z*0.004;"
         "}uv=clamp(uv,u_world_clamp.xy,u_world_clamp.zw);"
         "}if(iw>0.5 && u_fx2.x>=0.5){"
-        "if(u_fx2.x>=2.5){vec3 wa=texture2D(u_tex,uv).rgb;"
-        "if(wa.b>wa.r*1.3 && wa.b>wa.g*1.05 && wa.b<0.72)uv.x +=sin(uv.y*120.0 + u_fx2.w*3.0)*u_texsz.z*0.35;"
-        "}uv=clamp(uv,u_world_clamp.xy,u_world_clamp.zw);"
+        "float ultra=step(2.5,u_fx2.x);"
         "c=texture2D(u_tex,uv);"
+        "if(u_fx2.x>=2.5 && c.b>c.r*1.3 && c.b>c.g*1.05 && c.b<0.72){"
+        "uv.x=clamp(uv.x + sin(uv.y*120.0 + u_fx2.w*3.0)*u_texsz.z*0.35,u_world_clamp.x,u_world_clamp.z);"
+        "c=texture2D(u_tex,uv);"
+        "}"
         "vec2 wp=clamp((uv - u_world.xy)/max(u_world.zw - u_world.xy,vec2(0.0001)),0.0,1.0);"
         "vec2 dx=vec2(u_texsz.z,0.0),dy=vec2(0.0,u_texsz.w);"
         "vec3 cE=texture2D(u_tex,clamp(uv + dx,u_world_clamp.xy,u_world_clamp.zw)).rgb;"
@@ -504,7 +506,7 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
         "vec3 avg4=(cE + cW + cN + cS)*0.25;"
         "if(u_fx2.x>=1.0){"
         "vec3 hi=clamp(c.rgb - avg4,-0.18,0.18);"
-        "c.rgb=clamp(c.rgb + hi*(u_fx2.x>=2.5?0.52:0.30),0.0,1.0);"
+        "c.rgb=clamp(c.rgb + hi*mix(0.30,0.52,ultra),0.0,1.0);"
         "}float lum=L(c.rgb);"
         "float fogm=smoothstep(0.04,0.22,lum);"
         "vec3 lm=vec3(0.5);"
@@ -516,12 +518,13 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
         "if(u_fx2.z<0.5)lg +=vec2(0.55,-0.50);"
         "vec3 lv=normalize(vec3(lg,0.72));"
         "vec3 lm_hi=lm*1.65;"
-        "c.rgb*=mix(vec3(1.0),lm_hi,u_fx2.x>=2.5?0.88:0.62);"
+        "c.rgb*=mix(vec3(1.0),lm_hi,mix(0.62,0.88,ultra));"
         "if(u_fx2.x>=1.5){"
         "vec3 n=normalize(vec3(-(L(cE) - L(cW))*4.2,-(L(cS) - L(cN))*4.2,0.55));"
         "float ndl=max(dot(n,lv),0.0);"
-        "c.rgb +=c.rgb*(ndl - 0.52)*(u_fx2.x>=2.5?0.30:0.18)*(0.45 + lm);"
-        "c.rgb +=lm_hi*pow(ndl,10.0)*smoothstep(0.22,0.70,lum)*(u_fx2.x>=2.5?0.22:0.11);"
+        "float n2=ndl*ndl,n4=n2*n2,n10=n4*n4*n2;"
+        "c.rgb +=c.rgb*(ndl - 0.52)*mix(0.18,0.30,ultra)*(0.45 + lm);"
+        "c.rgb +=lm_hi*n10*smoothstep(0.22,0.70,lum)*mix(0.11,0.22,ultra);"
         "c.rgb +=max(lm_hi - 1.0,vec3(0.0))*0.06*fogm;"
         "}}if(u_fx2.x>=1.5){"
         "vec2 d1=vec2(u_texsz.z*4.5,u_texsz.w*4.5),d2=vec2(d1.x,-d1.y);"
@@ -532,27 +535,28 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
         "bw*=0.25;"
         "vec3 bm=mix(avg4,bw,0.65);"
         "float bmask=smoothstep(0.55,0.90,L(bm));"
-        "c.rgb +=bm*bmask*(u_fx2.x>=2.5?0.50:0.28);"
+        "c.rgb +=bm*bmask*mix(0.28,0.50,ultra);"
         "float lm_glow=u_fx2.y>0.5?max(L(lm) - 0.38,0.0):0.2;"
         "if(u_fx2.z<0.5){"
-        "float ra=pow(max(sin(wp.x*14.0 + wp.y*9.0 + u_fx2.w*0.18),0.0),5.0)"
-        " + 0.5*pow(max(sin(wp.x*27.0 + wp.y*16.0 - u_fx2.w*0.12),0.0),7.0);"
-        "c.rgb +=ra*vec3(1.0,0.86,0.55)*(1.0 - wp.y*0.65)*(u_fx2.x>=2.5?0.18:0.10)*fogm;"
+        "float r1=max(sin(wp.x*14.0 + wp.y*9.0 + u_fx2.w*0.18),0.0),r1_2=r1*r1;"
+        "float r2=max(sin(wp.x*27.0 + wp.y*16.0 - u_fx2.w*0.12),0.0),r2_2=r2*r2;"
+        "float ra=r1_2*r1_2*r1 + 0.5*r2_2*r2_2*r2_2*r2;"
+        "c.rgb +=ra*vec3(1.0,0.86,0.55)*(1.0 - wp.y*0.65)*mix(0.10,0.18,ultra)*fogm;"
         "}else if(u_fx2.z<1.5){"
         "float haze=0.65 + 0.35*sin(wp.x*10.0 + u_fx2.w*0.4)*cos(wp.y*9.0 - u_fx2.w*0.3);"
-        "c.rgb +=vec3(1.0,0.72,0.36)*lm_glow*haze*(u_fx2.x>=2.5?0.18:0.10)*fogm;"
+        "c.rgb +=vec3(1.0,0.72,0.36)*lm_glow*haze*mix(0.10,0.18,ultra)*fogm;"
         "}else if(u_fx2.z<2.5){"
         "float bd=smoothstep(0.15,0.65,wp.y)*(1.0 - smoothstep(0.90,1.0,wp.y));"
         "float mi=(sin(wp.x*11.0 + u_fx2.w*0.35) + sin(wp.x*19.0 - wp.y*9.0 - u_fx2.w*0.25) + 2.0)*0.25*bd;"
         "vec3 mcol=mix(vec3(0.42,0.62,1.0),vec3(1.0,0.80,0.45),clamp(lm_glow*1.8,0.0,1.0));"
-        "c.rgb +=mcol*mi*(u_fx2.x>=2.5?0.22:0.12)*fogm;"
+        "c.rgb +=mcol*mi*mix(0.12,0.22,ultra)*fogm;"
         "}else{"
         "float mi=(sin(wp.x*13.0 - u_fx2.w*0.45) + cos(wp.y*12.0 + wp.x*7.0 + u_fx2.w*0.3) + 2.0)*0.25;"
         "vec3 acol=mix(vec3(0.68,0.42,1.0),vec3(0.38,0.90,1.0),0.5 + 0.5*sin(wp.x*6.0 + u_fx2.w*0.5));"
-        "c.rgb +=acol*mi*(u_fx2.x>=2.5?0.20:0.11)*fogm;"
+        "c.rgb +=acol*mi*mix(0.11,0.20,ultra)*fogm;"
         "}}c.rgb=clamp((c.rgb - 0.5)*u_shock.w + 0.5,0.0,4.0)*u_grade.rgb;"
         "float gl=L(c.rgb);"
-        "c.rgb=mix(vec3(gl),c.rgb,u_fx2.x>=2.5?1.18:1.10);"
+        "c.rgb=mix(vec3(gl),c.rgb,mix(1.10,1.18,ultra));"
         "c.rgb=max(c.rgb,vec3(0.0));"
         "c.rgb=c.rgb/(vec3(1.0) + max(c.rgb - 0.85,vec3(0.0))*0.65);"
         "float ign=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))- 0.5;"
@@ -606,6 +610,9 @@ SoaGlesContext *soa_gles_init(void *sdl_window, int log_w, int log_h,
     g_gles.u_world_clamp = g_gl.glGetUniformLocation(g_gles.prog, "u_world_clamp");
     g_gles.u_fx = g_gl.glGetUniformLocation(g_gles.prog, "u_fx");
     g_gles.u_lm_tex = g_gl.glGetUniformLocation(g_gles.prog, "u_lm_tex");
+    g_gl.glUseProgram(g_gles.prog);
+    if (g_gles.u_tex >= 0) g_gl.glUniform1i(g_gles.u_tex, 0);
+    if (g_gles.u_lm_tex >= 0) g_gl.glUniform1i(g_gles.u_lm_tex, 1);
     g_gles.u_fx2 = g_gl.glGetUniformLocation(g_gles.prog, "u_fx2");
     g_gles.u_grade = g_gl.glGetUniformLocation(g_gles.prog, "u_grade");
     g_gles.u_shock = g_gl.glGetUniformLocation(g_gles.prog, "u_shock");
@@ -959,25 +966,25 @@ bool soa_gles_present_overlays(SoaGlesContext *ctx, const uint16_t *fb_rgb565, i
     g_gl.glBindBuffer(GL_ARRAY_BUFFER, ctx->vbo);
     g_gl.glEnableVertexAttribArray(0);
     g_gl.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-    if (ctx->u_tex >= 0) g_gl.glUniform1i(ctx->u_tex, 0);
-    if (ctx->u_lm_tex >= 0) g_gl.glUniform1i(ctx->u_lm_tex, 1);
     bool has_lm = false;
     if (world_fx && world_fx->lightmap_rgb && world_fx->lm_w > 0 && world_fx->lm_h > 0) {
         g_gl.glActiveTexture(GL_TEXTURE1);
+        bool lm_new = !ctx->lm_tex;
+        bool lm_alloc = ctx->lm_w != world_fx->lm_w || ctx->lm_h != world_fx->lm_h;
         if (!ctx->lm_tex) g_gl.glGenTextures(1, &ctx->lm_tex);
         if (ctx->lm_tex) {
             g_gl.glBindTexture(GL_TEXTURE_2D, ctx->lm_tex);
-            apply_tex_params(true);
+            if (lm_new) apply_tex_params(true);
             if (ctx->has_unpack_row_length) g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            if (ctx->lm_w != world_fx->lm_w || ctx->lm_h != world_fx->lm_h)
+            if (lm_alloc)
                 g_gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, world_fx->lm_w, world_fx->lm_h,
                                   0, GL_RGB, GL_UNSIGNED_BYTE, world_fx->lightmap_rgb);
             else
                 g_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, world_fx->lm_w, world_fx->lm_h,
                                      GL_RGB, GL_UNSIGNED_BYTE, world_fx->lightmap_rgb);
             g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-            if (g_gl.glGetError() == GL_NO_ERROR) {
+            if (!lm_alloc || g_gl.glGetError() == GL_NO_ERROR) {
                 ctx->lm_w = world_fx->lm_w;
                 ctx->lm_h = world_fx->lm_h;
                 has_lm = true;

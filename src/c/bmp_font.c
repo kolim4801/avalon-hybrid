@@ -12,6 +12,8 @@ typedef struct SoaBmpFont {
     bool loaded;
     const uint8_t *bmp_data;
     uint32_t bmp_size;
+    uint16_t bmp_w, bmp_h, bmp_flags, bmp_ckey;
+    const uint8_t *bmp_pixels;
     SoaGlyphMetric glyphs[256];
     int16_t line_h;
 } SoaBmpFont;
@@ -142,6 +144,11 @@ static const SoaBmpFont *load_font(const SoaPakMapping *pak, uint8_t lang,
     if (!parse_coords(font, dat, dat_size)) return NULL;
     font->bmp_data = bmp;
     font->bmp_size = bmp_size;
+    font->bmp_w = hdr.width;
+    font->bmp_h = hdr.height;
+    font->bmp_flags = hdr.flags;
+    font->bmp_ckey = hdr.transparent_rgb565;
+    font->bmp_pixels = bmp + sizeof(SoaBmpHeader);
     font->line_h = font_defs[kind].line_h;
     font->loaded = true;
     return font;
@@ -219,13 +226,28 @@ typedef struct DrawTarget {
     uint16_t tint;
 } DrawTarget;
 
+static inline unsigned div31_exact(unsigned v) {
+    unsigned t = v + 1u;
+    return (t + (t >> 5)) >> 5;
+}
+
+static inline unsigned div63_exact(unsigned v) {
+    unsigned t = v + 1u;
+    return (t + (t >> 6)) >> 6;
+}
+
 static void blit(const SoaBmpFont *font, uint8_t ch, int64_t x, int64_t y,
                  const DrawTarget *dst) {
     if (!dst->pixels || dst->w <= 0 || dst->h <= 0 ||
         (size_t)dst->w > SIZE_MAX / sizeof(uint16_t) / (size_t)dst->h) return;
-    SoaBmpHeader hdr;
-    memcpy(&hdr, font->bmp_data, sizeof(hdr));
     const SoaGlyphMetric *m = &font->glyphs[ch];
+    const bool has_ckey = (font->bmp_flags & SOA_BMP_FLAG_COLORKEY) != 0u;
+    const uint16_t ckey = font->bmp_ckey;
+    const unsigned tint_r = dst->tint >> 11;
+    const unsigned tint_g = (dst->tint >> 5) & 63u;
+    const unsigned tint_b = dst->tint & 31u;
+    const unsigned alpha = g_font_alpha;
+    const unsigned inv_alpha = 255u - alpha;
     int64_t dx = x + m->adj_prev, dy = y + m->adj_top;
     int64_t left = dst->x0 > 0 ? dst->x0 : 0;
     int64_t top = dst->y0 > 0 ? dst->y0 : 0;
@@ -238,31 +260,41 @@ static void blit(const SoaBmpFont *font, uint8_t ch, int64_t x, int64_t y,
     if (top < dy - m->sy) top = dy - m->sy;
     if (right > dx + m->sw) right = dx + m->sw;
     if (bottom > dy + m->sh) bottom = dy + m->sh;
-    if (right > dx + hdr.width - m->sx) right = dx + hdr.width - m->sx;
-    if (bottom > dy + hdr.height - m->sy) bottom = dy + hdr.height - m->sy;
+    if (right > dx + font->bmp_w - m->sx) right = dx + font->bmp_w - m->sx;
+    if (bottom > dy + font->bmp_h - m->sy) bottom = dy + font->bmp_h - m->sy;
+    if (left >= right || top >= bottom) return;
     for (int64_t py = top; py < bottom; ++py) {
-        for (int64_t px = left; px < right; ++px) {
-            size_t src = (size_t)(py - dy + m->sy) * hdr.width + (size_t)(px - dx + m->sx);
-            uint16_t color;
-            memcpy(&color, font->bmp_data + sizeof(hdr) + src * 2u, sizeof(color));
-            if (((hdr.flags & SOA_BMP_FLAG_COLORKEY) && color == hdr.transparent_rgb565) ||
-                color == 0x07FFu) continue;
+        const uint8_t *src_row = font->bmp_pixels +
+            ((size_t)(py - dy + m->sy) * font->bmp_w +
+             (size_t)(left - dx + m->sx)) * 2u;
+        uint16_t *dst_row = dst->pixels + (size_t)py * (size_t)dst->w + (size_t)left;
+        if (dst->tint == 0xFFFFu && alpha == 255u) {
+            for (int64_t n = right - left, i = 0; i < n; ++i) {
+                uint16_t color = (uint16_t)src_row[i * 2] |
+                    ((uint16_t)src_row[i * 2 + 1] << 8);
+                if ((has_ckey && color == ckey) || color == 0x07FFu) continue;
+                dst_row[i] = color;
+            }
+            continue;
+        }
+        for (int64_t n = right - left, i = 0; i < n; ++i) {
+            uint16_t color = (uint16_t)src_row[i * 2] |
+                ((uint16_t)src_row[i * 2 + 1] << 8);
+            if ((has_ckey && color == ckey) || color == 0x07FFu) continue;
             if (dst->tint != 0xFFFFu) {
-                unsigned r = ((color >> 11) * (dst->tint >> 11)) / 31u;
-                unsigned g = (((color >> 5) & 63u) * ((dst->tint >> 5) & 63u)) / 63u;
-                unsigned b = ((color & 31u) * (dst->tint & 31u)) / 31u;
+                unsigned r = div31_exact((color >> 11) * tint_r);
+                unsigned g = div63_exact(((color >> 5) & 63u) * tint_g);
+                unsigned b = div31_exact((color & 31u) * tint_b);
                 color = (uint16_t)((r << 11) | (g << 5) | b);
             }
-            size_t idx = (size_t)py * (size_t)dst->w + (size_t)px;
-            if (g_font_alpha < 255u) {
-                unsigned a = g_font_alpha, inv = 255u - a;
-                uint16_t bg = dst->pixels[idx];
-                unsigned r = ((color >> 11) * a + (bg >> 11) * inv + 127u) / 255u;
-                unsigned g = (((color >> 5) & 63u) * a + ((bg >> 5) & 63u) * inv + 127u) / 255u;
-                unsigned b = ((color & 31u) * a + (bg & 31u) * inv + 127u) / 255u;
+            if (alpha < 255u) {
+                uint16_t bg = dst_row[i];
+                unsigned r = ((color >> 11) * alpha + (bg >> 11) * inv_alpha + 127u) / 255u;
+                unsigned g = (((color >> 5) & 63u) * alpha + ((bg >> 5) & 63u) * inv_alpha + 127u) / 255u;
+                unsigned b = ((color & 31u) * alpha + (bg & 31u) * inv_alpha + 127u) / 255u;
                 color = (uint16_t)((r << 11) | (g << 5) | b);
             }
-            dst->pixels[idx] = color;
+            dst_row[i] = color;
         }
     }
 }

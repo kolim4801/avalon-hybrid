@@ -295,7 +295,8 @@ static int32_t dialogue_choice_count(const SoaUiState *ui, const SoaCoreState *s
 static bool panel_needs_confirm(uint8_t panel) {
     return panel == SOA_PANEL_STATS || panel == SOA_PANEL_RELIQUARY ||
            panel == SOA_PANEL_CRUCIBLE || panel == SOA_PANEL_VAULT ||
-           panel == SOA_PANEL_GAMBLE || panel == SOA_PANEL_ENDGAME;
+           panel == SOA_PANEL_GAMBLE || panel == SOA_PANEL_ENDGAME ||
+           panel == SOA_PANEL_SPELLBOOK || panel == SOA_PANEL_MODS;
 }
 
 static const char *panel_title(uint8_t panel, bool de) {
@@ -326,7 +327,7 @@ static bool update_stick_from_point(SoaUiState *ui, float px, float py, bool all
     float dy = py - (float)STICK_CY;
     float dist = hypotf(dx, dy);
     if (!allow_outside && dist > (float)STICK_HIT_R) return false;
-    if (dist <= 8.0f) {
+    if (dist <= 6.0f) {
         ui->touch_stick_dx = 0;
         ui->touch_stick_dy = 0;
         ui->touch_stick_px = 0;
@@ -335,7 +336,8 @@ static bool update_stick_from_point(SoaUiState *ui, float px, float py, bool all
         return true;
     }
     float clamped = dist > (float)STICK_R ? (float)STICK_R : dist;
-    float scale = (clamped - 8.0f) / (float)(STICK_R - 8);
+    float t = (clamped - 6.0f) / (float)(STICK_R - 6);
+    float scale = 0.25f * t + 0.75f * t * t;
     float nx = dx / dist;
     float ny = dy / dist;
     ui->touch_stick_dx = (int8_t)lroundf(nx * scale * 127.0f);
@@ -612,7 +614,7 @@ static void render_folio_borders(
         draw_menu_plaque(pak, lang, fb, w, h, 14, 20, 104, 48,
                          de ? "Belagerung" : "Siege of", de ? "von Avalon" : "Avalon", false);
         draw_menu_plaque(pak, lang, fb, w, h, 946, 20, 104, 48,
-                         de ? "Zitadelle" : "Citadel", "v1.2.1", false);
+                         de ? "Zitadelle" : "Citadel", "v1.3.0", false);
         const char *source = ui->input_source == 1 ? "Pad" : (ui->input_source == 2 ? "Touch" : (de ? "Maus" : "Mouse"));
         const char *hint = ui->input_source == 1 ? (de ? "A: Auswahl" : "A: Select") :
                            (ui->input_source == 2 ? (de ? "Tippen" : "Tap") : (de ? "Klicken" : "Click"));
@@ -631,7 +633,7 @@ static void render_folio_borders(
                           de ? "Avalon" : "Siege of", de ? "Zitadelle" : "Avalon",
                           false, false, false);
     draw_parchment_plaque(pak, lang, fb, w, h, 946, 20, 104, 44,
-                          de ? "Chronik" : "Citadel", "v1.2.1",
+                          de ? "Chronik" : "Citadel", "v1.3.0",
                           false, false, false);
 
     static const char *const src_en[3] = {"Mouse", "Pad", "Touch"};

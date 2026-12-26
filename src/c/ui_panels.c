@@ -1115,9 +1115,10 @@ static void activate_panel_row(SoaUiState *ui, const SoaCoreState *st, int row, 
     } else if (ui->active_panel == SOA_PANEL_CRUCIBLE) {
         if (row == 0) soa_core_crucible_craft(0);
         else if (row == 1) soa_core_crucible_craft(1);
-        else if (row == 2) soa_core_crucible_craft(3);
-        else if (row == 3) soa_core_crucible_craft(4);
-        else if (row == 4) soa_core_socket_oathword((uint8_t)(st->oathword_id == 1 ? 2 : 1));
+        else if (row == 2) soa_core_crucible_craft(2);
+        else if (row == 3) soa_core_crucible_craft(3);
+        else if (row == 4) soa_core_crucible_craft(4);
+        else if (row == 5) soa_core_socket_oathword((uint8_t)(st->oathword_id == 1 ? 2 : 1));
     } else if (ui->active_panel == SOA_PANEL_VAULT) {
         bool changed = (row == 0 && soa_core_vault_deposit_first()) ||
                        (row == 1 && soa_core_vault_withdraw_last());
@@ -1303,6 +1304,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             soa_ui_set_panel(ui, SOA_PANEL_NONE);
         else {
             int step = nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN) + 5 * nav_step(nav, SOA_NAV_LB, SOA_NAV_RB);
+            step -= ui->wheel_delta * 3;
             if (click && my >= 425 && my <= 468) {
                 if (mx >= pan_x + 350 && mx <= pan_x + 440) step -= 5;
                 if (mx >= pan_x + 450 && mx <= pan_x + 540) step += 5;
@@ -1314,6 +1316,8 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
     if (ui->active_panel == SOA_PANEL_CREDITS) {
         if ((edge & SOA_IN_ESCAPE) || (nav & SOA_NAV_BACK)) soa_ui_set_panel(ui, SOA_PANEL_NONE);
         else {
+            if (ui->wheel_delta > 0 && ui->credits_page > 0) --ui->credits_page;
+            else if (ui->wheel_delta < 0 && ui->credits_page < 2) ++ui->credits_page;
             if ((nav & SOA_NAV_LEFT) && ui->credits_page > 0) --ui->credits_page;
             if (click || (nav & (SOA_NAV_RIGHT | SOA_NAV_CONFIRM)) || (!click && (edge & SOA_IN_CONFIRM))) {
                 if (ui->credits_page < 2) ++ui->credits_page;
@@ -1479,6 +1483,8 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             }
             uint32_t vis_choices = (st->cnv_choices > SOA_MAX_CNV_CHOICES) ? SOA_MAX_CNV_CHOICES : st->cnv_choices;
             ui->cnv_focus = move_focus(ui->cnv_focus, vis_choices, nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN));
+            if (ui->wheel_delta != 0 && vis_choices > 0)
+                ui->cnv_focus = move_focus(ui->cnv_focus, vis_choices, ui->wheel_delta > 0 ? -1 : 1);
             int32_t ch = (nav & SOA_NAV_CONFIRM) ? ui->cnv_focus : -1;
             if (edge & SOA_IN_CHOICE_1) ch = 0;
             else if (edge & SOA_IN_CHOICE_2) ch = 1;
@@ -1522,8 +1528,15 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             int cols = ui->merch_zone == 0 ? 8 : ui->merch_zone == 1 ? 12 : 4;
             int count = ui->merch_zone == 0 ? 80 : ui->merch_zone == 1 ? 168 : 4;
             int step = nav_step(nav, SOA_NAV_LEFT, SOA_NAV_RIGHT) + cols * nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN);
+            if (ui->wheel_delta != 0 && ui->merch_zone == 0) {
+                int scroll = (int)ui->merch_scroll - (int)ui->wheel_delta * 8;
+                if (scroll < 0) scroll = 0;
+                if (scroll > 48) scroll = 48;
+                ui->merch_scroll = (uint8_t)scroll;
+            }
             ui->merch_focus = move_focus(ui->merch_focus, (uint32_t)count, step);
-            if (ui->merch_zone == 0) ui->merch_scroll = (uint8_t)((ui->merch_focus / 32) * 32);
+            if (ui->merch_zone == 0 && step != 0)
+                ui->merch_scroll = (uint8_t)((ui->merch_focus / 32) * 32);
             bool act = (nav & SOA_NAV_CONFIRM) || (edge & SOA_IN_CONFIRM);
             if (click && hit(mx, my, pan_x + 30, 100, 256, 128)) {
                 ui->merch_zone = 0; ui->merch_focus = (uint8_t)(ui->merch_scroll + ((my - 100) / 32) * 8 + (mx - pan_x - 30) / 32); act = true;
@@ -1650,6 +1663,14 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 }
                 if (!soa_core_is_container_open()) soa_ui_set_panel(ui, SOA_PANEL_NONE);
             }
+            if (ui->wheel_delta != 0 && ui->cont_zone == 2) {
+                SoaItemSnap gr[6];
+                uint32_t gr_c = soa_core_get_ground_items(gr, 6);
+                if (gr_c > 6u) gr_c = 6u;
+                if (gr_c > 0)
+                    ui->ground_scroll_idx = move_focus(ui->ground_scroll_idx, gr_c,
+                        ui->wheel_delta > 0 ? -1 : 1);
+            }
             if (click) {
                 uint8_t cg_w = 14, cg_h = 14;
                 soa_core_get_container_grid(&cg_w, &cg_h);
@@ -1702,12 +1723,21 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                     }
                 }
             }
+            if (ui->wheel_delta != 0 && ui->cont_zone == 2) {
+                SoaItemSnap gr[6];
+                uint32_t gr_c = soa_core_get_ground_items(gr, 6);
+                if (gr_c > 6u) gr_c = 6u;
+                if (gr_c > 0)
+                    ui->ground_scroll_idx = move_focus(ui->ground_scroll_idx, gr_c,
+                        ui->wheel_delta > 0 ? -1 : 1);
+            }
             return true;
         }
         if (ui->active_panel != SOA_PANEL_NONE) {
             if (ui->active_panel == SOA_PANEL_SPELLBOOK) {
                 SoaSpellSnap spells[30] = {0};
-                uint32_t n = soa_core_get_spellbook(st->lang, spells, NULL, NULL, NULL);
+                uint8_t quick[4] = {0};
+                uint32_t n = soa_core_get_spellbook(st->lang, spells, NULL, quick, NULL);
                 if (n > 30) n = 30;
                 if ((edge & SOA_IN_ESCAPE) || (nav & SOA_NAV_BACK)) { soa_ui_set_panel(ui, SOA_PANEL_NONE); return true; }
                 int step = nav_step(nav, SOA_NAV_LEFT, SOA_NAV_RIGHT) + 6 * nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN);
@@ -1720,13 +1750,27 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 }
                 if (ui->spell_sel < n) {
                     SoaSpellSnap *s = &spells[ui->spell_sel];
+                    bool de = st->lang == SOA_LANG_DE;
                     int slot = hotkey_row(edge);
-                    if ((nav & SOA_NAV_X) && slot < 0) slot = 0;
+                    if ((nav & SOA_NAV_X) && slot < 0) {
+                        slot = 0;
+                        for (int q = 0; q < 4; ++q) {
+                            if (quick[q] != s->id) continue;
+                            slot = (q + 1) % 4;
+                            if (quick[slot] != s->id) break;
+                        }
+                    }
                     if (slot >= 0 && slot < 4 && s->learned) {
-                        ui_set_notice(ui, soa_core_bind_quick_spell((uint8_t)slot, s->id) ? "Spell bound" : "Cannot bind spell");
+                        bool bound = soa_core_bind_quick_spell((uint8_t)slot, s->id);
+                        ui_set_notice(ui, bound ? (de ? "Zauber zugewiesen" : "Spell bound")
+                                                : (de ? "Zauber kann nicht zugewiesen werden" : "Cannot bind spell"));
                     } else if (activate) {
                         if (s->learned) { soa_core_set_active_spell(s->id); soa_ui_set_panel(ui, SOA_PANEL_NONE); }
-                        else ui_set_notice(ui, soa_core_learn_spell(s->id) ? "Spell learned" : "Cannot learn spell");
+                        else {
+                            bool learned = soa_core_learn_spell(s->id);
+                            ui_set_notice(ui, learned ? (de ? "Zauber gelernt" : "Spell learned")
+                                                      : (de ? "Zauber kann nicht gelernt werden" : "Cannot learn spell"));
+                        }
                     }
                 }
                 return true;
@@ -1765,6 +1809,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
             }
             if (ui->active_panel == SOA_PANEL_JOURNAL) {
                 int step = nav_step(nav, SOA_NAV_UP, SOA_NAV_DOWN) + 6 * nav_step(nav, SOA_NAV_LB, SOA_NAV_RB);
+                step -= ui->wheel_delta * 3;
                 if (click && my >= 425 && my <= 468) {
                     if (mx >= pan_x + 350 && mx <= pan_x + 445) step -= 6;
                     if (mx >= pan_x + 450 && mx <= pan_x + 545) step += 6;
@@ -1794,7 +1839,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 return true;
             }
             int count = ui->active_panel == SOA_PANEL_RELIQUARY ? 4 :
-                        ui->active_panel == SOA_PANEL_CRUCIBLE ? 5 :
+                        ui->active_panel == SOA_PANEL_CRUCIBLE ? 6 :
                         ui->active_panel == SOA_PANEL_VAULT ? 2 :
                         ui->active_panel == SOA_PANEL_GAMBLE ? 1 :
                         ui->active_panel == SOA_PANEL_MODS ? (ui->mods_page ? 8 : 6) :
@@ -1883,6 +1928,8 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 SoaItemSnap gr[6];
                 uint32_t gr_c = soa_core_get_ground_items(gr, 6);
                 if (gr_c > 6u) gr_c = 6u;
+                if (ui->wheel_delta != 0 && gr_c > 0)
+                    ui->ground_scroll_idx = move_focus(ui->ground_scroll_idx, gr_c, ui->wheel_delta > 0 ? -1 : 1);
                 if (click) {
                     if (gr_c > 0 && mx >= pan_x + 258 && mx <= pan_x + 275 && my >= 390 && my <= 416) {
                         ui->ground_scroll_idx = move_focus(ui->ground_scroll_idx, gr_c, -1);
@@ -1974,7 +2021,7 @@ bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int3
                 if (click) {
                     SoaItemSnap eq[17];
                     soa_core_get_equip_items(eq);
-                    for (int s = 0; s < 17; ++s) if ((eq[s].flags & 1u) != 0) {
+                    for (int s = 16; s >= 0; --s) if ((eq[s].flags & 1u) != 0) {
                         int32_t dx = mx - (pan_x + slot_xy[s][0]);
                         int32_t dy = my - slot_xy[s][1];
                         if (dx >= -20 && dx <= 20 && dy >= -22 && dy <= 22) {
@@ -2549,6 +2596,44 @@ void soa_ui_render_strided(SoaUiState *ui, const SoaPakMapping *pak, const SoaCo
 
     if (layout.hud_vis) {
         ui->hud_redrawn = render_hud(ui, pak, st, layout, fb_rgb565, fb_stride, game_w, fb_h);
+    }
+
+    if (st->screen_mode == SOA_SCREEN_IN_GAME && ui->active_panel == SOA_PANEL_NONE && !st->cnv_active &&
+        game_w >= 640 && fb_h >= 480) {
+        static uint16_t g_hud_buffs[10];
+        static uint32_t g_hud_buff_ms;
+        static uint8_t g_hud_buff_lang;
+        static bool g_hud_buff_valid;
+        static const uint8_t buff_glyphs[9] = {0, 25, 1, 27, 26, 2, 15, 16, 23};
+        if (!g_hud_buff_valid || g_hud_buff_lang != st->lang ||
+            (ui->now_ms - g_hud_buff_ms) >= 40u || ui->hud_redrawn) {
+            (void)soa_core_get_spellbook(st->lang, NULL, NULL, NULL, g_hud_buffs);
+            g_hud_buff_ms = ui->now_ms;
+            g_hud_buff_lang = st->lang;
+            g_hud_buff_valid = true;
+        }
+        int32_t count = 0;
+        for (int32_t i = 0; i < 10; ++i) {
+            bool shadow = i == 9 && st->shadow_active != 0;
+            if (!shadow && (i >= 9 || g_hud_buffs[i] == 0)) continue;
+            uint8_t glyph = shadow ? 48 : buff_glyphs[i];
+            uint16_t ticks = shadow ? 0 : g_hud_buffs[i];
+            int32_t bx = 8 + count * 38;
+            int32_t by = 8;
+            char tbuf[16];
+            soa_draw_box_border_rgb565(fb_rgb565, fb_stride, fb_h, bx, by, 34, 34, 0x1082u, 0xC588u);
+            (void)soa_bmp_blit_subrect(pak, "interface/spellglyphs.bmp", (glyph % 25) * 32, (glyph / 25) * 32,
+                                       32, 32, bx + 1, by + 1, fb_rgb565, fb_stride, fb_h,
+                                       bx + 1, by + 1, bx + 33, by + 33, false, 0xF81F);
+            if (ticks == 0) {
+                snprintf(tbuf, sizeof(tbuf), "*");
+            } else {
+                snprintf(tbuf, sizeof(tbuf), "%us", (unsigned)((ticks + 24u) / 25u));
+            }
+            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_MEGA_TINY, bx + 2, by + 21, tbuf, 0xFFE0u,
+                              fb_rgb565, fb_stride, fb_h, bx + 1, by + 1, bx + 33, by + 33);
+            ++count;
+        }
     }
 
     if (!ui->border_active && ui->touch_bar_visible && ui->active_panel == SOA_PANEL_NONE && !st->cnv_active &&

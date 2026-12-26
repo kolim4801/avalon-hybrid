@@ -1,4 +1,10 @@
 #include "audio_stream.h"
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define SOA_HOT_O3 __attribute__((optimize("O3")))
+#else
+#define SOA_HOT_O3
+#endif
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -88,7 +94,18 @@ static inline int32_t soa_trunc_shr15(int64_t v)
     return (int32_t)(v < 0 ? -(int64_t)((-(uint64_t)v) >> 15) : (int64_t)((uint64_t)v >> 15));
 }
 
-static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
+static inline int16_t soa_soft_clip(int32_t s) {
+    if (s > 28672) {
+        int32_t ex = s - 28672;
+        s = 28672 + (int32_t)(((int64_t)ex * 4095LL) / ((int64_t)ex + 4096LL));
+    } else if (s < -28672) {
+        int32_t ex = -28672 - s;
+        s = -28672 - (int32_t)(((int64_t)ex * 4096LL) / ((int64_t)ex + 4096LL));
+    }
+    return (int16_t)s;
+}
+
+static SOA_HOT_O3 uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
                                     int16_t *out_stereo, uint32_t max_frames);
 
 /* round(256 * sin(i * pi / 512)) */
@@ -212,9 +229,12 @@ static uint32_t audio_random(SoaAudioStream *st) {
 static int16_t g_comb[7330], g_ap[2][460];
 static int32_t g_damp[4], g_sfx_send[SOA_AUDIO_PERIOD_FRAMES];
 static uint16_t g_pos[6];
+static int32_t g_slew_music_q15 = 32768, g_slew_sfx_q15 = 32768, g_slew_reverb_wet = 0;
+static bool g_slew_primed = false;
 static void reverb_clear(void) {
     memset(g_comb, 0, sizeof(g_comb)); memset(g_ap, 0, sizeof(g_ap));
     memset(g_damp, 0, sizeof(g_damp)); memset(g_pos, 0, sizeof(g_pos));
+    g_slew_reverb_wet = 0;
 }
 void soa_audio_set_reverb(SoaAudioStream *st, uint8_t mode, uint8_t preset) {
     if (!st) return;
@@ -237,7 +257,7 @@ uint8_t soa_audio_preset_for_map(const char *name) {
 static int16_t reverb_clip(int32_t x) {
     return (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
 }
-static void reverb_mix(SoaAudioStream *st, uint32_t n, uint8_t mode, uint8_t preset) {
+static SOA_HOT_O3 void reverb_mix(SoaAudioStream *st, uint32_t n, uint8_t mode, uint8_t preset) {
     static const uint16_t len[] = {1559, 1747, 1913, 2111, 347, 113};
     static const int16_t fb[] = {0, 14746, 22282, 26214, 27525};
     static const int16_t damp[] = {0, 18022, 13107, 9830, 6554};
@@ -249,14 +269,30 @@ static void reverb_mix(SoaAudioStream *st, uint32_t n, uint8_t mode, uint8_t pre
     }
     int32_t feedback = fb[preset] + (mode == 2 ? 1000 : 0);
     int32_t mix = wet[preset] + (mode == 2 ? 2000 : 0);
+    const int32_t inv_damp = 32768 - damp[preset];
+    if (tail == 0u) {
+        bool has_send = false;
+        for (uint32_t j = 0; j < n; ++j) {
+            if (g_sfx_send[j] != 0) { has_send = true; break; }
+        }
+        if (!has_send) return;
+    }
     for (uint32_t j = 0; j < n; ++j) {
+        if (st->headless) g_slew_reverb_wet = mix;
+        else if (g_slew_reverb_wet < mix) {
+            g_slew_reverb_wet += 2;
+            if (g_slew_reverb_wet > mix) g_slew_reverb_wet = mix;
+        } else if (g_slew_reverb_wet > mix) {
+            g_slew_reverb_wet -= 2;
+            if (g_slew_reverb_wet < mix) g_slew_reverb_wet = mix;
+        }
         if (g_sfx_send[j]) tail = preset >= SOA_REVERB_CAVERN ? 96000u : 48000u;
         if (!tail) continue;
         --tail;
         int32_t lr[2] = {0, 0}; unsigned off = 0;
         for (unsigned k = 0; k < 4; ++k) {
             int32_t v = g_comb[off + g_pos[k]];
-            g_damp[k] += ((v - g_damp[k]) * (32768 - damp[preset])) >> 15;
+            g_damp[k] += ((v - g_damp[k]) * inv_damp) >> 15;
             g_comb[off + g_pos[k]] = reverb_clip((g_sfx_send[j] >> 2) + ((g_damp[k] * feedback) >> 15));
             if (++g_pos[k] == len[k]) g_pos[k] = 0;
             off += len[k];
@@ -271,7 +307,7 @@ static void reverb_mix(SoaAudioStream *st, uint32_t n, uint8_t mode, uint8_t pre
             }
             if (++g_pos[k] == len[k]) g_pos[k] = 0;
         }
-        for (unsigned c = 0; c < 2; ++c) st->scratch_mix[j * 2u + c] += (lr[c] * mix) >> 15;
+        for (unsigned c = 0; c < 2; ++c) st->scratch_mix[j * 2u + c] += (lr[c] * g_slew_reverb_wet) >> 15;
         if (!tail) reverb_clear();
     }
     atomic_store(&st->reverb_tail_frames, tail);
@@ -321,7 +357,7 @@ static void *soa_alsa_thread_fn(void *arg) {
     unsigned zero_pumps = 0u;
     while (!atomic_load_explicit(&st->thread_stop, memory_order_acquire) &&
            !atomic_load_explicit(&st->alsa_failed, memory_order_acquire)) {
-        int wrc = soa_alsa_dma_wait(dma, 15);
+        int wrc = soa_alsa_dma_wait(dma, 8);
         if (wrc < 0) {
             fprintf(stderr, "[avalon] audio alsa-mmap-hw wait failed (%d); stopping worker\n", wrc);
             atomic_store_explicit(&st->alsa_failed, true, memory_order_release);
@@ -394,6 +430,8 @@ bool soa_audio_stream_init(SoaAudioStream *st, SoaAudioDma *dma, bool headless) 
     atomic_init(&st->reverb_preset, SOA_REVERB_COURTYARD);
     atomic_init(&st->reverb_tail_frames, 0);
     atomic_init(&st->reverb_reset, false);
+    g_slew_music_q15 = g_slew_sfx_q15 = 32768;
+    g_slew_primed = false;
     reverb_clear();
     st->dma = dma;
     st->headless = headless;
@@ -524,6 +562,16 @@ static bool prepare_play_cmd(SoaAudioStream *st, const SoaPakMapping *pak, uint3
 }
 
 static void apply_play_cmd_unlocked(SoaAudioStream *st, const SoaAudioPlayCmd *cmd) {
+    if (cmd->asset_id == SOA_INVALID_ASSET_ID && cmd->loop && cmd->is_music) {
+        for (uint32_t i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
+            SoaAudioVoice *v = &st->voices[i];
+            if (v->active && v->loop && v->pak == cmd->pak && v->is_music) {
+                v->fading_out = true;
+                v->fade_step = -2;
+            }
+        }
+        return;
+    }
     SoaAudioVoice *slot = NULL;
     bool had_prev_loop = false;
     if (cmd->loop) {
@@ -594,6 +642,7 @@ static void apply_play_cmd_unlocked(SoaAudioStream *st, const SoaAudioPlayCmd *c
             }
         }
     }
+    bool stolen = slot->active;
     memset(slot, 0, sizeof(*slot));
     slot->pak = cmd->pak;
     slot->active = true;
@@ -613,8 +662,8 @@ static void apply_play_cmd_unlocked(SoaAudioStream *st, const SoaAudioPlayCmd *c
     }
     slot->sample_rate = cmd->sample_rate;
     if (cmd->loop) {
-        slot->fade_q16 = had_prev_loop ? 0u : 65536u;
-        slot->fade_step = had_prev_loop ? 2 : 0;
+        slot->fade_q16 = (had_prev_loop || !st->headless) ? 0u : 65536u;
+        slot->fade_step = had_prev_loop ? 2 : (!st->headless ? 85 : 0);
     } else {
         uint32_t dst_rate = atomic_load_explicit(&st->sample_rate, memory_order_acquire);
         if (dst_rate == 0) dst_rate = 44100u;
@@ -623,7 +672,7 @@ static void apply_play_cmd_unlocked(SoaAudioStream *st, const SoaAudioPlayCmd *c
         if (step > UINT64_C(65536) * 256u) step = UINT64_C(65536) * 256u;
         if (step == 0) step = 1;
         uint64_t total_out = ((uint64_t)cmd->total_frames * 65536u) / (step ? step : 65536u);
-        if (total_out > 256u) {
+        if (stolen || total_out > 256u) {
             slot->fade_q16 = 1024u;
             slot->fade_step = 1024;
         } else {
@@ -675,7 +724,17 @@ void soa_audio_submit_cmds(SoaAudioStream *st, const SoaPakMapping *pak, const S
     }
 }
 
-static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
+void soa_audio_stop_music(SoaAudioStream *st, const SoaPakMapping *pak) {
+    if (!st || !st->initialized || !pak) return;
+    const SoaAudioPlayCmd cmd = { .pak = pak, .asset_id = SOA_INVALID_ASSET_ID, .loop = true, .is_music = true };
+    if (st->headless) { apply_play_cmd_unlocked(st, &cmd); return; }
+    uint64_t write = atomic_load_explicit(&st->cmd_write, memory_order_relaxed);
+    if (write - atomic_load_explicit(&st->cmd_read, memory_order_acquire) >= SOA_AUDIO_CMD_RING_CAP) return;
+    st->cmd_ring[write % SOA_AUDIO_CMD_RING_CAP] = cmd;
+    atomic_store_explicit(&st->cmd_write, write + 1u, memory_order_release);
+}
+
+static SOA_HOT_O3 uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
                                     int16_t *out_stereo, uint32_t max_frames) {
     drain_play_cmds_unlocked(st, pak);
     if (atomic_exchange_explicit(&st->reverb_reset, false, memory_order_acq_rel)) {
@@ -698,6 +757,24 @@ static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak
         memset(st->scratch_mix, 0, sizeof(int32_t) * chunk_sz * 2);
         memset(g_sfx_send, 0, sizeof(int32_t) * chunk_sz);
         uint8_t mode = atomic_load(&st->reverb_mode), preset = atomic_load(&st->reverb_preset);
+        int32_t music_target = (int32_t)atomic_load_explicit(&st->music_vol, memory_order_relaxed) * 32768 / 100;
+        int32_t sfx_target = (int32_t)atomic_load_explicit(&st->sfx_vol, memory_order_relaxed) * 32768 / 100;
+        if (music_target > 32768) music_target = 32768;
+        if (sfx_target > 32768) sfx_target = 32768;
+        if (st->headless || !g_slew_primed) {
+            g_slew_music_q15 = music_target;
+            g_slew_sfx_q15 = sfx_target;
+            g_slew_primed = true;
+        } else {
+            int32_t delta = music_target - g_slew_music_q15;
+            if (delta > 4096) delta = 4096;
+            else if (delta < -4096) delta = -4096;
+            g_slew_music_q15 += delta;
+            delta = sfx_target - g_slew_sfx_q15;
+            if (delta > 4096) delta = 4096;
+            else if (delta < -4096) delta = -4096;
+            g_slew_sfx_q15 += delta;
+        }
         for (uint32_t i = 0; i < SOA_AUDIO_MAX_VOICES; ++i) {
             SoaAudioVoice *v = &st->voices[i];
             if (!v->active) continue;
@@ -707,12 +784,10 @@ static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak
             if (!raw) { v->active = false; continue; }
             int32_t gain_l = (int32_t)v->volume * (128 - v->pan) / 128;
             int32_t gain_r = (int32_t)v->volume * (128 + v->pan) / 128;
-            uint32_t bus_vol = v->is_music ? atomic_load_explicit(&st->music_vol, memory_order_relaxed)
-                                       : atomic_load_explicit(&st->sfx_vol, memory_order_relaxed);
-            if (bus_vol > 100u) bus_vol = 100u;
+            int32_t bus_gain_q15 = v->is_music ? g_slew_music_q15 : g_slew_sfx_q15;
             if (sample_rate == 0) continue;
-            int32_t base_l_q15 = (int32_t)(((int64_t)gain_l * (int64_t)bus_vol * 32768LL + 12750LL) / (255LL * 100LL));
-            int32_t base_r_q15 = (int32_t)(((int64_t)gain_r * (int64_t)bus_vol * 32768LL + 12750LL) / (255LL * 100LL));
+            int32_t base_l_q15 = (int32_t)(((int64_t)gain_l * bus_gain_q15 + 127LL) / 255LL);
+            int32_t base_r_q15 = (int32_t)(((int64_t)gain_r * bus_gain_q15 + 127LL) / 255LL);
             uint64_t step = (uint64_t)v->pitch_q16 * v->sample_rate / sample_rate;
             if (step > UINT64_C(65536) * 256u) step = UINT64_C(65536) * 256u;
             if (step == 0) step = 1;
@@ -735,6 +810,29 @@ static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak
                     rem_q16 = rem_q16 > v->frac_q16 ? rem_q16 - v->frac_q16 : 0u;
                 }
                 if (rem_q16 < step * (tail_frames - 1u)) tail_frames = (uint32_t)(rem_q16 / step);
+            }
+            const bool send_reverb = !v->is_music && mode && preset;
+            if (!pitched && !v->fading_out && v->fade_step == 0 &&
+                v->fade_q16 == 65536u && tail_frames >= chunk_sz + 64u) {
+                const int32_t eff_l = base_l_q15;
+                const int32_t eff_r = base_r_q15;
+                uint32_t pos = 0;
+                for (; pos < chunk_sz; ++pos) {
+                    int16_t sample_l, sample_r;
+                    if (!next_sample_stereo(st, v, raw, asset_sz, &sample_l, &sample_r)) break;
+                    int32_t ml = soa_trunc_shr15((int64_t)sample_l * eff_l);
+                    int32_t mr = soa_trunc_shr15((int64_t)sample_r * eff_r);
+                    st->scratch_mix[pos * 2u] += ml;
+                    st->scratch_mix[pos * 2u + 1u] += mr;
+                    if (send_reverb) g_sfx_send[pos] += (ml + mr) >> 1;
+                    if (!v->loop && v->frame_cursor >= v->total_frames) {
+                        v->active = false;
+                        ++pos;
+                        break;
+                    }
+                }
+                if (pos < chunk_sz && !v->loop && v->frame_cursor >= v->total_frames) v->active = false;
+                continue;
             }
             for (uint32_t pos = 0; pos < chunk_sz && v->active; ++pos) {
                 if (v->fading_out && v->fade_q16 == 0u) {
@@ -768,7 +866,7 @@ static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak
                 int32_t ml = soa_trunc_shr15((int64_t)l * eff_l), mr = soa_trunc_shr15((int64_t)r * eff_r);
                 st->scratch_mix[pos * 2u] += ml;
                 st->scratch_mix[pos * 2u + 1u] += mr;
-                if (!v->is_music && mode && preset) g_sfx_send[pos] += (ml + mr) >> 1;
+                if (send_reverb) g_sfx_send[pos] += (ml + mr) >> 1;
                 if (v->fade_step != 0) {
                     int64_t fade = (int64_t)v->fade_q16 + v->fade_step;
                     if (fade <= 0) {
@@ -801,9 +899,7 @@ static uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak
         }
         reverb_mix(st, chunk_sz, mode, preset);
         for (uint32_t j = 0; j < chunk_sz * 2; ++j) {
-            int32_t s = st->scratch_mix[j];
-            if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
-            out_stereo[(size_t)total_mixed * 2u + j] = (int16_t)s;
+            out_stereo[(size_t)total_mixed * 2u + j] = soa_soft_clip(st->scratch_mix[j]);
         }
         total_mixed += chunk_sz;
     }

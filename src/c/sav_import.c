@@ -130,7 +130,7 @@ static void add_list(char *value, const SoaPakMapping *pak, int kind, uint16_t *
     for (char *part = strtok_r(value, ",;|\t", &save); part; part = strtok_r(NULL, ",;|\t", &save)) {
         uint32_t id;
         part = trim(part);
-        if (*count < cap && resolve(pak, part, kind, &id)) ids[(*count)++] = (uint16_t)id;
+        if (*count < cap && resolve(pak, part, kind, &id) && id <= UINT16_MAX) ids[(*count)++] = (uint16_t)id;
     }
 }
 
@@ -198,10 +198,10 @@ bool soa_import_parse_win32_sav(const char *sav_path, const SoaPakMapping *pak, 
         } else if ((sec == SEC_GLOBAL || sec == SEC_HERO) && (!strcasecmp(key,"Y") || !strcasecmp(key,"PosY") || !strcasecmp(key,"PlayerY"))) {
             recognized = true; have_y = number(val, 0, 65535, &n); if (have_y) result.player_y = (int32_t)n;
         } else if ((sec == SEC_GLOBAL || sec == SEC_HERO) && (!strcasecmp(key,"Training") || !strcasecmp(key,"Class") || !strcasecmp(key,"HeroClass"))) {
-            recognized = true; if (number(val, 0, UINT8_MAX, &n)) result.hero_class = (uint8_t)n;
-            else if (!strcasecmp(val,"warrior")) result.hero_class = 0;
-            else if (!strcasecmp(val,"rogue")) result.hero_class = 1;
-            else if (!strcasecmp(val,"mage")) result.hero_class = 2;
+            recognized = true; if (number(val, 0, 2, &n)) result.hero_class = (uint8_t)n;
+            else if (!strcasecmp(val,"warrior") || !strcasecmp(val,"fighter") || !strcasecmp(val,"krieger")) result.hero_class = 0;
+            else if (!strcasecmp(val,"rogue") || !strcasecmp(val,"scout") || !strcasecmp(val,"kundschafter")) result.hero_class = 1;
+            else if (!strcasecmp(val,"mage") || !strcasecmp(val,"battlemage") || !strcasecmp(val,"kampfmagier")) result.hero_class = 2;
         } else if ((sec == SEC_GLOBAL || sec == SEC_HERO || sec == SEC_TITLES) && (!strcasecmp(key,"Titles") || !strcasecmp(key,"Title") || !strcasecmp(key,"AddTitle"))) {
             recognized = true; add_list(val, pak, 1, result.title_ids, &result.title_count, 128);
         } else if (((sec == SEC_GLOBAL || sec == SEC_HERO || sec == SEC_INVENTORY) && (!strcasecmp(key,"Inventory") || !strcasecmp(key,"Inventory.ListOfItems") || !strcasecmp(key,"Items"))) ||
@@ -214,7 +214,7 @@ bool soa_import_parse_win32_sav(const char *sav_path, const SoaPakMapping *pak, 
             }
             for (size_t i = 0; (sec == SEC_GLOBAL || sec == SEC_HERO || sec == SEC_EQUIP) && !matched && i < 17; ++i) if (!strcasecmp(key, slots[i])) {
                 uint32_t id; recognized = matched = true;
-                if (resolve(pak, val, 2, &id)) { result.equip_ids[i] = (uint16_t)id; if (result.equip_count < i + 1) result.equip_count = (uint32_t)i + 1; }
+                if (resolve(pak, val, 2, &id) && id <= UINT16_MAX) { result.equip_ids[i] = (uint16_t)id; if (result.equip_count < i + 1) result.equip_count = (uint32_t)i + 1; }
                 break;
             }
             if (!matched && (sec == SEC_GLOBAL || sec == SEC_HERO)) {

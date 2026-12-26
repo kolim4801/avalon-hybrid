@@ -1,6 +1,7 @@
 with System;
 with SoA.Types; use SoA.Types;
 with SoA.ABI;   use SoA.ABI;
+with SoA.Items;
 
 package SoA.Cnv_VM is
    pragma Preelaborate;
@@ -11,6 +12,15 @@ package SoA.Cnv_VM is
    type Title_Bitset is array (0 .. 511) of U8;
    type Extra_Title_Array is array (0 .. 15) of U32;
    type Action_Queue is array (0 .. 31) of Cnv_Instr;
+   type Cnv_Stats is array (0 .. 18) of I32;
+   type Cnv_Inventory is array (0 .. SoA.Items.Max_Backpack_Items - 1) of U16;
+   type Cnv_Equipment is array (Equip_Slot) of U16;
+   type Condition_State is record
+      Backpack : Cnv_Inventory := (others => Invalid_Idx_U16);
+      Worn     : Cnv_Equipment := (others => Invalid_Idx_U16);
+      Stats    : Cnv_Stats := (others => 0);
+      In_Party : Boolean := False;
+   end record;
 
    type Cnv_VM_State is record
       Active             : Boolean := False;
@@ -73,7 +83,8 @@ package SoA.Cnv_VM is
       Choice_Idx   : U8;
       Chapter_Id   : U16;
       Has_Title_Id : U32;
-      Ok           : out Boolean);
+      Ok           : out Boolean;
+      Conditions   : Condition_State := (others => <>));
 
    procedure Open_Conversation_With_Titles
      (Base         : System.Address;
@@ -84,7 +95,8 @@ package SoA.Cnv_VM is
       Chapter_Id   : U16;
       Has_Title_Id : U32;
       Owned_Titles : Title_Bitset;
-      Ok           : out Boolean);
+      Ok           : out Boolean;
+      Conditions   : Condition_State := (others => <>));
 
    procedure Open_Conversation_By_Id_With_Titles
      (Base         : System.Address;
@@ -95,7 +107,8 @@ package SoA.Cnv_VM is
       Chapter_Id   : U16;
       Has_Title_Id : U32;
       Owned_Titles : Title_Bitset;
-      Ok           : out Boolean);
+      Ok           : out Boolean;
+      Conditions   : Condition_State := (others => <>));
 
    procedure Select_Choice_With_Titles
      (Base         : System.Address;
@@ -106,7 +119,8 @@ package SoA.Cnv_VM is
       Chapter_Id   : U16;
       Has_Title_Id : U32;
       Owned_Titles : Title_Bitset;
-      Ok           : out Boolean);
+      Ok           : out Boolean;
+      Conditions   : Condition_State := (others => <>));
 
    procedure Render_Node_Text
      (Base        : System.Address;

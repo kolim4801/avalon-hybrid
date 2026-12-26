@@ -766,9 +766,9 @@ static void soa_touch_sync(SoaSdlPlatform *p, uint32_t now, uint32_t *edges) {
 
 static void soa_radial(int16_t x, int16_t y, bool quadratic, float *dx, float *dy) {
     float length = hypotf((float)x, (float)y);
-    if (length <= 8000.0f) { *dx = 0.0f; *dy = 0.0f; return; }
-    float strength = fminf(1.0f, (length - 8000.0f) / (32767.0f - 8000.0f));
-    if (quadratic) strength = 0.25f * strength + 0.75f * strength * strength;
+    if (length <= 6400.0f) { *dx = 0.0f; *dy = 0.0f; return; }
+    float strength = fminf(1.0f, (length - 6400.0f) / (32767.0f - 6400.0f));
+    if (quadratic) strength = 0.20f * strength + 0.80f * strength * strength;
     *dx = (float)x / length * strength;
     *dy = (float)y / length * strength;
 }
@@ -806,10 +806,10 @@ static void soa_update_nav_dirs(SoaSdlPlatform *p, uint32_t now) {
     if (new_dirs != 0u) {
         p->ui_nav_edges |= new_dirs;
         p->pad_cursor_active = false;
-        p->nav_repeat_next_ms = now + 300u;
+        p->nav_repeat_next_ms = now + 240u;
     } else if (dirs != 0u && SDL_TICKS_PASSED(now, p->nav_repeat_next_ms)) {
         p->ui_nav_edges |= dirs;
-        p->nav_repeat_next_ms = now + 110u;
+        p->nav_repeat_next_ms = now + 85u;
     }
 }
 
@@ -924,7 +924,7 @@ static bool soa_display_key(SoaSdlPlatform *p, SDL_Keycode k) {
     }
     if (k == SDLK_F8 || (k == SDLK_F9 && p->shift_held)) { p->perf_toggle_edge = true; p->needs_redraw = true; return true; }
     if (k == SDLK_F10) { p->display_panel_edge = true; p->needs_redraw = true; return true; }
-    if (k == SDLK_n) { p->minimap_toggle_edge = true; p->needs_redraw = true; return true; }
+    if (k == SDLK_n && !p->text_input_wanted) { p->minimap_toggle_edge = true; p->needs_redraw = true; return true; }
     return false;
 }
 
@@ -1154,6 +1154,13 @@ static void soa_handle_sdl_event(SoaSdlPlatform *p, const SDL_Event *ev,
     } else if (ev->type == SDL_MOUSEWHEEL) {
         if (ev->wheel.which == SDL_TOUCH_MOUSEID) return;
         soa_input_source(p, SOA_INPUT_SRC_MOUSE);
+        int dy = ev->wheel.y;
+        if (ev->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) dy = -dy;
+        int wheel = (int)p->wheel_delta + dy;
+        if (wheel < -16) wheel = -16;
+        if (wheel > 16) wheel = 16;
+        p->wheel_delta = (int8_t)wheel;
+        p->needs_redraw = true;
     } else if (ev->type == SDL_TEXTINPUT) {
         if (!p->text_input_wanted && (*pressed_edge_mask & SOA_IN_MOUSE_L) == 0u) return;
         const char *text = ev->text.text;
@@ -1313,6 +1320,7 @@ bool soa_sdl_poll_wait(SoaSdlPlatform *p, int timeout_ms, SoaInputState *out_in,
     p->quick_heal_pad_edge = false;
     p->lb_suppressed_by_qh = false;
     p->ui_nav_edges = 0u;
+    p->wheel_delta = 0;
     p->typed_count = 0;
     p->minimap_toggle_edge = p->display_panel_edge = false;
     p->perf_toggle_edge = false;

@@ -119,6 +119,7 @@ typedef struct SoaSharedContext {
     const uint8_t *pak_base;
     uint64_t pak_size;
 
+    /* Static and level bases require 4-byte alignment, save requires 8. */
     uint8_t *static_arena;
     uint64_t static_cap;
 

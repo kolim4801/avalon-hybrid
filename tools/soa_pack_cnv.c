@@ -272,7 +272,7 @@ static uint16_t cnv_death_screen(const char *arg) {
     return 0;
 }
 
-static bool compile_stat_cond(SoaPackCtx *ctx, char *arg) {
+static bool compile_stat_cond(SoaPackCtx *ctx, int is_one, char *arg) {
     char *op = strpbrk(arg, "<>=");
     if (!op) return false;
     char symbol = *op;
@@ -288,7 +288,7 @@ static bool compile_stat_cond(SoaPackCtx *ctx, char *arg) {
     int stat = stat_index(cnv_trim(arg));
     long threshold;
     if (stat < 0 || !cnv_number(op, -2048, 2047, &threshold)) return false;
-    return emit_i(ctx, CNV_OP_RSP_COND_STAT, (uint8_t)stat,
+    return emit_i(ctx, CNV_OP_RSP_COND_STAT, (uint8_t)(stat | (is_one ? 0x80 : 0)),
                   ((uint32_t)cmp << 12) | ((uint32_t)threshold & 0xFFFu));
 }
 
@@ -325,10 +325,11 @@ static bool compile_cond_fn(SoaPackCtx *ctx, int is_one, char *fn_name, char *ar
                     !emit_i24(ctx, op, resolve_or_add_title(ctx, tok))) return false;
             }
         } else if (strcasecmp(fn_name, "pty") == 0) {
-            if (!emit_i(ctx, CNV_OP_RSP_COND_STAT, 0xFF, 0)) return false;
+            if ((neg && !emit_i(ctx, CNV_OP_RSP_COND_NEG, 0, 0)) ||
+                !emit_i(ctx, CNV_OP_RSP_COND_STAT, (uint8_t)(is_one ? 0xFEu : 0xFFu), 0)) return false;
         } else if (strcasecmp(fn_name, "stt") == 0 || strcasecmp(fn_name, "att") == 0) {
             if ((neg && !emit_i(ctx, CNV_OP_RSP_COND_NEG, 0, 0)) ||
-                !compile_stat_cond(ctx, tok)) return false;
+                !compile_stat_cond(ctx, is_one, tok)) return false;
         }
         first = false;
         tok = next;

@@ -99,6 +99,7 @@ void soa_audio_set_reverb(SoaAudioStream *st, uint8_t mode, uint8_t preset);
 uint8_t soa_audio_preset_for_map(const char *map_name);
 bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t asset_id, uint8_t volume, int8_t pan, bool loop);
 void soa_audio_submit_cmds(SoaAudioStream *st, const SoaPakMapping *pak, const SoaAudioCmd *cmds, uint32_t cmd_count);
+void soa_audio_stop_music(SoaAudioStream *st, const SoaPakMapping *pak);
 /* Manual consumer for streams without a running audio backend. */
 uint32_t soa_audio_mix_frames(SoaAudioStream *st, const SoaPakMapping *pak, int16_t *out_stereo, uint32_t max_frames);
 bool soa_audio_tick(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t frames);

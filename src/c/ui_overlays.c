@@ -65,8 +65,26 @@ static void draw_spell_glyph(const SoaPakMapping *pak, unsigned glyph_idx, int32
                              bool dim, uint16_t *fb, int32_t fb_w, int32_t fb_h,
                              int32_t clip_x1, int32_t clip_y1) {
     if (!pak || !fb || glyph_idx >= 50) return;
-    uint32_t aid = soa_pak_find_asset_by_name(pak, "interface/spellglyphs.bmp"), size = 0;
-    const uint8_t *data = aid == SOA_INVALID_ASSET_ID ? NULL : soa_pak_asset_ptr(pak, aid, &size);
+    static struct {
+        const uint8_t *base;
+        size_t size;
+        uint32_t mapping_gen;
+        const uint8_t *data;
+        uint32_t data_size;
+        bool valid;
+    } cache;
+    if (!cache.valid || cache.base != pak->base || cache.size != pak->size ||
+        cache.mapping_gen != pak->mapping_gen) {
+        uint32_t aid = soa_pak_find_asset_by_name(pak, "interface/spellglyphs.bmp");
+        cache.base = pak->base;
+        cache.size = pak->size;
+        cache.mapping_gen = pak->mapping_gen;
+        cache.data_size = 0;
+        cache.data = aid == SOA_INVALID_ASSET_ID ? NULL : soa_pak_asset_ptr(pak, aid, &cache.data_size);
+        cache.valid = true;
+    }
+    const uint8_t *data = cache.data;
+    uint32_t size = cache.data_size;
     if (!data || size < sizeof(SoaBmpHeader)) return;
     const SoaBmpHeader *h = (const SoaBmpHeader *)data;
     if (h->magic != SOA_BMP_MAGIC || h->width != 800 || h->height != 64 ||
@@ -446,7 +464,7 @@ void soa_ui_render_panel_overlay(
                 if (zone == 1 && focus % 12 >= bp[i].slot_or_x && focus % 12 < bp[i].slot_or_x + w / 18 && focus / 12 >= bp[i].grid_y && focus / 12 < bp[i].grid_y + h / 18) { selected = &bp[i]; price = soa_core_get_backpack_sell_price((uint8_t)i); }
             }
             if (zone == 1 && focus < 168) focus_outline(fb_rgb565, fb_w, fb_h, pan_x + 320 + focus % 12 * 18, 70 + focus / 12 * 18, 18, 18);
-            static const char *const services[] = {"[1] Heal (10)", "[2] Mana (10)", "[3] Rune (25)", "[4] Equip (20)"};
+            const char *const services[] = {de ? "[1] Heilen (10)" : "[1] Heal (10)", "[2] Mana (10)", "[3] Rune (25)", de ? "[4] Ausrüst. (20)" : "[4] Equip (20)"};
             for (int i = 0; i < 4; ++i) {
                 int x = pan_x + 30 + i * 150;
                 soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, x, 350, 150, 32, 0x5288, 0x2104);
@@ -459,90 +477,57 @@ void soa_ui_render_panel_overlay(
                 const char *name = id ? soa_pak_string_ptr(pak, id, de ? SOA_LANG_DE : SOA_LANG_EN, &len) : NULL;
                 char namebuf[36]; copy_item_name(namebuf, sizeof(namebuf), name, len);
                 soa_ui_draw_bmp_bilingual(pak, st->lang, zone == 0 ? "merbuyitem.bmp" : "mersellitem.bmp", pan_x + (zone == 0 ? 30 : 320), 325, fb_rgb565, fb_w, fb_h, vp_w, vp_h);
-                snprintf(line, sizeof(line), "%s: %u", zone == 0 ? "Buy" : "Sell", (unsigned)price);
+                snprintf(line, sizeof(line), "%s: %u", zone == 0 ? (de ? "Kauf" : "Buy") : (de ? "Verkauf" : "Sell"), (unsigned)price);
                 soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + (zone == 0 ? 120 : 410), 328, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
                 snprintf(line, sizeof(line), "%s - %u", namebuf, (unsigned)price);
                 soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 30, 392, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
             }
-            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 30, 410, "[LB/RB] Zone  [A] Buy/Sell  [B] Close", 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 30, 410, de ? "[LB/RB] Bereich  [A] Kaufen/Verkaufen  [B] Schließen" : "[LB/RB] Zone  [A] Buy/Sell  [B] Close", 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
             break;
         }
 
         case SOA_PANEL_JOURNAL:
         {
-            const bool merchant = ui->active_panel == SOA_PANEL_MERCHANT;
-            const char *asset = merchant ? "merchant.bmp" : "logscreen.bmp";
-            if (!soa_ui_draw_bmp_bilingual(pak, st->lang, asset, pan_x + 0, 0,
+            if (!soa_ui_draw_bmp_bilingual(pak, st->lang, "logscreen.bmp", pan_x + 0, 0,
                                            fb_rgb565, fb_w, fb_h, vp_w, vp_h)) {
                 soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, pan_x + 64, 44, 672, 460,
                                             0xDEB5, 0x5288);
             }
             soa_bmp_font_draw(pak, st->lang, SOA_BFNT_GOLD, pan_x + 100, 66,
-                              merchant ? (de ? "Händler" : "Merchant")
-                                       : (de ? "Tagebuch" : "Quest Journal"),
+                              de ? "Tagebuch" : "Quest Journal",
                               0xFFFF, fb_rgb565, fb_w, fb_h, pan_x + 64, 44, vp_w, vp_h);
             char buf[8193] = {0};
-            if (merchant) {
-                snprintf(line, sizeof(line), de ? "%u Kronen" : "%u Crowns", (unsigned)st->crowns);
-                soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 400, 72, line, 0x5288,
-                                  fb_rgb565, fb_w, fb_h, pan_x + 100, 44, vp_w, vp_h);
-                soa_core_get_merchant_text(st->lang, buf, sizeof(buf));
-                char *part = buf;
-                for (int i = -1; i < 4 && part; ++i) {
-                    char *next = strchr(part, '\n');
-                    if (next) *next++ = '\0';
-                    int32_t y = i < 0 ? 108 : 140 + i * 30;
-                    if (i >= 0) {
-                        if ((ui->mouse_x >= pan_x + 100 && ui->mouse_x < pan_x + 620 && ui->mouse_y >= 138 + i * 30 && ui->mouse_y < 164 + i * 30) ||
-                            ((ui->input_source == 1 || ui->panel_keyboard_focus) && ui->panel_focus == i))
-                            focus_outline(fb_rgb565, fb_w, fb_h, pan_x + 100, 138 + i * 30, 520, 26);
-                        snprintf(line, sizeof(line), "[%d]", i + 1);
-                        soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 104, y, line, 0x5288,
-                                          fb_rgb565, fb_w, fb_h, pan_x + 100, y, vp_w, vp_h);
-                    }
-                    soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13,
-                                              pan_x + (i < 0 ? 104 : 145), pan_x + 620, y, y + 26,
-                                              part, 0x5288, fb_rgb565, fb_w, fb_h,
-                                              pan_x + 100, y, vp_w,
-                                              vp_h < y + 26 ? vp_h : y + 26);
-                    part = next;
-                }
-            } else {
-                soa_core_get_journal(st->lang, buf, sizeof(buf));
-                int32_t lh = soa_bmp_font_line_height(SOA_BFNT_13);
-                int32_t end = soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13,
-                    pan_x + 104, pan_x + 620, 0, INT32_MAX, buf, 0x5288,
-                    NULL, 0, 0, 0, 0, 0, 0);
-                int32_t lines = lh > 0 ? end / lh : 0;
-                int32_t clip_bottom = vp_h < 420 ? vp_h : 420;
-                if (clip_bottom > fb_h) clip_bottom = fb_h;
-                int32_t visible = lh > 0 && clip_bottom > 108 ? (clip_bottom - 108) / lh : 0;
-                int32_t max_scroll = lines > visible ? lines - visible : 0;
-                if (max_scroll > UINT16_MAX) max_scroll = UINT16_MAX;
-                ui->journal_max_scroll = (uint16_t)max_scroll;
-                ui->journal_max_lang = st->lang;
-                ui->journal_max_vp_h = vp_h;
-                ui->journal_max_valid = true;
-                if (ui->journal_scroll > ui->journal_max_scroll) ui->journal_scroll = ui->journal_max_scroll;
-                int32_t scroll = ui->journal_scroll;
-                soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13, pan_x + 104, pan_x + 620,
-                                          108 - scroll * lh, 420,
-                                          buf, 0x5288, fb_rgb565, fb_w, fb_h,
-                                          pan_x + 104, 108, vp_w, clip_bottom);
-                if (max_scroll > 0 && visible > 0) {
-                    snprintf(line, sizeof(line), "[%d/%d]", scroll == max_scroll ? (lines + visible - 1) / visible : scroll / visible + 1,
-                             (lines + visible - 1) / visible);
-                    soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 550, 438, line, 0x5288,
-                                      fb_rgb565, fb_w, fb_h, pan_x + 100, 430, vp_w, vp_h);
-                }
+            soa_core_get_journal(st->lang, buf, sizeof(buf));
+            int32_t lh = soa_bmp_font_line_height(SOA_BFNT_13);
+            int32_t end = soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13,
+                pan_x + 104, pan_x + 620, 0, INT32_MAX, buf, 0x5288,
+                NULL, 0, 0, 0, 0, 0, 0);
+            int32_t lines = lh > 0 ? end / lh : 0;
+            int32_t clip_bottom = vp_h < 420 ? vp_h : 420;
+            if (clip_bottom > fb_h) clip_bottom = fb_h;
+            int32_t visible = lh > 0 && clip_bottom > 108 ? (clip_bottom - 108) / lh : 0;
+            int32_t max_scroll = lines > visible ? lines - visible : 0;
+            if (max_scroll > UINT16_MAX) max_scroll = UINT16_MAX;
+            ui->journal_max_scroll = (uint16_t)max_scroll;
+            ui->journal_max_lang = st->lang;
+            ui->journal_max_vp_h = vp_h;
+            ui->journal_max_valid = true;
+            if (ui->journal_scroll > ui->journal_max_scroll) ui->journal_scroll = ui->journal_max_scroll;
+            int32_t scroll = ui->journal_scroll;
+            soa_bmp_font_draw_wrapped(pak, st->lang, SOA_BFNT_13, pan_x + 104, pan_x + 620,
+                                      108 - scroll * lh, 420,
+                                      buf, 0x5288, fb_rgb565, fb_w, fb_h,
+                                      pan_x + 104, 108, vp_w, clip_bottom);
+            if (max_scroll > 0 && visible > 0) {
+                snprintf(line, sizeof(line), "[%d/%d]", scroll == max_scroll ? (lines + visible - 1) / visible : scroll / visible + 1,
+                         (lines + visible - 1) / visible);
+                soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 550, 438, line, 0x5288,
+                                  fb_rgb565, fb_w, fb_h, pan_x + 100, 430, vp_w, vp_h);
             }
-            if (!merchant) {
-                ptxt(fb_rgb565, fb_w, fb_h, pan_x + 360, 434, "[Prev]", 0xFEA0u, 0x5288u);
-                ptxt(fb_rgb565, fb_w, fb_h, pan_x + 455, 434, "[Next]", 0xFEA0u, 0x5288u);
-            }
+            ptxt(fb_rgb565, fb_w, fb_h, pan_x + 360, 434, "[Prev]", 0xFEA0u, 0x5288u);
+            ptxt(fb_rgb565, fb_w, fb_h, pan_x + 455, 434, "[Next]", 0xFEA0u, 0x5288u);
             soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 104, 438,
-                              merchant ? (de ? "[Esc] Schließen" : "[Esc] Close")
-                                       : (de ? "[Esc] Zurück" : "[Esc] Back"),
+                              de ? "[Esc] Zurück" : "[Esc] Back",
                               0x5288, fb_rgb565, fb_w, fb_h, pan_x + 100, 430, vp_w, vp_h);
             break;
         }
@@ -557,6 +542,8 @@ void soa_ui_render_panel_overlay(
             soa_core_get_equip_items(eq);
             uint32_t bp_c = soa_core_get_backpack_items(bp, 120);
             uint32_t gr_c = soa_core_get_ground_items(gr, 6);
+            if (bp_c > 120u) bp_c = 120u;
+            if (gr_c > 6u) gr_c = 6u;
             const SoaItemSnap *hover_snap = NULL;
             bool hover_is_equipped = false;
             uint8_t hover_zone = 0, hover_idx = 0;
@@ -832,8 +819,18 @@ void soa_ui_render_panel_overlay(
                     ptxt_fit(fb_rgb565, fb_w, fb_h, tx + 6, tip_y + 29 + li * 14, fit_w, def_lines[li], def_ink, 0xDED4u);
                 } else {
                     int32_t tx = pan_x + 240;
-                    soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, tx, 436, 220, 24, 0xDED4u, 0x2923u);
-                    ptxt_fit(fb_rgb565, fb_w, fb_h, tx + 6, 440, 208, nbuf, ink, 0xDED4u);
+                    int32_t tip_w = (pan_x + 592 < vp_w ? pan_x + 592 : vp_w) - tx;
+                    if (tip_w > 220) tip_w = 220;
+                    if (tip_w < 64) tip_w = 64;
+                    if (tx + tip_w > vp_w) tx = vp_w - tip_w;
+                    if (tx < 0) tx = 0;
+                    int32_t fit_w = tip_w > 12 ? tip_w - 12 : 0;
+                    int32_t tip_y = vp_h - 44;
+                    if (tip_y < 0) tip_y = 0;
+                    if (tip_y + 24 > vp_h) tip_y = vp_h - 24;
+                    if (tip_y < 0) tip_y = 0;
+                    soa_draw_box_border_rgb565(fb_rgb565, fb_w, fb_h, tx, tip_y, tip_w, 24, 0xDED4u, 0x2923u);
+                    ptxt_fit(fb_rgb565, fb_w, fb_h, tx + 6, tip_y + 4, fit_w, nbuf, ink, 0xDED4u);
                 }
             }
             if (st->ruleset != 0) {
@@ -975,7 +972,10 @@ void soa_ui_render_panel_overlay(
                 snprintf(line, sizeof(line), de ? "Mana %u  Abklingzeit %.1fs  Aktiv %.1fs" : "Mana %u  Cooldown %.1fs  Buff %.1fs", (unsigned)s->mana_cost, s->cooldown_ticks / 25.0, s->buff_rem_ticks / 25.0);
                 soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 48, 410, line, 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
             }
-            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 48, 434, "[Enter/A] Select/Learn  [1-4/X] Bind  [Esc/B] Close", 0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
+            soa_bmp_font_draw(pak, st->lang, SOA_BFNT_13, pan_x + 48, 434,
+                              de ? "[Enter/A] Wählen/Lernen  [1-4/X] Belegen  [Esc/B] Schließen"
+                                 : "[Enter/A] Select/Learn  [1-4/X] Bind  [Esc/B] Close",
+                              0xFFFF, fb_rgb565, fb_w, fb_h, 0, 0, vp_w, vp_h);
             break;
         }
 
@@ -1117,21 +1117,23 @@ void soa_ui_render_panel_overlay(
                 (unsigned)st->trophies, (unsigned)st->runes_total,
                 (unsigned)st->oathword_id, (unsigned)st->oath_sockets);
             ptxt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0x2923u, 0xDED4u);
-            static const char *const rows_en[5] = {
+            static const char *const rows_en[6] = {
                 "[1] Upgrade 3 Runes",
                 "[2] Punch Socket in Rare",
-                "[3] Forge Blood Crafted Gear",
-                "[4] Forge Mystic Crafted Gear",
-                "[5] Forge/Cycle Oathword (Shadow Cloak / Flame Thorns)"
+                "[3] Reroll Magic Item",
+                "[4] Forge Blood Crafted Gear",
+                "[5] Forge Mystic Crafted Gear",
+                "[6] Forge/Cycle Oathword (Shadow Cloak / Flame Thorns)"
             };
-            static const char *const rows_de[5] = {
+            static const char *const rows_de[6] = {
                 "[1] 3 Runen aufwerten",
                 "[2] Sockel in Rarität stanzen",
-                "[3] Blut-Rüstung schmieden",
-                "[4] Mystik-Rüstung schmieden",
-                "[5] Eidwort schmieden (Schattenmantel / Flammendornen)"
+                "[3] Magischen Gegenstand neu würfeln",
+                "[4] Blut-Rüstung schmieden",
+                "[5] Mystik-Rüstung schmieden",
+                "[6] Eidwort schmieden (Schattenmantel / Flammendornen)"
             };
-            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 5);
+            draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 6);
             SoaItemSnap bp[4];
             uint32_t bpc = soa_core_get_backpack_items(bp, 4);
             if (bpc > 0u) {
@@ -1151,12 +1153,12 @@ void soa_ui_render_panel_overlay(
                 (unsigned)st->vault_used_count, (unsigned)st->backpack_count);
             ptxt(fb_rgb565, fb_w, fb_h, 40, 72, line, 0x2923u, 0xDED4u);
             static const char *const rows_en[2] = {
-                "[1] Deposit First Item / Erstes Item einlagern",
-                "[2] Withdraw Last Item / Letztes Item entnehmen"
+                "[1] Deposit First Item",
+                "[2] Withdraw Last Item"
             };
             static const char *const rows_de[2] = {
-                "[1] Erstes Item einlagern / Deposit First Item",
-                "[2] Letztes Item entnehmen / Withdraw Last Item"
+                "[1] Erstes Item einlagern",
+                "[2] Letztes Item entnehmen"
             };
             draw_parchment_rows(ui, fb_rgb565, fb_w, fb_h, vp_w, vp_h, st->lang, rows_en, rows_de, 2);
             SoaItemSnap bp[4];

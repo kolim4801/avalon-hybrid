@@ -17,12 +17,19 @@
 #include "../abi/soa_pak_format.h"
 #include "../abi/soa_core_api.h"
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define SOA_HOT_O3 __attribute__((optimize("O3")))
+#else
+#define SOA_HOT_O3
+#endif
+
 static SoaHeroAppearance g_hero_app = {0, 0, 0, 0, 0, 5};
 
 enum { SOA_LM_W = 120, SOA_LM_H = 75 };
 static uint8_t g_fx_level, g_fx_biome;
 static uint8_t g_lm_rgb[SOA_LM_W * SOA_LM_H * 3];
 static uint8_t g_lm_blur[SOA_LM_W * SOA_LM_H * 3];
+static uint16_t g_lm_acc[SOA_LM_W * SOA_LM_H * 3];
 static bool g_lm_valid;
 static struct { int32_t wx, wy; uint32_t start_ms; uint8_t kind, active; } g_decals[64];
 static uint32_t g_decal_next;
@@ -725,8 +732,20 @@ static void soa_sort_render_items(SoaSortRenderItem *items, size_t count)
         }
         return;
     }
+    for (size_t base = 0; base < count; base += 16u) {
+        size_t end = base + 16u < count ? base + 16u : count;
+        for (size_t i = base + 1u; i < end; ++i) {
+            SoaSortRenderItem key = items[i];
+            size_t j = i;
+            while (j > base && items[j - 1u].world_y > key.world_y) {
+                items[j] = items[j - 1u];
+                --j;
+            }
+            items[j] = key;
+        }
+    }
     SoaSortRenderItem *src = items, *dst = g_sort_tmp;
-    for (size_t width = 1; width < count; width *= 2) {
+    for (size_t width = 16u; width < count; width *= 2u) {
         for (size_t start = 0; start < count; start += 2 * width) {
             size_t mid = start + width < count ? start + width : count;
             size_t end = mid + width < count ? mid + width : count;
@@ -783,6 +802,7 @@ static uint16_t soa_ambient_light(const SoaLvlHeader *lh)
 static uint16_t soa_static_light(int32_t wx, int32_t wy,
     const SoaLvlLight *lights, uint16_t light_cnt)
 {
+    if (light_cnt == 0u || !lights) return 0u;
     uint32_t r = 0, g = 0, b = 0;
     for (uint16_t i = 0; i < light_cnt; ++i) {
         const SoaLvlLight *l = &lights[i];
@@ -808,11 +828,12 @@ static uint16_t soa_static_light(int32_t wx, int32_t wy,
         if (r > 31u) r = 31u;
         if (g > 63u) g = 63u;
         if (b > 31u) b = 31u;
+        if (r == 31u && g == 63u && b == 31u) break;
     }
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
-static __attribute__((noinline)) uint16_t soa_add_light(uint16_t ambient, uint16_t light)
+static inline uint16_t soa_add_light(uint16_t ambient, uint16_t light)
 {
     uint32_t r = ((uint32_t)ambient >> 11) + ((uint32_t)light >> 11);
     uint32_t g = (((uint32_t)ambient >> 5) & 63u) + (((uint32_t)light >> 5) & 63u);
@@ -1074,7 +1095,20 @@ static uint16_t soa_flash_tint(const SoaRenderView *view, int32_t wx, int32_t wy
         for (uint32_t i = 0; i < view->flash_count; ++i) {
             const SoaHitFlash *f = &view->flashes[i];
             if (f->until_ms != 0u && (uint32_t)(view->now_ms - (f->until_ms - 100u)) < 100u &&
-                soa_near(wx, wy, f->world_x, f->world_y, 20, NULL)) return f->flash_rgb565;
+                soa_near(wx, wy, f->world_x, f->world_y, 20, NULL)) {
+                uint32_t age = view->now_ms - (f->until_ms - 100u);
+                uint32_t w = (100u - age) * 256u / 100u;
+                uint32_t tr = (tint >> 11) & 0x1Fu;
+                uint32_t tg = (tint >> 5) & 0x3Fu;
+                uint32_t tb = tint & 0x1Fu;
+                uint32_t fr = (f->flash_rgb565 >> 11) & 0x1Fu;
+                uint32_t fg = (f->flash_rgb565 >> 5) & 0x3Fu;
+                uint32_t fb = f->flash_rgb565 & 0x1Fu;
+                uint32_t r = (tr * (256u - w) + fr * w) >> 8;
+                uint32_t g = (tg * (256u - w) + fg * w) >> 8;
+                uint32_t b = (tb * (256u - w) + fb * w) >> 8;
+                return (uint16_t)((r << 11) | (g << 5) | b);
+            }
         }
     }
     return tint;
@@ -1167,7 +1201,7 @@ static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState
             if (sx < 0 || sx >= vp_w || sy < 0 || sy >= vp_h) continue;
             if ((e->kind == 5 || e->kind == 6) && view->show_loot_labels) {
                 draw_clipped_label(fb, fb_w, fb_h, vp_w, vp_h, sx, sy - 38,
-                    e->kind == 6 ? "loot" : (st->lang == 1 ? "Truhe" : "Chest"), 0xFFE0u, e->is_champion ? 0xFFE0u : 0x7BEFu);
+                    e->kind == 6 ? (st->lang == 1 ? "Beute" : "Loot") : (st->lang == 1 ? "Truhe" : "Chest"), 0xFFE0u, e->is_champion ? 0xFFE0u : 0x7BEFu);
             }
             int64_t d2;
             if (!view->show_hover || !soa_near(wx, wy, view->hover_world_x,
@@ -1179,7 +1213,7 @@ static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState
             hover_color = (uint16_t)((e->kind == 3 || e->kind == 5 || e->kind == 6) ? 0xFFE0u : 0x07FFu);
             if (e->kind == 3) hover_label = e->is_champion ? "Champion" : (st->lang == 1 ? "Feind" : "Enemy");
             else if (e->kind == 5) hover_label = st->lang == 1 ? "Truhe" : "Chest";
-            else if (e->kind == 6) hover_label = "loot";
+            else if (e->kind == 6) hover_label = (st->lang == 1 ? "Beute" : "Loot");
             else hover_label = "NPC";
             uint32_t nid = (view->entity_ids && i < view->entity_id_count) ?
                 soa_core_get_entity_name_id(view->entity_ids[i]) : 0u;
@@ -1305,7 +1339,8 @@ static void soa_draw_view_overlays(const SoaRenderView *view, const SoaCoreState
             }
             draw_clipped_label(fb, fb_w, fb_h, vp_w, vp_h,
                 (int64_t)fx->world_x - cam_x,
-                (int64_t)fx->world_y - cam_y - 40 - (int64_t)(elapsed / 28u),
+                (int64_t)fx->world_y - cam_y - 40 -
+                    (int64_t)((uint64_t)elapsed * (1500u - elapsed) / 20000u),
                 text, colors[fx->kind], 0x2104u);
         }
     }
@@ -1752,8 +1787,8 @@ static void *soa_render_worker_main(void *arg)
         for (;;) {
             uint32_t s = atomic_fetch_add_explicit(&g_render_pool.next_strip, 1u, memory_order_relaxed);
             if (s >= strip_count) break;
-            uint32_t uy0 = s * 32u;
-            uint32_t uy1 = (vh >= 32u && uy0 <= vh - 32u) ? uy0 + 32u : vh;
+            uint32_t uy0 = s * 16u;
+            uint32_t uy1 = (vh >= 16u && uy0 <= vh - 16u) ? uy0 + 16u : vh;
             int32_t y0 = (int32_t)uy0, y1 = (int32_t)uy1;
             soa_lvl_render_band(job, y0, y1);
         }
@@ -1818,12 +1853,12 @@ void soa_lvl_render_pool_shutdown(void)
 static void soa_lvl_dispatch_bands(const SoaBandJob *job)
 {
     if (job->vp_h <= 0) return;
-    if (!g_render_pool.initialized || g_render_pool.worker_count == 0u || job->vp_h < 64) {
+    if (!g_render_pool.initialized || g_render_pool.worker_count == 0u || job->vp_h < 16) {
         soa_lvl_render_band(job, 0, job->vp_h);
         return;
     }
     uint32_t vh = (uint32_t)job->vp_h;
-    uint32_t strip_count = (vh + 31u) / 32u;
+    uint32_t strip_count = (vh + 15u) / 16u;
     pthread_mutex_lock(&g_render_pool.mu);
     g_render_pool.job = job;
     g_render_pool.strip_count = strip_count;
@@ -1835,8 +1870,8 @@ static void soa_lvl_dispatch_bands(const SoaBandJob *job)
     for (;;) {
         uint32_t s = atomic_fetch_add_explicit(&g_render_pool.next_strip, 1u, memory_order_relaxed);
         if (s >= strip_count) break;
-        uint32_t uy0 = s * 32u;
-        uint32_t uy1 = (vh >= 32u && uy0 <= vh - 32u) ? uy0 + 32u : vh;
+        uint32_t uy0 = s * 16u;
+        uint32_t uy1 = (vh >= 16u && uy0 <= vh - 16u) ? uy0 + 16u : vh;
         int32_t y0 = (int32_t)uy0, y1 = (int32_t)uy1;
         soa_lvl_render_band(job, y0, y1);
     }
@@ -1853,7 +1888,7 @@ static uint32_t soa_fx_rand(void)
     return g_fx_rng;
 }
 
-static uint32_t __attribute__((noinline)) soa_fx_wave(uint32_t now, unsigned i)
+static inline uint32_t soa_fx_wave(uint32_t now, unsigned i)
 {
     uint32_t wave = (now + i * 271u) % 1024u;
     return wave > 512u ? 1024u - wave : wave;
@@ -1890,7 +1925,7 @@ static bool soa_fx_los_blocked(const uint8_t *los, const SoaLvlHeader *lh, int64
     return ((los[pos] | ((uint16_t)los[pos + 1u] << 8)) & (1u << bit)) != 0u;
 }
 
-static void __attribute__((noinline)) soa_draw_cinematic_fx(const SoaBandJob *job, const SoaCoreState *st,
+static void SOA_HOT_O3 __attribute__((noinline)) soa_draw_cinematic_fx(const SoaBandJob *job, const SoaCoreState *st,
     const SoaRenderView *view, const SoaEntitySnap *entities, uint32_t entity_count,
     const uint8_t *fog, uint16_t fw, uint16_t fh, const uint8_t *lvl_data, uint32_t lvl_sz,
     int32_t hero_x, int32_t hero_y)
@@ -1965,15 +2000,21 @@ static void __attribute__((noinline)) soa_draw_cinematic_fx(const SoaBandJob *jo
         if (r < 2) continue;
         uint32_t r2 = (uint32_t)(r * r);
         uint32_t wave = soa_fx_wave(now, i);
-        for (int32_t y = -r; y <= r; ++y) for (int32_t x = -r; x <= r; ++x) {
+        uint32_t wave_mul = 6u + wave / 128u;
+        uint32_t cr = (ls[i].color >> 11) & 31u, cg = (ls[i].color >> 5) & 63u, cb = ls[i].color & 31u;
+        int32_t y0 = (int32_t)soa_clamp_i64(-r, -cy, r + 1);
+        int32_t y1 = (int32_t)soa_clamp_i64((int64_t)job->vp_h - 1 - cy, -r - 1, r);
+        int32_t x0 = (int32_t)soa_clamp_i64(-r, -cx, r + 1);
+        int32_t x1 = (int32_t)soa_clamp_i64((int64_t)job->vp_w - 1 - cx, -r - 1, r);
+        for (int32_t y = y0; y <= y1; ++y) for (int32_t x = x0; x <= x1; ++x) {
             int64_t px = cx + x, py = cy + y;
             uint32_t d2 = (uint32_t)(x * x + y * y);
-            if (px < 0 || py < 0 || px >= job->vp_w || py >= job->vp_h || d2 >= r2) continue;
+            if (d2 >= r2) continue;
             int64_t wx = (int64_t)ls[i].x + x, wy = (int64_t)ls[i].y + y;
             if (wx < 0 || wy < 0 || wx > INT32_MAX || wy > INT32_MAX ||
                 soa_fog_at(fog, fw, fh, (int32_t)wx, (int32_t)wy) < 2u) continue;
             uint32_t t = (r2 - d2) * 256u / r2;
-            uint32_t a = ((t * t) >> 8) * (6u + wave / 128u) / 256u;
+            uint32_t a = ((t * t) >> 8) * wave_mul / 256u;
             if (los && a) {
                 unsigned blocked = 0;
                 for (int32_t s = 1; s <= 3; ++s) {
@@ -1984,56 +2025,72 @@ static void __attribute__((noinline)) soa_draw_cinematic_fx(const SoaBandJob *jo
                 a = a * (4u - blocked) / 4u;
             }
             if (!a) continue;
-            uint16_t c = ls[i].color;
-            uint16_t add = (uint16_t)(((((c >> 11) & 31u) * a / 64u) << 11) |
-                ((((c >> 5) & 63u) * a / 64u) << 5) | ((c & 31u) * a / 64u));
+            uint16_t add = (uint16_t)(((cr * a / 64u) << 11) | ((cg * a / 64u) << 5) | (cb * a / 64u));
             uint16_t *p = job->fb_rgb565 + (size_t)py * (size_t)job->fb_w + (size_t)px;
             *p = soa_add_light(*p, add);
         }
     }
     if (g_fx_level >= 2u) {
-        for (int32_t y = 0; y < SOA_LM_H; ++y) for (int32_t x = 0; x < SOA_LM_W; ++x) {
-            int64_t wx = (int64_t)job->cam_x + (int64_t)(2 * x + 1) * job->vp_w / (2 * SOA_LM_W);
-            int64_t wy = (int64_t)job->cam_y + (int64_t)(2 * y + 1) * job->vp_h / (2 * SOA_LM_H);
-            unsigned rgb[3] = {ambient[g_fx_biome][0], ambient[g_fx_biome][1], ambient[g_fx_biome][2]};
-            for (unsigned i = 0; i < n; ++i) {
-                int64_t dx2 = wx - ls[i].x, dy2 = wy - ls[i].y;
-                int32_t r = ls[i].radius;
+        int32_t wx_lut[SOA_LM_W], wy_lut[SOA_LM_H];
+        for (int32_t x = 0; x < SOA_LM_W; ++x)
+            wx_lut[x] = (int32_t)((int64_t)job->cam_x + (int64_t)(2 * x + 1) * job->vp_w / (2 * SOA_LM_W));
+        for (int32_t y = 0; y < SOA_LM_H; ++y)
+            wy_lut[y] = (int32_t)((int64_t)job->cam_y + (int64_t)(2 * y + 1) * job->vp_h / (2 * SOA_LM_H));
+        uint16_t ar = ambient[g_fx_biome][0], ag = ambient[g_fx_biome][1], ab = ambient[g_fx_biome][2];
+        for (size_t k = 0; k < (size_t)SOA_LM_W * SOA_LM_H; ++k) {
+            g_lm_acc[k * 3u] = ar;
+            g_lm_acc[k * 3u + 1u] = ag;
+            g_lm_acc[k * 3u + 2u] = ab;
+        }
+        for (unsigned i = 0; i < n; ++i) {
+            int32_t r = ls[i].radius;
+            int64_t r2 = (int64_t)r * r;
+            unsigned strength = is_flash[i] ? 195u : 140u;
+            unsigned wave_scale = 224u + soa_fx_wave(now, i) / 16u;
+            unsigned steps = g_fx_level == 3u ? 6u : 4u;
+            uint16_t c = ls[i].color;
+            unsigned lr = (c >> 11) & 31u, lg = (c >> 5) & 63u, lb = c & 31u;
+            if ((int64_t)ls[i].x + r < job->cam_x || (int64_t)ls[i].x - r >= (int64_t)job->cam_x + job->vp_w ||
+                (int64_t)ls[i].y + r < job->cam_y || (int64_t)ls[i].y - r >= (int64_t)job->cam_y + job->vp_h) continue;
+            int32_t lx0 = (int32_t)soa_clamp_i64(((int64_t)ls[i].x - r - job->cam_x) * SOA_LM_W / job->vp_w - 1, 0, SOA_LM_W - 1);
+            int32_t lx1 = (int32_t)soa_clamp_i64(((int64_t)ls[i].x + r - job->cam_x) * SOA_LM_W / job->vp_w + 1, 0, SOA_LM_W - 1);
+            int32_t ly0 = (int32_t)soa_clamp_i64(((int64_t)ls[i].y - r - job->cam_y) * SOA_LM_H / job->vp_h - 1, 0, SOA_LM_H - 1);
+            int32_t ly1 = (int32_t)soa_clamp_i64(((int64_t)ls[i].y + r - job->cam_y) * SOA_LM_H / job->vp_h + 1, 0, SOA_LM_H - 1);
+            for (int32_t y = ly0; y <= ly1; ++y) for (int32_t x = lx0; x <= lx1; ++x) {
+                int64_t dx2 = (int64_t)wx_lut[x] - ls[i].x, dy2 = (int64_t)wy_lut[y] - ls[i].y;
                 if (dx2 <= -r || dx2 >= r || dy2 <= -r || dy2 >= r) continue;
-                int64_t r2 = (int64_t)r * r, d2 = dx2 * dx2 + dy2 * dy2;
+                int64_t d2 = dx2 * dx2 + dy2 * dy2;
                 if (d2 >= r2) continue;
                 uint32_t t = (uint32_t)((r2 - d2) * 256 / r2);
-                unsigned strength = is_flash[i] ? 195u : 140u;
                 unsigned atten = ((t * t) >> 8) * strength / 256u;
-                uint32_t wave = soa_fx_wave(now, i);
-                atten = atten * (224u + wave / 16u) / 256u;
-                unsigned steps = g_fx_level == 3u ? 6u : 4u, blocked = 0;
+                atten = atten * wave_scale / 256u;
+                unsigned blocked = 0;
                 for (unsigned s = 1; los && s <= steps; ++s) {
                     int64_t sx = ls[i].x + dx2 * s / (steps + 1u), sy = ls[i].y + dy2 * s / (steps + 1u);
                     blocked += soa_fx_los_blocked(los, lh, sx, sy);
                 }
                 atten = atten * (100u * steps - 68u * blocked) / (100u * steps);
-                uint16_t c = ls[i].color;
-                rgb[0] += ((c >> 11) & 31u) * atten / 31u;
-                rgb[1] += ((c >> 5) & 63u) * atten / 63u;
-                rgb[2] += (c & 31u) * atten / 31u;
+                size_t pos = ((size_t)y * SOA_LM_W + (size_t)x) * 3u;
+                g_lm_acc[pos] += (uint16_t)(lr * atten / 31u);
+                g_lm_acc[pos + 1u] += (uint16_t)(lg * atten / 63u);
+                g_lm_acc[pos + 2u] += (uint16_t)(lb * atten / 31u);
             }
-            size_t pos = ((size_t)y * SOA_LM_W + (size_t)x) * 3u;
-            for (unsigned c = 0; c < 3u; ++c) g_lm_rgb[pos + c] = (uint8_t)(rgb[c] > 255u ? 255u : rgb[c]);
         }
+        for (size_t k = 0; k < (size_t)SOA_LM_W * SOA_LM_H * 3u; ++k)
+            g_lm_rgb[k] = (uint8_t)(g_lm_acc[k] > 255u ? 255u : g_lm_acc[k]);
         for (int pass = 0; pass < 2; ++pass) {
             for (int32_t y = 0; y < SOA_LM_H; ++y) {
                 const uint8_t *row = g_lm_rgb + y * SOA_LM_W * 3;
                 const uint8_t *top = y > 0 ? row - SOA_LM_W * 3 : row;
                 const uint8_t *bottom = y + 1 < SOA_LM_H ? row + SOA_LM_W * 3 : row;
                 for (int32_t x = 0; x < SOA_LM_W; ++x) {
-                    int32_t left = x > 0 ? -3 : 0, right = x + 1 < SOA_LM_W ? 3 : 0;
+                    int32_t left = x == 0 ? 0 : -3, right = x == SOA_LM_W - 1 ? 0 : 3;
                     for (int32_t c = 0; c < 3; ++c) {
                         int32_t i = x * 3 + c;
                         unsigned sum = top[i + left] + top[i] + top[i + right] +
                                        row[i + left] + row[i] + row[i + right] +
                                        bottom[i + left] + bottom[i] + bottom[i + right];
-                        g_lm_blur[y * SOA_LM_W * 3 + i] = (uint8_t)(sum / 9u);
+                        g_lm_blur[y * SOA_LM_W * 3 + i] = (uint8_t)((sum * 7282u) >> 16);
                     }
                 }
             }
@@ -2252,7 +2309,7 @@ void soa_lvl_render_world_ex(
                 .tint_rgb565 = soa_flash_tint(view, hero_x, hero_y, hero_tint),
                 .kind = 1,
                 .is_champ = 0,
-                .blend_mode = SOA_BLEND_OPAQUE,
+                .blend_mode = (uint8_t)(st->shadow_active != 0 ? SOA_BLEND_SHADOW50 : SOA_BLEND_OPAQUE),
                 .hp_pct = 100
             };
         }

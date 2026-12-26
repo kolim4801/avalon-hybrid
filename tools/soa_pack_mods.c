@@ -1345,6 +1345,9 @@ static int mod_stat_index(const char *name) {
     for (int i = 0; i < 17; i++) {
         if (strcasecmp(name, names[i]) == 0) return i;
     }
+    if (strcasecmp(name, "trainingpoints") == 0 ||
+        strcasecmp(name, "trainingpoint") == 0) return 17;
+    if (strcasecmp(name, "wounds") == 0) return 18;
     return -1;
 }
 
@@ -1371,17 +1374,24 @@ static void mod_compile_cond_fn(bool *ok, SoaPackCtx *ctx, int is_one, const cha
             } else if (strncasecmp(fn_name, "chp", 3) == 0) {
                 mod_emit_i(ok, ctx, CNV_OP_RSP_COND_CHAPTER, (uint8_t)is_one, (uint16_t)atoi(tok));
             } else if (strncasecmp(fn_name, "pty", 3) == 0) {
-                mod_emit_i(ok, ctx, CNV_OP_RSP_COND_STAT, 0xFFu, 0);
+                if (neg) mod_emit_i(ok, ctx, CNV_OP_RSP_COND_NEG, 0, 0);
+                mod_emit_i(ok, ctx, CNV_OP_RSP_COND_STAT, (uint8_t)(is_one ? 0xFEu : 0xFFu), 0);
             } else if (strncasecmp(fn_name, "stt", 3) == 0 || strncasecmp(fn_name, "att", 3) == 0) {
                 char *op_p = strpbrk(tok, "<>=");
                 if (op_p) {
                     char c = *op_p;
                     *op_p = '\0';
                     int sidx = mod_stat_index(mod_trim(tok));
-                    int val = atoi(op_p + 1);
-                    int cmp_op = (c == '>') ? 1 : (c == '<') ? 2 : 3;
-                    mod_emit_i(ok, ctx, CNV_OP_RSP_COND_STAT, (uint8_t)(sidx >= 0 ? sidx : 0),
-                               (uint16_t)((cmp_op << 12) | (val & 0xFFF)));
+                    bool inclusive = op_p[1] == '=';
+                    int val = atoi(op_p + 1 + inclusive);
+                    int cmp_op = (c == '>') ? (inclusive ? 4 : 1) :
+                                 (c == '<') ? (inclusive ? 5 : 2) : 3;
+                    if (sidx >= 0) {
+                        if (neg) mod_emit_i(ok, ctx, CNV_OP_RSP_COND_NEG, 0, 0);
+                        mod_emit_i(ok, ctx, CNV_OP_RSP_COND_STAT,
+                                   (uint8_t)(sidx | (is_one ? 0x80 : 0)),
+                                   (uint16_t)((cmp_op << 12) | (val & 0xFFF)));
+                    }
                 }
             }
         }

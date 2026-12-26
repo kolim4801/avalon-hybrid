@@ -174,18 +174,42 @@ static void soa_pox_blit_span_unaligned(uint16_t *dst, const uint8_t *src_bytes,
 #endif
 
     if (opaque) {
+        for (; count - i >= 16; i += 16) {
+            SoaPoxVec s0 = soa_pox_load_src(src_bytes + (size_t)i * 2u);
+            SoaPoxVec s1 = soa_pox_load_src(src_bytes + (size_t)(i + 8u) * 2u);
+            soa_pox_store_dst(dst + i, soa_pox_shade(s0, lr, lg, lb));
+            soa_pox_store_dst(dst + i + 8u, soa_pox_shade(s1, lr, lg, lb));
+        }
         for (; count - i >= 8; i += 8) {
             SoaPoxVec s = soa_pox_load_src(src_bytes + (size_t)i * 2u);
             soa_pox_store_dst(dst + i, soa_pox_shade(s, lr, lg, lb));
         }
     } else if (blend == SOA_BLEND_SHADOW50) {
         if (full_light) {
+            for (; count - i >= 16; i += 16) {
+                SoaPoxVec s0 = soa_pox_load_src(src_bytes + (size_t)i * 2u);
+                SoaPoxVec s1 = soa_pox_load_src(src_bytes + (size_t)(i + 8u) * 2u);
+                SoaPoxVec d0 = soa_pox_load_dst(dst + i);
+                SoaPoxVec d1 = soa_pox_load_dst(dst + i + 8u);
+                soa_pox_store_dst(dst + i, soa_pox_average(s0, d0));
+                soa_pox_store_dst(dst + i + 8u, soa_pox_average(s1, d1));
+            }
             for (; count - i >= 8; i += 8) {
                 SoaPoxVec s = soa_pox_load_src(src_bytes + (size_t)i * 2u);
                 SoaPoxVec d = soa_pox_load_dst(dst + i);
                 soa_pox_store_dst(dst + i, soa_pox_average(s, d));
             }
         } else {
+            for (; count - i >= 16; i += 16) {
+                SoaPoxVec s0 = soa_pox_load_src(src_bytes + (size_t)i * 2u);
+                SoaPoxVec s1 = soa_pox_load_src(src_bytes + (size_t)(i + 8u) * 2u);
+                SoaPoxVec d0 = soa_pox_load_dst(dst + i);
+                SoaPoxVec d1 = soa_pox_load_dst(dst + i + 8u);
+                SoaPoxVec t0 = soa_pox_shade(s0, lr, lg, lb);
+                SoaPoxVec t1 = soa_pox_shade(s1, lr, lg, lb);
+                soa_pox_store_dst(dst + i, soa_pox_average(t0, d0));
+                soa_pox_store_dst(dst + i + 8u, soa_pox_average(t1, d1));
+            }
             for (; count - i >= 8; i += 8) {
                 SoaPoxVec s = soa_pox_load_src(src_bytes + (size_t)i * 2u);
                 SoaPoxVec d = soa_pox_load_dst(dst + i);
@@ -302,12 +326,13 @@ bool soa_pox_blit_frame_ptr(const uint8_t *data, uint32_t asset_sz, uint16_t fra
     uint64_t pixels_drawn_local = 0;
     const uint8_t *lut = data + fh.scanline_lut_off;
     const uint8_t *rle_base = data + fh.rle_off;
+    const uint8_t *p_end = rle_base + fh.rle_size;
+    const bool opaque_full = (light_rgb565 == 0xFFFFu) &&
+        (blend_mode == SOA_BLEND_OPAQUE || blend_mode == SOA_BLEND_UI_RECT || blend_mode == SOA_BLEND_UI_GLYPH);
+    uint16_t *fb_row = fb_rgb565 + (size_t)draw_y0 * (size_t)fb_w;
 
-    for (int32_t sy = draw_y0; sy < draw_y1; ++sy) {
+    for (int32_t sy = draw_y0; sy < draw_y1; ++sy, fb_row += fb_w) {
         int32_t local_y = sy - oy;
-        if (local_y < 0 || local_y >= (int32_t)fh.height) {
-            continue;
-        }
 
         SoaScanlineEntry sl;
         memcpy(&sl, lut + (size_t)local_y * sizeof(sl), sizeof(sl));
@@ -316,7 +341,6 @@ bool soa_pox_blit_frame_ptr(const uint8_t *data, uint32_t asset_sz, uint16_t fra
         }
 
         const uint8_t *p = rle_base + sl.rle_byte_off;
-        const uint8_t *p_end = rle_base + fh.rle_size;
 
         int64_t lx = sl.start_x;
 
@@ -333,10 +357,14 @@ bool soa_pox_blit_frame_ptr(const uint8_t *data, uint32_t asset_sz, uint16_t fra
                 if (draw_lx0 < draw_lx1) {
                     uint32_t draw_count = (uint32_t)(draw_lx1 - draw_lx0);
                     const uint8_t *span_src = p + (size_t)(draw_lx0 - lx) * sizeof(uint16_t);
-                    size_t fb_idx = (size_t)sy * (size_t)fb_w + (size_t)(ox + draw_lx0);
 #if !SOA_POX_BIG_ENDIAN
-                    soa_pox_blit_span_unaligned(fb_rgb565 + fb_idx, span_src, draw_count, light_rgb565, blend_mode);
+                    if (opaque_full) {
+                        memcpy(fb_row + (ox + draw_lx0), span_src, (size_t)draw_count * 2u);
+                    } else {
+                        soa_pox_blit_span_unaligned(fb_row + (ox + draw_lx0), span_src, draw_count, light_rgb565, blend_mode);
+                    }
 #else
+                    size_t fb_idx = (size_t)(ox + draw_lx0);
                     for (uint32_t chunk_off = 0; chunk_off < draw_count;) {
                         uint32_t chunk = draw_count - chunk_off;
                         if (chunk > sizeof(span_buf) / sizeof(span_buf[0])) {
@@ -392,14 +420,6 @@ SOA_COLD_OS bool soa_pox_blit_cmds(const SoaPakMapping *pak, const SoaDrawCmd *c
     return true;
 }
 
-static bool soa_is_layer_back(const SoaPoxHeader *hdr, uint16_t frame_idx)
-{
-    if (!hdr || frame_idx >= 1024) {
-        return false;
-    }
-    return (hdr->back_layer_mask[frame_idx >> 3] & (1u << (frame_idx & 7))) != 0;
-}
-
 static void soa_resolved_add(SoaResolvedLayered *out, const uint8_t *data, uint32_t size)
 {
     out->layer_data[out->count] = data;
@@ -433,9 +453,9 @@ bool soa_pox_resolve_character_layered(const SoaPakMapping *pak, uint32_t pox_al
         if (layer_assets[i] != SOA_INVALID_ASSET_ID) {
             layer_data[i] = soa_pak_asset_ptr(pak, layer_assets[i], &layer_size[i]);
             if (layer_data[i] && layer_size[i] >= sizeof(SoaPoxHeader)) {
-                SoaPoxHeader layer_hdr;
-                memcpy(&layer_hdr, layer_data[i], sizeof(layer_hdr));
-                back[i] = soa_is_layer_back(&layer_hdr, frame_idx);
+                back[i] = (frame_idx < 1024u) &&
+                    ((layer_data[i][offsetof(SoaPoxHeader, back_layer_mask) + (frame_idx >> 3)] &
+                      (1u << (frame_idx & 7u))) != 0u);
             }
         }
     }

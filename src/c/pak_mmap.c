@@ -33,6 +33,18 @@ typedef struct {
 static SoaPakSlot g_active_mappings[32];
 static pthread_mutex_t g_mapping_lock = PTHREAD_MUTEX_INITIALIZER;
 
+enum { SOA_PAK_HASH_BITS = 16u, SOA_PAK_HASH_CAP = 1u << SOA_PAK_HASH_BITS, SOA_PAK_HASH_MASK = SOA_PAK_HASH_CAP - 1u };
+static struct {
+    const uint8_t *base;
+    size_t size;
+    uint64_t mapping_gen;
+    uint32_t count;
+    bool valid;
+    uint32_t buckets[SOA_PAK_HASH_CAP];
+} g_asset_hash;
+
+static void soa_pak_ensure_hash_index(const SoaPakMapping *m);
+
 #if SOA_HAVE_LIBURING
 static void soa_pak_drain_cqes(struct io_uring *ring) {
     struct io_uring_cqe *cqe;
@@ -142,6 +154,9 @@ static void soa_pak_close_locked(SoaPakMapping *m) {
     size_t slot = 0;
     while (slot < 32 && g_active_mappings[slot].owner != m) slot++;
     if (slot == 32) return;
+    if (g_asset_hash.base == m->base && g_asset_hash.mapping_gen == m->mapping_gen) {
+        g_asset_hash.valid = false;
+    }
 #if SOA_HAVE_LIBURING
     if (m->has_uring) {
         soa_pak_drain_cqes(&m->ring);
@@ -282,6 +297,33 @@ uint32_t soa_pak_find_asset_by_name(const SoaPakMapping *m, const char *norm_nam
     const SoaPakAssetEntry *entries = soa_pak_assets(m);
     if (!entries) return SOA_INVALID_ASSET_ID;
 
+    soa_pak_ensure_hash_index(m);
+    pthread_mutex_lock(&g_mapping_lock);
+    if (g_asset_hash.valid && g_asset_hash.base == m->base && g_asset_hash.size == m->size &&
+        g_asset_hash.mapping_gen == m->mapping_gen) {
+        uint32_t bucket = (uint32_t)(h ^ (h >> 32)) & SOA_PAK_HASH_MASK;
+        for (uint32_t probes = 0; probes < SOA_PAK_HASH_CAP; probes++) {
+            uint32_t idx = g_asset_hash.buckets[bucket];
+            if (idx == SOA_INVALID_ASSET_ID) {
+                pthread_mutex_unlock(&g_mapping_lock);
+                return SOA_INVALID_ASSET_ID;
+            }
+            const SoaPakAssetEntry *entry = &entries[idx];
+            if (entry->name_hash == h) {
+                uint32_t name_len = 0;
+                const char *name_ptr = soa_pak_string_ptr(m, entry->name_str_id, SOA_LANG_EN, &name_len);
+                if (name_ptr && name_len == out_len && strncasecmp(name_ptr, buf, out_len) == 0) {
+                    pthread_mutex_unlock(&g_mapping_lock);
+                    return idx;
+                }
+            }
+            bucket = (bucket + 1u) & SOA_PAK_HASH_MASK;
+        }
+        pthread_mutex_unlock(&g_mapping_lock);
+        return SOA_INVALID_ASSET_ID;
+    }
+    pthread_mutex_unlock(&g_mapping_lock);
+
     for (uint32_t i = 0; i < m->hdr.asset_dir_count; i++) {
         const SoaPakAssetEntry *entry = &entries[i];
         if (entry->asset_id != i) continue;
@@ -303,6 +345,37 @@ uint32_t soa_pak_find_asset_by_name(const SoaPakMapping *m, const char *norm_nam
     }
 
     return SOA_INVALID_ASSET_ID;
+}
+
+static void soa_pak_ensure_hash_index(const SoaPakMapping *m) {
+    pthread_mutex_lock(&g_mapping_lock);
+    if (g_asset_hash.valid && g_asset_hash.base == m->base && g_asset_hash.size == m->size &&
+        g_asset_hash.mapping_gen == m->mapping_gen) {
+        pthread_mutex_unlock(&g_mapping_lock);
+        return;
+    }
+    g_asset_hash.valid = false;
+    if (m->hdr.asset_dir_count > 0 && m->hdr.asset_dir_count <= 52000u) {
+        const SoaPakAssetEntry *entries = soa_pak_assets(m);
+        if (entries) {
+            for (uint32_t i = 0; i < SOA_PAK_HASH_CAP; i++) g_asset_hash.buckets[i] = SOA_INVALID_ASSET_ID;
+            for (uint32_t i = 0; i < m->hdr.asset_dir_count; i++) {
+                const SoaPakAssetEntry *entry = &entries[i];
+                if (entry->asset_id != i) continue;
+                uint32_t bucket = (uint32_t)(entry->name_hash ^ (entry->name_hash >> 32)) & SOA_PAK_HASH_MASK;
+                while (g_asset_hash.buckets[bucket] != SOA_INVALID_ASSET_ID) {
+                    bucket = (bucket + 1u) & SOA_PAK_HASH_MASK;
+                }
+                g_asset_hash.buckets[bucket] = i;
+            }
+            g_asset_hash.base = m->base;
+            g_asset_hash.size = m->size;
+            g_asset_hash.mapping_gen = m->mapping_gen;
+            g_asset_hash.count = m->hdr.asset_dir_count;
+            g_asset_hash.valid = true;
+        }
+    }
+    pthread_mutex_unlock(&g_mapping_lock);
 }
 
 const char *soa_pak_string_ptr(const SoaPakMapping *m, uint32_t str_id, enum SoaLang lang, uint32_t *out_len) {

@@ -69,7 +69,8 @@ package SoA.Combat is
       Base      : Entity_Record;
       Gear      : Hero_Gear_State;
       Combat_On : Boolean;
-      Out_Stat  : out Combat_State);
+      Out_Stat  : out Combat_State;
+      Timed_Shadow : Boolean := False);
 
    procedure Recalculate_Combat_Details
      (Pak_Base   : System.Address;

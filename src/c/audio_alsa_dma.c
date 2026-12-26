@@ -220,12 +220,20 @@ uint32_t soa_alsa_dma_pump(SoaAudioDma *dma, const int16_t *stereo_ring, uint32_
         }
 
         const int16_t *src = stereo_ring + (size_t)written * 2u;
-        for (uint32_t ch = 0; ch < 2; ++ch) {
-            uint8_t *dst = (uint8_t *)areas[ch].addr + (areas[ch].first + (offset * areas[ch].step)) / 8;
-            size_t step = areas[ch].step / 8;
-            for (uint32_t i = 0; i < (uint32_t)chunk; ++i) {
-                memcpy(dst, &src[i * 2 + ch], sizeof(int16_t));
-                dst += step;
+        if (areas[0].step == 32u && areas[1].step == 32u &&
+            areas[0].addr == areas[1].addr &&
+            (areas[0].first & 7u) == 0u &&
+            areas[1].first == areas[0].first + 16u) {
+            uint8_t *dst = (uint8_t *)areas[0].addr + (areas[0].first + offset * 32u) / 8u;
+            memcpy(dst, src, (size_t)chunk * 4u);
+        } else {
+            for (uint32_t ch = 0; ch < 2; ++ch) {
+                uint8_t *dst = (uint8_t *)areas[ch].addr + (areas[ch].first + (offset * areas[ch].step)) / 8;
+                size_t step = areas[ch].step / 8;
+                for (uint32_t i = 0; i < (uint32_t)chunk; ++i) {
+                    memcpy(dst, &src[i * 2 + ch], sizeof(int16_t));
+                    dst += step;
+                }
             }
         }
 

@@ -24,6 +24,7 @@ package body SoA.Entities is
       Default_Rec : Entity_Record;
    begin
       Meta.Count := 0;
+      Next_Slot := 0;
       if Base /= System.Null_Address then
          declare
             Pool : Entity_Pool_Array with Address => Base, Import => True;

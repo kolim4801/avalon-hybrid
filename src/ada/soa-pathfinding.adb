@@ -907,6 +907,7 @@ package body SoA.Pathfinding is
       if not Mask_Clear (S, 0, Map_W, Map_H, Los_Addr, Los_Bytes, Is_Mask16) then
          return False;
       end if;
+      if Blockers'Length = 0 then return True; end if;
       for B of Blockers loop
          if B.Active and then B.Blocks_Los and then B.Radius > 0
            and then not Circle_Contains (I64 (X1) - I64 (B.X), 2 * (I64 (Y1) - I64 (B.Y)), I64 (B.Radius), False)
@@ -933,6 +934,28 @@ package body SoA.Pathfinding is
       SX0, SX1, SY0, SY1 : I32;
       TX, TY : I32;
       DX, DY : Integer_64;
+      Active_Los : Blocker_Arr;
+      Active_Count : Natural := 0;
+      function Cell_Visible (TX, TY : I32) return Boolean is
+         Seg : constant Segment := Make_Segment (Hero_X, Hero_Y, TX, TY);
+      begin
+         if not Mask_Clear (Seg, 0, Map_W, Map_H, Los_Addr, Los_Bytes, Is_Mask16) then
+            return False;
+         end if;
+         for K in 0 .. Active_Count - 1 loop
+            declare
+               B : Dynamic_Blocker renames Active_Los (K);
+            begin
+               if not Circle_Contains (I64 (Hero_X) - I64 (B.X), 2 * (I64 (Hero_Y) - I64 (B.Y)), I64 (B.Radius), False)
+                 and then not Circle_Contains (I64 (TX) - I64 (B.X), 2 * (I64 (TY) - I64 (B.Y)), I64 (B.Radius), False)
+                 and then Hits_Circle (Seg, I64 (B.X), 2 * I64 (B.Y), I64 (B.Radius), False)
+               then
+                  return False;
+               end if;
+            end;
+         end loop;
+         return True;
+      end Cell_Visible;
    begin
       if Fog_Addr = System.Null_Address or else Tot = 0 or else Tot > Fog_Cap
         or else Tot - 1 > U64 (Storage_Offset'Last)
@@ -945,17 +968,28 @@ package body SoA.Pathfinding is
          for I in 0 .. Storage_Offset (Tot - 1) loop
             if Fog (I) = 2 then Fog (I) := 1; end if;
          end loop;
+         for B of Blockers loop
+            if B.Active and then B.Blocks_Los and then B.Radius > 0 then
+               Active_Los (Active_Count) := B;
+               Active_Count := Active_Count + 1;
+            end if;
+         end loop;
          SX0 := I32'Max (0, HCX - 18); SX1 := I32'Min (Fog_W - 1, HCX + 18);
          SY0 := I32'Max (0, HCY - 18); SY1 := I32'Min (Fog_H - 1, HCY + 18);
          for SY in SY0 .. SY1 loop
             for SX in SX0 .. SX1 loop
                TX := SX * 32 + 16; TY := SY * 16 + 8;
                DX := I64 (TX) - I64 (Hero_X); DY := 2 * (I64 (TY) - I64 (Hero_Y));
-               if DX * DX + DY * DY <= 313_600 and then Has_Line_Of_Sight (Hero_X, Hero_Y, TX, TY, Map_W, Map_H, Los_Addr, Los_Bytes, Is_Mask16, Blockers) then
+               if DX * DX + DY * DY <= 313_600
+                 and then Cell_Visible (TX, TY)
+               then
                   Fog (Storage_Offset (U64 (SY) * U64 (Fog_W) + U64 (SX))) := 2;
                end if;
             end loop;
          end loop;
+         if HCX in 0 .. Fog_W - 1 and then HCY in 0 .. Fog_H - 1 then
+            Fog (Storage_Offset (U64 (HCY) * U64 (Fog_W) + U64 (HCX))) := 2;
+         end if;
       end;
    end Update_Fog_Of_War;
 

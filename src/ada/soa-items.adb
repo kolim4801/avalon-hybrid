@@ -35,13 +35,16 @@ package body SoA.Items is
    function Valid_Item_Instance (It : Item_Instance) return Boolean is
       R     : constant U16 := It.Rarity_Flags and 7;
       Socks : constant U16 := (It.Rarity_Flags / 64) and 7;
-      Oath  : constant U16 := (It.Rarity_Flags / 512) and 15;
+      Oath  : constant U8 := Get_Oathword_Id (It);
    begin
-      if R > 6 or else Socks > 4 or else Oath > U16 (SoA.Affixes.Max_Oathwords) then
+      if R > 6 or else Socks > 4 or else Oath > SoA.Affixes.Max_Oathwords
+        or else ((R = U16 (Rarity_Kind'Pos (Rarity_Oathword))) /= (Oath /= 0))
+      then
          return False;
       end if;
       if (It.Rarity_Flags and Flag_Is_Charm) /= 0 then
-         if It.Affix_Suffix /= 0 or else It.Affix_Extra1 /= 0 or else It.Affix_Extra2 /= 0
+         if It.Affix_Prefix not in 1 .. SoA.Affixes.Max_Charms
+           or else It.Affix_Suffix /= 0 or else It.Affix_Extra1 /= 0 or else It.Affix_Extra2 /= 0
            or else Socks /= 0 or else Oath /= 0
          then
             return False;
@@ -56,7 +59,6 @@ package body SoA.Items is
            or else It.Affix_Suffix > U16 (SoA.Affixes.Max_Suffixes)
            or else It.Affix_Extra1 > U16 (SoA.Affixes.Max_Prefixes)
            or else It.Affix_Extra2 > U16 (SoA.Affixes.Max_Suffixes)
-           or else (Oath /= 0 and then R /= U16 (Rarity_Kind'Pos (Rarity_Oathword)))
          then
             return False;
          end if;
@@ -67,6 +69,12 @@ package body SoA.Items is
                return False;
             end if;
          end loop;
+         if Oath /= 0 and then SoA.Affixes.Match_Oathword
+           (It.Sockets (0), It.Sockets (1), It.Sockets (2), It.Sockets (3),
+            U8 (Socks), SoA.Affixes.Get_Oathword (Oath).Target_Mask) /= Oath
+         then
+            return False;
+         end if;
       end if;
       return True;
    end Valid_Item_Instance;
@@ -81,8 +89,7 @@ package body SoA.Items is
       if not Valid_Item_Instance (It) then
          return False;
       elsif Is_Charm (It) then
-         return It.Affix_Prefix <= SoA.Affixes.Max_Charms
-           and then SoA.Affixes.Get_Charm (U8 (It.Affix_Prefix)).Charm_Id > 0;
+         return True;
       elsif Has_Pak and then Pak_Base /= System.Null_Address then
          Read_Item_Record (Pak_Base, Pak_Size, Header, U32 (It.Base_Id), Rec, Ok);
          return Ok;
@@ -275,7 +282,9 @@ package body SoA.Items is
       Oath  : U8;
    begin
       Ok := False;
-      if Socket_Id = 0 or else Socket_Id > SoA.Affixes.Max_Sockets or else Socks = 0 or else Socks > 4 then
+      if Socket_Id not in 1 .. SoA.Affixes.Max_Sockets or else Socks = 0
+        or else not Valid_Item_Instance (Item)
+      then
          return;
       end if;
       for I in 0 .. Integer (Socks) - 1 loop
@@ -509,9 +518,17 @@ package body SoA.Items is
 
       for GY in 0 .. Backpack_H - 1 loop
          for GX in 0 .. Backpack_W - 1 loop
-            if Gear.Bp_Grid (GX, GY) = U16 (Raw_Idx) then
-               Gear.Bp_Grid (GX, GY) := Invalid_Idx_U16;
+            if (Gear.Bp_Grid (GX, GY) = U16 (Raw_Idx)) /=
+              (GX in Old_X .. Old_X + IW - 1 and then GY in Old_Y .. Old_Y + IH - 1)
+            then
+               return;
             end if;
+         end loop;
+      end loop;
+
+      for DY in 0 .. IH - 1 loop
+         for DX in 0 .. IW - 1 loop
+            Gear.Bp_Grid (Old_X + DX, Old_Y + DY) := Invalid_Idx_U16;
          end loop;
       end loop;
 

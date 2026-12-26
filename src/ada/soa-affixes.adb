@@ -208,28 +208,40 @@ package body SoA.Affixes is
       case Lang is
          when Lang_EN =>
             case Id is
-               when 1..2  => Out_Name := Make_BStr ("Quickened");
+               when 1     => Out_Name := Make_BStr ("Quickened");
+               when 2     => Out_Name := Make_BStr ("Fleet");
                when 3     => Out_Name := Make_BStr ("Steadfast");
-               when 4..5  => Out_Name := Make_BStr ("Featherlight");
+               when 4     => Out_Name := Make_BStr ("Featherlight");
+               when 5     => Out_Name := Make_BStr ("Weightless");
                when 6     => Out_Name := Make_BStr ("Glacial");
                when 7     => Out_Name := Make_BStr ("Emberforged");
                when 8     => Out_Name := Make_BStr ("Chromatic");
                when 9     => Out_Name := Make_BStr ("Crushing");
+               when 10    => Out_Name := Make_BStr ("Deft");
                when 11    => Out_Name := Make_BStr ("Bloodthirsty");
+               when 12    => Out_Name := Make_BStr ("Mana-Drinking");
+               when 13    => Out_Name := Make_BStr ("Duelist's");
+               when 14    => Out_Name := Make_BStr ("Vampiric");
                when 15    => Out_Name := Make_BStr ("Archmage's");
                when 16    => Out_Name := Make_BStr ("Shadowstep");
                when others => Out_Name := Make_BStr ("Veteran's");
             end case;
          when Lang_DE =>
             case Id is
-               when 1..2  => Out_Name := Make_BStr ("Flinker");
+               when 1     => Out_Name := Make_BStr ("Flinker");
+               when 2     => Out_Name := Make_BStr ("Rascher");
                when 3     => Out_Name := Make_BStr ("Standhafter");
-               when 4..5  => Out_Name := Make_BStr ("Federleichter");
+               when 4     => Out_Name := Make_BStr ("Federleichter");
+               when 5     => Out_Name := Make_BStr ("Schwereloser");
                when 6     => Out_Name := Make_BStr ("Eisiger");
                when 7     => Out_Name := Make_BStr ("Glutgeschmiedeter");
                when 8     => Out_Name := Make_BStr ("Prismatischer");
                when 9     => Out_Name := Make_BStr ("Zerschmetternder");
+               when 10    => Out_Name := Make_BStr ("Geschickter");
                when 11    => Out_Name := Make_BStr ("Blutdürstiger");
+               when 12    => Out_Name := Make_BStr ("Manazehrender");
+               when 13    => Out_Name := Make_BStr ("Duellanten-");
+               when 14    => Out_Name := Make_BStr ("Vampirischer");
                when 15    => Out_Name := Make_BStr ("Erzmagier-");
                when 16    => Out_Name := Make_BStr ("Schattenschritt-");
                when others => Out_Name := Make_BStr ("Veteranen-");
@@ -245,9 +257,19 @@ package body SoA.Affixes is
                when 1      => Out_Name := Make_BStr ("of Alacrity");
                when 2      => Out_Name := Make_BStr ("of Balance");
                when 3      => Out_Name := Make_BStr ("of Ease");
+               when 4      => Out_Name := Make_BStr ("of Warding");
+               when 5      => Out_Name := Make_BStr ("of Frost");
+               when 6      => Out_Name := Make_BStr ("of Embers");
+               when 7      => Out_Name := Make_BStr ("of the Prism");
                when 8      => Out_Name := Make_BStr ("of the Leech");
                when 9      => Out_Name := Make_BStr ("of Sundering");
-               when 11..12 => Out_Name := Make_BStr ("of Casting");
+               when 10     => Out_Name := Make_BStr ("of Mana Siphoning");
+               when 11     => Out_Name := Make_BStr ("of Casting");
+               when 12     => Out_Name := Make_BStr ("of Quickcasting");
+               when 13     => Out_Name := Make_BStr ("of Mending");
+               when 14     => Out_Name := Make_BStr ("of Precision");
+               when 15     => Out_Name := Make_BStr ("of Shadows");
+               when 16     => Out_Name := Make_BStr ("of Vigilance");
                when others => Out_Name := Make_BStr ("of Avalon");
             end case;
          when Lang_DE =>
@@ -255,9 +277,19 @@ package body SoA.Affixes is
                when 1      => Out_Name := Make_BStr ("der Schnelligkeit");
                when 2      => Out_Name := Make_BStr ("des Gleichgewichts");
                when 3      => Out_Name := Make_BStr ("der Leichtigkeit");
+               when 4      => Out_Name := Make_BStr ("der Wehr");
+               when 5      => Out_Name := Make_BStr ("des Frostes");
+               when 6      => Out_Name := Make_BStr ("der Glut");
+               when 7      => Out_Name := Make_BStr ("des Prismas");
                when 8      => Out_Name := Make_BStr ("des Lebensraubs");
                when 9      => Out_Name := Make_BStr ("der Verwüstung");
-               when 11..12 => Out_Name := Make_BStr ("der Zauberkunst");
+               when 10     => Out_Name := Make_BStr ("des Manaraubs");
+               when 11     => Out_Name := Make_BStr ("der Zauberkunst");
+               when 12     => Out_Name := Make_BStr ("des Schnellzaubers");
+               when 13     => Out_Name := Make_BStr ("der Genesung");
+               when 14     => Out_Name := Make_BStr ("der Präzision");
+               when 15     => Out_Name := Make_BStr ("der Schatten");
+               when 16     => Out_Name := Make_BStr ("der Wachsamkeit");
                when others => Out_Name := Make_BStr ("von Avalon");
             end case;
       end case;
@@ -265,19 +297,33 @@ package body SoA.Affixes is
 
    procedure Get_Socket_Name (Socket_Id : U8; Lang : Lang_Kind; Out_Name : out BStr) is
    begin
-      if Socket_Id >= 17 then
-         Out_Name := Make_BStr (if Lang = Lang_DE then "Eurale-Edelstein" else "Eurale Gem");
-         return;
-      end if;
       case Socket_Id is
          when 1  => Out_Name := Make_BStr (if Lang = Lang_DE then "Thal-Rune" else "Thal Rune");
          when 2  => Out_Name := Make_BStr (if Lang = Lang_DE then "Ral-Rune" else "Ral Rune");
          when 3  => Out_Name := Make_BStr (if Lang = Lang_DE then "Tir-Rune" else "Tir Rune");
          when 4  => Out_Name := Make_BStr (if Lang = Lang_DE then "El-Rune" else "El Rune");
+         when 5  => Out_Name := Make_BStr (if Lang = Lang_DE then "Nef-Rune" else "Nef Rune");
          when 6  => Out_Name := Make_BStr (if Lang = Lang_DE then "Sol-Rune" else "Sol Rune");
+         when 7  => Out_Name := Make_BStr (if Lang = Lang_DE then "Ort-Rune" else "Ort Rune");
+         when 8  => Out_Name := Make_BStr (if Lang = Lang_DE then "Eth-Rune" else "Eth Rune");
          when 9  => Out_Name := Make_BStr (if Lang = Lang_DE then "Shael-Rune" else "Shael Rune");
+         when 10 => Out_Name := Make_BStr (if Lang = Lang_DE then "Dol-Rune" else "Dol Rune");
          when 11 => Out_Name := Make_BStr (if Lang = Lang_DE then "Hel-Rune" else "Hel Rune");
+         when 12 => Out_Name := Make_BStr (if Lang = Lang_DE then "Io-Rune" else "Io Rune");
+         when 13 => Out_Name := Make_BStr (if Lang = Lang_DE then "Lum-Rune" else "Lum Rune");
+         when 14 => Out_Name := Make_BStr (if Lang = Lang_DE then "Ko-Rune" else "Ko Rune");
+         when 15 => Out_Name := Make_BStr (if Lang = Lang_DE then "Fal-Rune" else "Fal Rune");
          when 16 => Out_Name := Make_BStr (if Lang = Lang_DE then "Jah-Rune" else "Jah Rune");
+         when 17 => Out_Name := Make_BStr (if Lang = Lang_DE then "Rubin" else "Ruby");
+         when 18 => Out_Name := Make_BStr (if Lang = Lang_DE then "Glutstein" else "Ember");
+         when 19 => Out_Name := Make_BStr (if Lang = Lang_DE then "Saphir" else "Sapphire");
+         when 20 => Out_Name := Make_BStr (if Lang = Lang_DE then "Smaragd" else "Emerald");
+         when 21 => Out_Name := Make_BStr (if Lang = Lang_DE then "Topas" else "Topaz");
+         when 22 => Out_Name := Make_BStr ("Amethyst");
+         when 23 => Out_Name := Make_BStr ("Onyx");
+         when 24 => Out_Name := Make_BStr (if Lang = Lang_DE then "Diamant" else "Diamond");
+         when 25 .. U8'Last =>
+            Out_Name := Make_BStr (if Lang = Lang_DE then "Eurale-Edelstein" else "Eurale Gem");
          when others => Out_Name := Make_BStr (if Lang = Lang_DE then "Thance-Rune" else "Thance Rune");
       end case;
    end Get_Socket_Name;

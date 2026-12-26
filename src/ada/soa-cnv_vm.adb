@@ -4,15 +4,26 @@ package body SoA.Cnv_VM is
    Op_Rsp_Begin         : constant U8 := 3;
    Op_Rsp_Cond_All_Ttl  : constant U8 := 4;
    Op_Rsp_Cond_One_Ttl  : constant U8 := 5;
+   Op_Rsp_Cond_Stat     : constant U8 := 6;
+   Op_Rsp_Cond_Item     : constant U8 := 7;
+   Op_Rsp_Cond_Worn     : constant U8 := 8;
    Op_Rsp_Cond_Chapter  : constant U8 := 9;
    Op_Rsp_Text          : constant U8 := 10;
    Op_Add_Title         : constant U8 := 12;
    Op_Remove_Title      : constant U8 := 13;
    Op_Give_Item         : constant U8 := 14;
    Op_Take_Item         : constant U8 := 15;
+   Op_Remove_Item       : constant U8 := 16;
+   Op_If_Title          : constant U8 := 17;
+   Op_If_Not_Title      : constant U8 := 18;
+   Op_If_Item           : constant U8 := 19;
+   Op_If_Not_Item       : constant U8 := 20;
+   Op_Endif             : constant U8 := 21;
+   Op_Else              : constant U8 := 22;
    Op_Load_Map          : constant U8 := 23;
    Op_Add_Quest         : constant U8 := 24;
    Op_Remove_Quest      : constant U8 := 25;
+   Op_Adventure         : constant U8 := 26;
    Op_Merchant          : constant U8 := 27;
    Op_Train             : constant U8 := 28;
    Op_Add_Party         : constant U8 := 29;
@@ -24,6 +35,43 @@ package body SoA.Cnv_VM is
    Op_Class_Switch      : constant U8 := 36;
    Op_Rsp_Cond_Neg      : constant U8 := 37;
    Op_Rsp_Next_Node     : constant U8 := 38;
+
+   function Operand (Ins : Cnv_Instr) return U32 is
+     (U32 (Ins.Arg_Val) + U32 (Ins.Arg_Type) * 65536);
+
+   function Has_Item
+     (VM : Cnv_VM_State; Conditions : Condition_State; Id : U16;
+      Worn_Only : Boolean := False) return Boolean
+   is
+      Worn_Count : Natural := 0;
+      Bag_Count  : Natural := 0;
+   begin
+      if Id = Invalid_Idx_U16 then return False; end if;
+      for Item of Conditions.Worn loop
+         if Item = Id then Worn_Count := Worn_Count + 1; end if;
+      end loop;
+      for Item of Conditions.Backpack loop
+         if Item = Id then Bag_Count := Bag_Count + 1; end if;
+      end loop;
+      for K in 0 .. Natural (VM.Queued_Action_Count) - 1 loop
+         declare
+            Ins : Cnv_Instr renames VM.Queued_Actions (K);
+         begin
+            if Ins.Arg_Val = Id then
+               if Ins.Op = Op_Give_Item then
+                  Bag_Count := Bag_Count + 1;
+               elsif Ins.Op in Op_Take_Item | Op_Remove_Item then
+                  if Bag_Count > 0 then
+                     Bag_Count := Bag_Count - 1;
+                  elsif Worn_Count > 0 then
+                     Worn_Count := Worn_Count - 1;
+                  end if;
+               end if;
+            end if;
+         end;
+      end loop;
+      return (if Worn_Only then Worn_Count > 0 else Worn_Count + Bag_Count > 0);
+   end Has_Item;
 
    function Owns_Title (VM : Cnv_VM_State; Id : U32) return Boolean is
      (if Id < 4096 then
@@ -59,6 +107,60 @@ package body SoA.Cnv_VM is
       end if;
    end Set_Owned_Title;
 
+   type Response_Condition is record
+      All_Match : Boolean := True;
+      One_Seen  : Boolean := False;
+      One_Match : Boolean := False;
+      Negate    : Boolean := False;
+   end record;
+
+   procedure Eval_Cond
+     (VM : Cnv_VM_State; Conditions : Condition_State; Chapter_Id : U16;
+      Ins : Cnv_Instr; R : in out Response_Condition)
+   is
+      Match, One : Boolean := False;
+      V, Limit : I32;
+      Stat : constant Natural := Natural (Ins.Arg_Type mod 128);
+   begin
+      case Ins.Op is
+         when Op_Rsp_Cond_Neg => R.Negate := True; return;
+         when Op_Rsp_Cond_All_Ttl | Op_Rsp_Cond_One_Ttl =>
+            Match := Owns_Title (VM, Operand (Ins));
+            One := Ins.Op = Op_Rsp_Cond_One_Ttl;
+         when Op_Rsp_Cond_Chapter =>
+            Match := Ins.Arg_Val <= Chapter_Id;
+            One := Ins.Arg_Type = 1;
+         when Op_Rsp_Cond_Item | Op_Rsp_Cond_Worn =>
+            Match := Has_Item (VM, Conditions, Ins.Arg_Val, Ins.Op = Op_Rsp_Cond_Worn);
+            One := Ins.Arg_Type = 1;
+         when Op_Rsp_Cond_Stat =>
+            One := Ins.Arg_Type >= 128 and then Ins.Arg_Type /= 255;
+            if Stat in 126 .. 127 then
+               Match := Conditions.In_Party;
+            elsif Stat in Conditions.Stats'Range then
+               V := Conditions.Stats (Stat);
+               Limit := I32 (Ins.Arg_Val mod 4096);
+               if Limit >= 2048 then Limit := Limit - 4096; end if;
+               Match := (case Ins.Arg_Val / 4096 is
+                            when 1 => V > Limit,
+                            when 2 => V < Limit,
+                            when 3 => V = Limit,
+                            when 4 => V >= Limit,
+                            when 5 => V <= Limit,
+                            when others => False);
+            end if;
+         when others => return;
+      end case;
+      Match := Match xor R.Negate;
+      R.Negate := False;
+      if One then
+         R.One_Seen := True;
+         R.One_Match := R.One_Match or Match;
+      else
+         R.All_Match := R.All_Match and Match;
+      end if;
+   end Eval_Cond;
+
    procedure Clear_Actions (VM : in out Cnv_VM_State) is
    begin
       VM.Quest_Added        := 0;
@@ -85,11 +187,11 @@ package body SoA.Cnv_VM is
    begin
       case Ins.Op is
          --  Op_Add_Title (12) through Op_Spawn (47) are queued for Apply_Cnv_Effects.
-         when Op_Add_Title | Op_Remove_Title | Op_Give_Item | Op_Take_Item |
+         when Op_Add_Title | Op_Remove_Title | Op_Give_Item | Op_Take_Item | Op_Remove_Item |
               Op_Load_Map | Op_Add_Quest | Op_Remove_Quest | Op_Merchant |
               Op_Train | Op_Add_Party | Op_Remove_Party | Op_Show_Msg |
               Op_Bridge_Imprison | Op_Chronicle_Enter | Op_Chronicle_Exit |
-              Op_Class_Switch | Op_Set_Prop .. Op_Spawn => null;
+              Op_Class_Switch | Op_Adventure | Op_Set_Prop .. Op_Spawn => null;
          when others => return;
       end case;
       if Natural (VM.Queued_Action_Count) >= VM.Queued_Actions'Length then
@@ -104,7 +206,7 @@ package body SoA.Cnv_VM is
             VM.Title_Removed := V24;
             Set_Owned_Title (VM, V24, False);
          when Op_Give_Item       => VM.Gave_Item := U32 (Ins.Arg_Val);
-         when Op_Take_Item       => VM.Took_Item := U32 (Ins.Arg_Val);
+         when Op_Take_Item | Op_Remove_Item => VM.Took_Item := U32 (Ins.Arg_Val);
          when Op_Load_Map        => VM.Pending_Map_Str_Id := V24;
          when Op_Add_Quest       => VM.Quest_Added := V24;
          when Op_Remove_Quest    => VM.Quest_Removed := V24;
@@ -121,13 +223,44 @@ package body SoA.Cnv_VM is
          when Op_Chronicle_Enter => VM.Chronicle_Enter := True;
          when Op_Chronicle_Exit  => VM.Chronicle_Exit := True;
          when Op_Class_Switch    => VM.Class_Switched := True;
-         --  Op_Add_Title (line 99) is already handled and queued below.
-         when Op_Set_Prop .. Op_Spawn => null;
+         when Op_Adventure | Op_Set_Prop .. Op_Spawn => null;
          when others             => return;
       end case;
       VM.Queued_Actions (Natural (VM.Queued_Action_Count)) := Ins;
       VM.Queued_Action_Count := VM.Queued_Action_Count + 1;
    end Run_Script_Op;
+
+   type Branch_Stack is array (1 .. 32) of Boolean;
+
+   procedure Run_Script
+     (VM : in out Cnv_VM_State; Conditions : Condition_State; Ins : Cnv_Instr;
+      Branches : in out Branch_Stack; Depth : in out Natural; Ok : in out Boolean)
+   is
+      Enabled : constant Boolean := Depth = 0 or else Branches (Depth);
+      Parent  : constant Boolean := Depth < 2 or else Branches (Depth - 1);
+   begin
+      case Ins.Op is
+         when Op_If_Title .. Op_If_Not_Item =>
+            if Depth = Branches'Last then Ok := False; return; end if;
+            Depth := Depth + 1;
+            Branches (Depth) := Enabled and then
+              (case Ins.Op is
+                  when Op_If_Title => Owns_Title (VM, Operand (Ins)),
+                  when Op_If_Not_Title => not Owns_Title (VM, Operand (Ins)),
+                  when Op_If_Item => Has_Item (VM, Conditions, Ins.Arg_Val),
+                  when others => not Has_Item (VM, Conditions, Ins.Arg_Val));
+         when Op_Else =>
+            if Depth = 0 then Ok := False;
+            else Branches (Depth) := Parent and then not Enabled;
+            end if;
+         when Op_Endif =>
+            if Depth = 0 then Ok := False;
+            else Depth := Depth - 1;
+            end if;
+         when others =>
+            if Enabled then Run_Script_Op (VM, Ins); end if;
+      end case;
+   end Run_Script;
 
    procedure Read_Valid_Node
      (Base     : System.Address;
@@ -159,11 +292,15 @@ package body SoA.Cnv_VM is
       Size    : U64;
       VM      : in out Cnv_VM_State;
       Node    : Pak_Cnv_Node;
-      Start_K : U32)
+      Start_K : U32;
+      Conditions : Condition_State;
+      Ok : out Boolean)
    is
       Ins : Cnv_Instr;
-      Ok  : Boolean;
+      Branches : Branch_Stack := (others => False);
+      Depth : Natural := 0;
    begin
+      Ok := False;
       if Start_K >= Node.Instr_Count then
          return;
       end if;
@@ -172,9 +309,11 @@ package body SoA.Cnv_VM is
          for K in Start_K + 1 .. Node.Instr_Count - 1 loop
             Read_Cnv_Instr (Base, Size, VM.Entry_Rec, Node.Instr_Start + K, Ins, Ok);
             exit when not Ok or else Ins.Op = Op_Rsp_Begin or else Ins.Op = Op_Rsp_Next_Node;
-            Run_Script_Op (VM, Ins);
+            Run_Script (VM, Conditions, Ins, Branches, Depth, Ok);
+            if not Ok then return; end if;
          end loop;
       end if;
+      Ok := Ok and then Depth = 0 and then not VM.Capacity_Exceeded;
    end Run_Response;
 
    procedure Enter_Node
@@ -183,26 +322,23 @@ package body SoA.Cnv_VM is
       VM           : in out Cnv_VM_State;
       Node_Idx     : U32;
       Chapter_Id   : U16;
-      Depth        : Natural;
+      Conditions   : Condition_State;
       Ok           : out Boolean)
    is
       Node         : Pak_Cnv_Node;
       Ins          : Cnv_Instr;
       Inst_Ok      : Boolean;
       In_Rsp       : Boolean := False;
-      Cond_Ok      : Boolean := True;
-      One_Seen     : Boolean := False;
-      One_Match    : Boolean := False;
-      Next_Neg     : Boolean := False;
+      Cond         : Response_Condition;
       Rsp_Text     : U32 := 0;
-      Tid24        : U32;
-      Cond_Val      : Boolean;
+      Branches     : Branch_Stack := (others => False);
+      Depth        : Natural := 0;
       Slot          : Natural;
       Cur_Rsp_Start : U32 := 0;
    begin
       Ok := False;
-      if Depth > 8 or else Node_Idx >= VM.Entry_Rec.Node_Count then
-         VM.Active := False;
+      VM.Active := False;
+      if VM.Capacity_Exceeded or else Node_Idx >= VM.Entry_Rec.Node_Count then
          return;
       end if;
 
@@ -226,61 +362,50 @@ package body SoA.Cnv_VM is
             exit when not Inst_Ok;
 
             if Ins.Op = Op_Rsp_Begin then
+               if Depth /= 0 then return; end if;
                Cur_Rsp_Start := K;
                In_Rsp    := True;
-               Cond_Ok   := True;
-               One_Seen  := False;
-               One_Match := False;
-               Next_Neg  := False;
+               Cond     := (others => <>);
                Rsp_Text  := 0;
             elsif In_Rsp then
                case Ins.Op is
-                  when Op_Rsp_Cond_Neg =>
-                     Next_Neg := True;
-                  when Op_Rsp_Cond_All_Ttl | Op_Rsp_Cond_One_Ttl | Op_Rsp_Cond_Chapter =>
-                     if Ins.Op = Op_Rsp_Cond_Chapter then
-                        Cond_Val := Ins.Arg_Val <= Chapter_Id;
-                     else
-                        Tid24 := U32 (Ins.Arg_Val) + U32 (Ins.Arg_Type) * 65536;
-                        Cond_Val := Owns_Title (VM, Tid24);
-                     end if;
-                     Cond_Val := Cond_Val xor Next_Neg;
-                     Next_Neg := False;
-                     if Ins.Op = Op_Rsp_Cond_One_Ttl then
-                        One_Seen := True;
-                        One_Match := One_Match or Cond_Val;
-                     else
-                        Cond_Ok := Cond_Ok and Cond_Val;
-                     end if;
                   when Op_Rsp_Text =>
-                     Rsp_Text := U32 (Ins.Arg_Val) + U32 (Ins.Arg_Type) * 65536;
+                     Rsp_Text := Operand (Ins);
                   when Op_Rsp_Next_Node =>
-                     if One_Seen and then not One_Match then
-                        Cond_Ok := False;
-                     end if;
-                     if Node_Idx = 0 and then Node.Say_Str_Id = 0 and then Rsp_Text = 0 then
-                        if Cond_Ok and then U32 (Ins.Arg_Val) < VM.Entry_Rec.Node_Count and then Ins.Arg_Val /= 0 then
-                           Run_Response (Base, Size, VM, Node, Cur_Rsp_Start);
-                           Enter_Node (Base, Size, VM, U32 (Ins.Arg_Val), Chapter_Id, Depth + 1, Ok);
+                     if Cond.All_Match and then (not Cond.One_Seen or else Cond.One_Match) then
+                        if Node_Idx = 0 and then Node.Say_Str_Id = 0 and then Rsp_Text = 0 then
+                           if Ins.Arg_Val = 0 or else
+                             (Ins.Arg_Val /= Invalid_Idx_U16 and then
+                              U32 (Ins.Arg_Val) >= VM.Entry_Rec.Node_Count)
+                           then return; end if;
+                           Run_Response (Base, Size, VM, Node, Cur_Rsp_Start, Conditions, Inst_Ok);
+                           if not Inst_Ok then return; end if;
+                           if Ins.Arg_Val = Invalid_Idx_U16 then Ok := True;
+                           else
+                              Enter_Node (Base, Size, VM, U32 (Ins.Arg_Val), Chapter_Id, Conditions, Ok);
+                           end if;
                            return;
+                        elsif VM.Choice_Count < Max_Choices and then
+                          (Ins.Arg_Val = Invalid_Idx_U16 or else U32 (Ins.Arg_Val) < VM.Entry_Rec.Node_Count)
+                        then
+                           Slot := Natural (VM.Choice_Count);
+                           VM.Choice_Text_Ids (Slot) := Rsp_Text;
+                           VM.Choice_Next_Nodes (Slot) := U32 (Ins.Arg_Val);
+                           VM.Last_Choice_Start (Slot) := Cur_Rsp_Start;
+                           VM.Choice_Count := VM.Choice_Count + 1;
                         end if;
-                     elsif Cond_Ok and then VM.Choice_Count < Max_Choices then
-                        Slot := Natural (VM.Choice_Count);
-                        VM.Choice_Text_Ids (Slot) := Rsp_Text;
-                        VM.Choice_Next_Nodes (Slot) := U32 (Ins.Arg_Val);
-                        VM.Last_Choice_Start (Slot) := Cur_Rsp_Start;
-                        VM.Choice_Count := VM.Choice_Count + 1;
                      end if;
                      In_Rsp := False;
                   when others =>
-                     null;
+                     Eval_Cond (VM, Conditions, Chapter_Id, Ins, Cond);
                end case;
             else
-               Run_Script_Op (VM, Ins);
+               Run_Script (VM, Conditions, Ins, Branches, Depth, Inst_Ok);
+               exit when not Inst_Ok or else VM.Capacity_Exceeded;
             end if;
          end loop;
       end if;
-      if not Inst_Ok then
+      if not Inst_Ok or else In_Rsp or else Depth /= 0 or else VM.Capacity_Exceeded then
          VM.Active := False;
          Ok := False;
          return;
@@ -292,8 +417,8 @@ package body SoA.Cnv_VM is
          VM.Choice_Next_Nodes (0) := 16#FFFF#;
       end if;
 
-      VM.Active := True;
-      Ok := not VM.Capacity_Exceeded;
+      VM.Active := VM.Say_Str_Id /= 0 or else VM.Choice_Count > 0;
+      Ok := True;
    end Enter_Node;
 
    procedure Open_Conversation
@@ -321,7 +446,8 @@ package body SoA.Cnv_VM is
       Chapter_Id   : U16;
       Has_Title_Id : U32;
       Owned_Titles : Title_Bitset;
-      Ok           : out Boolean)
+      Ok           : out Boolean;
+      Conditions   : Condition_State := (others => <>))
    is
       Ent   : Pak_Cnv_Entry;
       Found : Boolean;
@@ -337,7 +463,12 @@ package body SoA.Cnv_VM is
          return;
       end if;
       VM.Entry_Rec := Ent;
-      Enter_Node (Base, Size, VM, 0, Chapter_Id, 0, Ok);
+      Enter_Node (Base, Size, VM, 0, Chapter_Id, Conditions, Ok);
+      if not Ok then
+         Clear_Actions (VM);
+         VM.Owned_Titles := Owned_Titles;
+         VM.Extra_Added := (others => 0);
+      end if;
    end Open_Conversation_With_Titles;
 
    procedure Open_Conversation_By_Id
@@ -365,7 +496,8 @@ package body SoA.Cnv_VM is
       Chapter_Id   : U16;
       Has_Title_Id : U32;
       Owned_Titles : Title_Bitset;
-      Ok           : out Boolean)
+      Ok           : out Boolean;
+      Conditions   : Condition_State := (others => <>))
    is
       Ent     : Pak_Cnv_Entry;
       Found   : Boolean;
@@ -384,7 +516,12 @@ package body SoA.Cnv_VM is
          return;
       end if;
       VM.Entry_Rec := Ent;
-      Enter_Node (Base, Size, VM, 0, Chapter_Id, 0, Ok);
+      Enter_Node (Base, Size, VM, 0, Chapter_Id, Conditions, Ok);
+      if not Ok then
+         Clear_Actions (VM);
+         VM.Owned_Titles := Owned_Titles;
+         VM.Extra_Added := (others => 0);
+      end if;
    end Open_Conversation_By_Id_With_Titles;
 
    procedure Select_Choice
@@ -395,7 +532,8 @@ package body SoA.Cnv_VM is
       Choice_Idx   : U8;
       Chapter_Id   : U16;
       Has_Title_Id : U32;
-      Ok           : out Boolean)
+      Ok           : out Boolean;
+      Conditions   : Condition_State := (others => <>))
    is
       pragma Unreferenced (Header);
       Next_Node : U32;
@@ -405,11 +543,7 @@ package body SoA.Cnv_VM is
       Inst_Ok   : Boolean;
       Start_K   : U32;
       Work      : Cnv_VM_State := VM;
-      Cond_Ok   : Boolean := True;
-      One_Seen  : Boolean := False;
-      One_Match : Boolean := False;
-      Next_Neg  : Boolean := False;
-      Cond_Val  : Boolean;
+      Cond      : Response_Condition;
       Found_End : Boolean := False;
    begin
       Ok := False;
@@ -445,30 +579,14 @@ package body SoA.Cnv_VM is
                Read_Cnv_Instr (Base, Size, VM.Entry_Rec, Node.Instr_Start + K, Ins, Inst_Ok);
                exit when not Inst_Ok or else Ins.Op = Op_Rsp_Begin;
                case Ins.Op is
-                  when Op_Rsp_Cond_Neg => Next_Neg := True;
-                  when Op_Rsp_Cond_All_Ttl | Op_Rsp_Cond_One_Ttl | Op_Rsp_Cond_Chapter =>
-                     if Ins.Op = Op_Rsp_Cond_Chapter then
-                        Cond_Val := Ins.Arg_Val <= Chapter_Id;
-                     else
-                        Cond_Val := Owns_Title
-                          (Work, U32 (Ins.Arg_Val) + U32 (Ins.Arg_Type) * 65536);
-                     end if;
-                     Cond_Val := Cond_Val xor Next_Neg;
-                     Next_Neg := False;
-                     if Ins.Op = Op_Rsp_Cond_One_Ttl then
-                        One_Seen := True;
-                        One_Match := One_Match or Cond_Val;
-                     else
-                        Cond_Ok := Cond_Ok and Cond_Val;
-                     end if;
                   when Op_Rsp_Next_Node =>
                      Found_End := U32 (Ins.Arg_Val) = Next_Node;
                      exit;
-                  when others => null;
+                  when others => Eval_Cond (Work, Conditions, Chapter_Id, Ins, Cond);
                end case;
             end loop;
          end if;
-         if not Found_End or else not Cond_Ok or else (One_Seen and then not One_Match) then
+         if not Found_End or else not Cond.All_Match or else (Cond.One_Seen and then not Cond.One_Match) then
             return;
          end if;
       elsif Start_K /= 16#FFFF_FFFF# or else Next_Node /= 16#FFFF# then
@@ -477,13 +595,14 @@ package body SoA.Cnv_VM is
 
       Clear_Actions (Work);
       if Start_K /= 16#FFFF_FFFF# then
-         Run_Response (Base, Size, Work, Node, Start_K);
+         Run_Response (Base, Size, Work, Node, Start_K, Conditions, Inst_Ok);
+         if not Inst_Ok then return; end if;
       end if;
       if Next_Node = 16#FFFF# then
          Work.Active := False;
          Ok := not Work.Capacity_Exceeded;
       else
-         Enter_Node (Base, Size, Work, Next_Node, Chapter_Id, 0, Ok);
+         Enter_Node (Base, Size, Work, Next_Node, Chapter_Id, Conditions, Ok);
       end if;
       if Ok and then not Work.Capacity_Exceeded then
          VM := Work;
@@ -501,13 +620,14 @@ package body SoA.Cnv_VM is
       Chapter_Id   : U16;
       Has_Title_Id : U32;
       Owned_Titles : Title_Bitset;
-      Ok           : out Boolean)
+      Ok           : out Boolean;
+      Conditions   : Condition_State := (others => <>))
    is
       Work : Cnv_VM_State := VM;
    begin
       Work.Owned_Titles := Owned_Titles;
       Select_Choice (Base, Size, Header, Work, Choice_Idx, Chapter_Id,
-                     Has_Title_Id, Ok);
+                     Has_Title_Id, Ok, Conditions);
       if Ok then
          VM := Work;
       end if;

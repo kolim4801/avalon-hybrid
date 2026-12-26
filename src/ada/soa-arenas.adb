@@ -15,8 +15,10 @@ package body SoA.Arenas is
    Level_Generation : U16 := 1;
    Reset_Counter    : U32 := 0;
 
-   function Valid_Range (Base : Address; Size : U64) return Boolean is
+   function Valid_Range
+     (Base : Address; Size : U64; Alignment : Integer_Address) return Boolean is
      (Base /= Null_Address
+      and then To_Integer (Base) mod Alignment = 0
       and then Size <= U64 (Storage_Offset'Last)
       and then Size <= U64 (Integer_Address'Last - To_Integer (Base)));
 
@@ -59,14 +61,22 @@ package body SoA.Arenas is
       if Static_Sz < Static_Cap_Min
         or else Save_Sz < Save_Cap_Min
         or else Level_Sz < Level_Cap_Min
-        or else not Valid_Range (Static_Ptr, Static_Sz)
-        or else not Valid_Range (Save_Ptr, Save_Sz)
-        or else not Valid_Range (Level_Ptr, Level_Sz)
+        or else not Valid_Range (Static_Ptr, Static_Sz, U32'Alignment)
+        or else not Valid_Range (Save_Ptr, Save_Sz, U64'Alignment)
+        or else not Valid_Range (Level_Ptr, Level_Sz, U32'Alignment)
         or else Overlap (Static_Ptr, Save_Ptr, Static_Sz, Save_Sz)
         or else Overlap (Static_Ptr, Level_Ptr, Static_Sz, Level_Sz)
         or else Overlap (Save_Ptr, Level_Ptr, Save_Sz, Level_Sz)
       then
          Arenas_Ready := False;
+         Static_Base := Null_Address;
+         Save_Base := Null_Address;
+         Level_Base := Null_Address;
+         Static_Size := 0;
+         Save_Size := 0;
+         Level_Size := 0;
+         Level_Generation := 1;
+         Reset_Counter := 0;
          Ok := False;
          return;
       end if;

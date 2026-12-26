@@ -78,6 +78,7 @@ typedef struct SoaSdlPlatform {
     uint32_t held_dirs;
     uint32_t pad_buttons_held;
     uint32_t ui_nav_edges;
+    int8_t wheel_delta;
     uint32_t nav_repeat_next_ms;
     uint8_t nav_dir_held;
     bool pad_cursor_active;

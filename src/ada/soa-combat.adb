@@ -50,7 +50,8 @@ package body SoA.Combat is
       Base      : Entity_Record;
       Gear      : Hero_Gear_State;
       Combat_On : Boolean;
-      Out_Stat  : out Combat_State)
+      Out_Stat  : out Combat_State;
+      Timed_Shadow : Boolean := False)
    is
       Tot : Gear_Totals;
       S   : Combat_State;
@@ -105,6 +106,7 @@ package body SoA.Combat is
       S.CTC_Flame_Pct := Tot.CTC_Flame_Pct;
       S.Grants_Shadow := Tot.Grants_Shadow;
       S.Grants_Flame_Thorns := Tot.Grants_Flame_Thorns;
+      S.Shadow_Active := S.Grants_Shadow or else Timed_Shadow;
       S.Breakpoints := Compute_Breakpoints (S);
       if Raw_Attack_Recovery > Max_Attack_Recovery then
          --  Include the steps hidden by the cap while the raw recovery is available.
@@ -172,40 +174,45 @@ package body SoA.Combat is
       end loop;
    end Recalculate_Combat_Details;
 
-   procedure Apply_Hit
+   function Proc_Damage
+     (Ruleset : Ruleset_Mode; Stat : Combat_State; Seed : U16;
+      Frost : Boolean) return I64
+   is
+      Roll : constant U16 := Seed mod 100;
+   begin
+      if Ruleset = ARPG_D2 then
+         if Frost and then Roll < U16 (Stat.CTC_Frost_Pct) then
+            return I64'Max (0, 12 + I64 (Stat.Spell_Ranks) * 4);
+         elsif not Frost and then (Roll + 37) mod 100 < U16 (Stat.CTC_Flame_Pct) then
+            return I64'Max (0, 15 + I64 (Stat.Spell_Ranks) * 5);
+         end if;
+      end if;
+      return 0;
+   end Proc_Damage;
+
+   procedure Resolve_Hit
      (Ruleset       : Ruleset_Mode;
       Attacker_Stat : Combat_State;
       Attacker_Seed : U16;
       Attacker      : in out Entity_Record;
       Defender      : in out Entity_Record;
-      Base_Dmg      : I32;
+      Base_Dmg      : I64;
       Stun_Ticks    : I32;
       Is_Melee      : Boolean;
       Final_Dmg     : out I32;
       Triggered_CC  : out I32)
    is
-      Dmg     : I64 := I64 (I32'Max (0, Base_Dmg));
+      Dmg     : I64 := I64'Max (0, Base_Dmg);
       Old_Target_Hp : constant I32 := I32'Max (0, Defender.Hp);
       Actual_Dmg : I32;
       CC      : I32 := I32'Max (0, Stun_Ticks);
       Roll_V  : constant U16 := Attacker_Seed mod 100;
       DR_Shift: Natural;
    begin
-      if Ruleset = ARPG_D2 then
-         if Attacker_Stat.Crushing_Blow_Pct > 0 and then
-            I32 (Roll_V) < Attacker_Stat.Crushing_Blow_Pct and then
-            Defender.Hp > 0
-         then
-            Dmg := Dmg + I64'Max (1, I64 (Old_Target_Hp) / (if Defender.Is_Unique_Boss then 8 else 4));
-         end if;
-         if Attacker_Stat.CTC_Frost_Pct > 0 and then Roll_V < U16 (Attacker_Stat.CTC_Frost_Pct) then
-            Dmg := Dmg + 12 + I64 (Attacker_Stat.Spell_Ranks) * 4;
-         end if;
-         if Attacker_Stat.CTC_Flame_Pct > 0 and then
-            ((Roll_V + 37) mod 100) < U16 (Attacker_Stat.CTC_Flame_Pct)
-         then
-            Dmg := Dmg + 15 + I64 (Attacker_Stat.Spell_Ranks) * 5;
-         end if;
+      if Ruleset = ARPG_D2 and then Dmg > 0 and then Old_Target_Hp > 0
+        and then I32 (Roll_V) < Attacker_Stat.Crushing_Blow_Pct
+      then
+         Dmg := Dmg + I64'Max (1, I64 (Old_Target_Hp) / (if Defender.Is_Unique_Boss then 8 else 4));
       end if;
 
       Final_Dmg := I32 (I64'Max (0, I64'Min (I64 (I32'Last), Dmg)));
@@ -253,6 +260,30 @@ package body SoA.Combat is
          Defender.Recovery_Ticks := I32'Max (Defender.Recovery_Ticks, I32 (Defender.CC_Ticks));
       end if;
       Triggered_CC := CC;
+   end Resolve_Hit;
+
+   procedure Apply_Hit
+     (Ruleset       : Ruleset_Mode;
+      Attacker_Stat : Combat_State;
+      Attacker_Seed : U16;
+      Attacker      : in out Entity_Record;
+      Defender      : in out Entity_Record;
+      Base_Dmg      : I32;
+      Stun_Ticks    : I32;
+      Is_Melee      : Boolean;
+      Final_Dmg     : out I32;
+      Triggered_CC  : out I32)
+   is
+      Frost, Flame : I64 := 0;
+   begin
+      if Base_Dmg > 0 then
+         Frost := Proc_Damage (Ruleset, Attacker_Stat, Attacker_Seed, Frost => True);
+         Flame := Proc_Damage (Ruleset, Attacker_Stat, Attacker_Seed, Frost => False);
+      end if;
+      Resolve_Hit (Ruleset, Attacker_Stat, Attacker_Seed, Attacker, Defender,
+        I64 (Base_Dmg) + Frost + Flame,
+        (if Frost > 0 then I32'Max (Stun_Ticks, 15) else Stun_Ticks),
+        Is_Melee, Final_Dmg, Triggered_CC);
    end Apply_Hit;
 
    procedure Apply_Typed_Hit
@@ -273,21 +304,29 @@ package body SoA.Combat is
    is
       Old_Alert : constant U16 := Defender.Alert_Cone_Ticks;
       Old_CC_Count : constant U8 := Defender.CC_Count;
+      Has_Damage : constant Boolean :=
+        (for some C in Dmg_I32_Array_11'Range => Dmg_Min_Arr (C) > 0 or else Dmg_Max_Arr (C) > 0);
+      Frost : constant I64 :=
+        (if Has_Damage then Proc_Damage (Ruleset, Attacker_Stat, Attacker_Seed, Frost => True) else 0);
+      Flame : constant I64 :=
+        (if Has_Damage then Proc_Damage (Ruleset, Attacker_Stat, Attacker_Seed, Frost => False) else 0);
       Total_Dmg : I64 := 0;
       Stun_Ch_Dmg : I64 := 0;
+      Frost_Landed : Boolean := False;
       Hit_Stun_Ticks : I32;
    begin
       for C in Dmg_I32_Array_11'Range loop
          declare
             Lo : constant I32 := I32'Max (0, Dmg_Min_Arr (C));
             Hi : constant I32 := I32'Max (Lo, Dmg_Max_Arr (C));
+            Proc : constant I64 := (case C is when 3 => Flame, when 4 => Frost, when others => 0);
          begin
-            if Hi > 0 then
+            if Hi > 0 or else Proc > 0 then
                declare
                   --  The numerator wraps at 32 bits. The span can reach 2**31.
                   Span : constant U32 := U32 (I64 (Hi) - I64 (Lo) + 1);
                   Roll : constant U32 := U32 (Attacker_Seed) * 1103515245 + U32 (C) * 12345;
-                  Rolled : constant I64 := I64 (Lo) + I64 (Roll mod Span);
+                  Rolled : constant I64 := I64 (Lo) + I64 (Roll mod Span) + Proc;
                   Ch_Dmg : I64 := Rolled;
                begin
                   if C in Res_I32_Array_10'Range then
@@ -301,6 +340,8 @@ package body SoA.Combat is
                   Total_Dmg := Total_Dmg + Ch_Dmg;
                   if C = 9 then
                      Stun_Ch_Dmg := Ch_Dmg;
+                  elsif C = 4 then
+                     Frost_Landed := Frost > 0 and then Ch_Dmg > 0;
                   end if;
                end;
             end if;
@@ -309,10 +350,11 @@ package body SoA.Combat is
 
       Hit_Stun_Ticks := I32 (I64'Min
         (I64 (I32'Last),
-         I64 (Stun_Ticks) + (if Stun_Ch_Dmg > 0 and then Stun_Ch_Dmg >= I64'Max (1, I64 (Def_Pain_Thr)) then 12 else 0)));
-      Apply_Hit
+         I64 (if Frost_Landed then I32'Max (Stun_Ticks, 15) else Stun_Ticks)
+           + (if Stun_Ch_Dmg >= I64'Max (1, I64 (Def_Pain_Thr)) then 12 else 0)));
+      Resolve_Hit
         (Ruleset, Attacker_Stat, Attacker_Seed, Attacker, Defender,
-         Base_Dmg     => I32 (I64'Min (I64 (I32'Last), Total_Dmg)),
+         Base_Dmg     => Total_Dmg,
          Stun_Ticks   => Hit_Stun_Ticks,
          Is_Melee     => Is_Melee,
          Final_Dmg    => Final_Dmg,
@@ -335,7 +377,8 @@ package body SoA.Combat is
    is
    begin
       if (E.Recovery_Ticks > 0 or else E.CC_Ticks > 0) and then Input_Bit /= 0 then
-         E.Buffered_Input := Input_Bit;
+         --  Keep one action even when several edges arrive on the same tick.
+         E.Buffered_Input := Input_Bit and (0 - Input_Bit);
       end if;
    end Buffer_Action_During_Stun;
 

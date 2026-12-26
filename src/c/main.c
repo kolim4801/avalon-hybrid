@@ -768,6 +768,8 @@ int main(int argc, char **argv)
 
     SoaPakMapping pak = {0};
     if (!soa_pak_open(&pak, pak_path)) { munmap(slab, SOA_SLAB_BYTES); return 1; }
+    const uint32_t intro_theme_id = soa_pak_find_asset_by_name(&pak, "artlib/resources/audio/theme/introtitle.mp3");
+    const uint32_t credits_theme_id = soa_pak_find_asset_by_name(&pak, "artlib/resources/audio/theme/creditsfull.mp3");
 
     SoaSharedContext ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -989,7 +991,7 @@ int main(int argc, char **argv)
         uint32_t ent_ids[128] = {0}, prev_ent_ids[128] = {0};
         soa_core_get_state(&st);
         prev_st = st;
-        uint32_t ecnt;
+        uint32_t ecnt = 0u;
         uint32_t prev_ecnt = soa_core_get_entities_with_ids(prev_ent_buf, prev_ent_ids, 128u);
         int32_t init_game_w = ui.border_active ? SOA_43_GAME_W : fb_w;
         int32_t vp_w;
@@ -1001,6 +1003,9 @@ int main(int argc, char **argv)
         cam_fx = clamp_camera(cam_fx, (int32_t)st.map_width * 64 - cam_w);
         cam_fy = clamp_camera(cam_fy, (int32_t)st.map_height * 32 - cam_h);
         uint32_t last_map_idx = st.cur_map_idx, last_lvl_idx = st.lvl_asset_id;
+        bool ent_snap_valid = false;
+        bool ent_diff_cached = false;
+        uint8_t last_music_mode = 0u;
         update_reverb_map(&g_audio, &pak, st.cur_map_name_str_id, reverb_mode);
         uint32_t last_map_id = UINT32_MAX, last_lvl_id = SOA_INVALID_ASSET_ID;
         bool pending_autosave = false; uint32_t autosave_retry_ms = 0u;
@@ -1033,7 +1038,6 @@ int main(int argc, char **argv)
         ui.has_cam_override = true;
         ui.cam_x = (int32_t)cam_fx;
         ui.cam_y = (int32_t)cam_fy;
-        bool prev_presented = false;
         bool prev_cursor_outside_world = true;
         bool prev_cursor_over_hud = false;
         bool cursor_ov_dirty = true;
@@ -1052,7 +1056,7 @@ int main(int argc, char **argv)
             bool idle = sdl.nav_dir_held == 0u && sdl.ui_nav_edges == 0u && pending_edges == 0u && click_count == 0u && ctx.world_idle_can_sleep && !fx_active && !fading &&
                 !camera_settling && !interpolating && !click_ring && !touch_ring &&
                 sdl.toast_text[0] == '\0' && sdl.move_dx == 0 && sdl.move_dy == 0 &&
-                !ui.touch_stick_active && sdl.rstick_dx == 0.0f && sdl.rstick_dy == 0.0f &&
+                !ui.touch_stick_active && sdl.rstick_dx == 0.0f && sdl.rstick_dy == 0.0f && sdl.wheel_delta == 0 &&
                 (sdl.prev_buttons_mask & SOA_IN_MOUSE_L) == 0u;
             bool vsync_paced = !sdl.headless && !kms.scanout_active && sdl.gles_ctx != NULL &&
                                SDL_GL_GetSwapInterval() != 0;
@@ -1065,7 +1069,8 @@ int main(int argc, char **argv)
             if (sdl.headless) {
                 wait_ms = bench_nosleep ? 0 : (idle ? 100 : 8);
             } else {
-                wait_ms = idle ? 100 : ((vsync_paced || prev_idle) ? 0 : (prev_presented ? 1 : 4));
+                bool paced = vsync_paced || kms.scanout_active;
+                wait_ms = idle ? 100 : ((paced || prev_idle) ? 0 : 1);
             }
             SoaInputState input;
             if (!soa_sdl_poll_wait(&sdl, wait_ms, &input, &quit) || quit) break;
@@ -1141,6 +1146,7 @@ int main(int argc, char **argv)
                 }
             }
             ui.nav_edges = sdl.ui_nav_edges;
+            ui.wheel_delta = sdl.wheel_delta;
             ui.typed_count = sdl.typed_count <= sizeof(ui.typed_chars) ? sdl.typed_count : (uint8_t)sizeof(ui.typed_chars);
             if (ui.typed_count) memcpy(ui.typed_chars, sdl.typed_chars, ui.typed_count);
             if (st.screen_mode == SOA_SCREEN_IN_GAME && ui.active_panel == SOA_PANEL_NONE && !st.cnv_active && !st.paused) {
@@ -1148,6 +1154,7 @@ int main(int argc, char **argv)
                 int8_t pre_dy = (ui.touch_stick_active && !ui.touch_scout_mode) ? ui.touch_stick_dy : sdl.move_dy;
                 soa_core_move_dir(pre_dx, pre_dy);
             }
+            bool ui_was_blocking = ui.active_panel != SOA_PANEL_NONE || st.cnv_active;
             bool panel_consumed =
                 soa_ui_handle_input(&ui, ui_edges, click_l && !in_border, game_mx, game_my, &st, &want_quit);
             bool border_interacted = border_consumed &&
@@ -1164,6 +1171,11 @@ int main(int argc, char **argv)
                 (input.mouse_x < border_w || input.mouse_x >= border_w + game_w);
             /* UI actions may have moved, loaded, paused or changed screens. */
             soa_core_get_state(&st);
+            if (ui_was_blocking && ui.active_panel == SOA_PANEL_NONE && !st.cnv_active) {
+                hold_move_armed = false;
+                hold_move_next_ms = 0u;
+            }
+            ui.wheel_delta = 0;
             sdl.pad_cursor_precision = (ui.active_panel != SOA_PANEL_NONE || st.cnv_active || sdl.lt_held);
             bool can_qh_post = st.screen_mode == SOA_SCREEN_IN_GAME && !st.paused &&
                 ui.active_panel == SOA_PANEL_NONE && !st.cnv_active &&
@@ -1198,6 +1210,7 @@ int main(int argc, char **argv)
                         sdl.pad_cursor_active = false;
                     }
                     ui.nav_edges = late_nav;
+                    ui.wheel_delta = 0;
                     ui.typed_count = 0;
                     ui_consumed |= soa_ui_handle_input(&ui, 0u, false, game_mx, game_my, &st, &want_quit);
                     if (want_quit) break;
@@ -1239,7 +1252,7 @@ int main(int argc, char **argv)
                     !ui.touch_stick_active && can_steer && in_world;
                 hold_last_wx = ui.cam_x + game_mx;
                 hold_last_wy = ui.cam_y + game_my;
-                hold_move_next_ms = now_ms + 50u;
+                hold_move_next_ms = now_ms + 40u;
             }
             if ((input.buttons_mask & SOA_IN_MOUSE_L) == 0u) hold_move_armed = false;
             bool hold_moved = false;
@@ -1248,13 +1261,13 @@ int main(int argc, char **argv)
                 (input.pressed_edge_mask & SOA_IN_MOUSE_L) == 0u) {
                 int32_t twx = ui.cam_x + game_mx, twy = ui.cam_y + game_my;
                 int64_t dx = (int64_t)twx - hold_last_wx, dy = (int64_t)twy - hold_last_wy;
-                bool moved_far = (dx >= 12 || dx <= -12 || dy >= 12 || dy <= -12);
-                uint32_t due_ms = moved_far ? hold_move_next_ms : (hold_move_next_ms + 200u);
+                bool moved_far = (dx >= 8 || dx <= -8 || dy >= 8 || dy <= -8);
+                uint32_t due_ms = moved_far ? hold_move_next_ms : (hold_move_next_ms + 120u);
                 if (hold_move_next_ms == 0u || (int32_t)(now_ms - due_ms) >= 0) {
                     soa_core_move_to(twx, twy);
                     hold_last_wx = twx;
                     hold_last_wy = twy;
-                    hold_move_next_ms = now_ms + 50u;
+                    hold_move_next_ms = now_ms + 40u;
                     hold_moved = true;
                 }
             }
@@ -1375,8 +1388,17 @@ int main(int argc, char **argv)
                 SoaCombatFx fx[16];
                 uint32_t fx_count = soa_core_pop_fx(fx, 16u);
                 for (uint32_t i = 0; i < fx_count; ++i) {
+                    uint32_t stack = 0u;
+                    for (uint32_t j = 0; j < 32u && stack < 3u; ++j) {
+                        const SoaFloatingText *active = &fx_ring[j];
+                        int64_t dx = (int64_t)active->world_x - fx[i].x;
+                        int64_t dy = (int64_t)active->world_y - fx[i].y;
+                        if (active->active && now_ms - active->start_ms < 250u &&
+                                dx >= -24 && dx <= 24 && dy >= -20 && dy <= 20) ++stack;
+                    }
                     fx_ring[fx_next] = (SoaFloatingText){
-                        .world_x = fx[i].x, .world_y = fx[i].y, .value = fx[i].value,
+                        .world_x = fx[i].x, .world_y = fx[i].y - (int32_t)(stack * 18u),
+                        .value = fx[i].value,
                         .kind = fx[i].kind, .active = 1u, .start_ms = now_ms };
                     fx_next = (fx_next + 1u) % 32u;
                     if (fx[i].kind <= 2u) {
@@ -1415,8 +1437,38 @@ int main(int argc, char **argv)
             uint32_t afr = (uint32_t)((dt_ns * 48ULL) / 1000000ULL);
             if (afr < 256u) afr = 256u;
             if (afr > 4096u) afr = 4096u;
-            soa_audio_tick(&g_audio, &pak, afr);
             soa_core_get_state(&st);
+            if (!headless) {
+                uint8_t music_mode = st.screen_mode == SOA_SCREEN_IN_GAME ? 3u : 0u;
+                uint32_t theme_id = SOA_INVALID_ASSET_ID;
+                uint8_t volume = 160u;
+                if (ui.active_panel == SOA_PANEL_CREDITS && credits_theme_id != SOA_INVALID_ASSET_ID) {
+                    music_mode = 2u;
+                    theme_id = credits_theme_id;
+                } else if (st.screen_mode != SOA_SCREEN_IN_GAME && intro_theme_id != SOA_INVALID_ASSET_ID) {
+                    music_mode = 1u;
+                    theme_id = intro_theme_id;
+                    volume = 150u;
+                } else if (music_mode == 3u && (last_music_mode == 1u || last_music_mode == 2u)) {
+                    uint32_t lvl_size = 0u;
+                    const uint8_t *lvl_data = soa_pak_asset_ptr(&pak, st.lvl_asset_id, &lvl_size);
+                    if (lvl_data != NULL && lvl_size >= sizeof(SoaLvlHeader)) {
+                        const SoaLvlHeader *lvl_hdr = (const SoaLvlHeader *)lvl_data;
+                        if (lvl_hdr->theme_audio_asset_id != 0u && lvl_hdr->theme_audio_asset_id != UINT16_MAX)
+                            theme_id = lvl_hdr->theme_audio_asset_id;
+                    }
+                }
+                if (music_mode != last_music_mode) {
+                    if (theme_id != SOA_INVALID_ASSET_ID) {
+                        const SoaAudioCmd cmd = { .sfx_asset_id = theme_id, .volume = volume, .flags = 3u };
+                        soa_audio_submit_cmds(&g_audio, &pak, &cmd, 1u);
+                    } else if (last_music_mode != 0u) {
+                        soa_audio_stop_music(&g_audio, &pak);
+                    }
+                }
+                last_music_mode = music_mode;
+            }
+            soa_audio_tick(&g_audio, &pak, afr);
             if (!ui.has_active_game) {
                 last_map_id = UINT32_MAX;
                 last_lvl_id = SOA_INVALID_ASSET_ID;
@@ -1462,7 +1514,14 @@ int main(int argc, char **argv)
                     }
                 }
             }
-            ecnt = soa_core_get_entities_with_ids(ent_buf, ent_ids, 128u);
+            if (!ent_snap_valid || ticks > 0u || ui_consumed || border_interacted || loaded_or_new ||
+                st.cur_map_idx != last_map_idx || st.lvl_asset_id != last_lvl_idx || ctx.hud_dirty_gen != last_hud_gen) {
+                ecnt = soa_core_get_entities_with_ids(ent_buf, ent_ids, 128u);
+                ent_diff_cached = ecnt != prev_ecnt ||
+                    memcmp(ent_buf, prev_ent_buf, (size_t)ecnt * sizeof(*ent_buf)) != 0 ||
+                    memcmp(ent_ids, prev_ent_ids, (size_t)ecnt * sizeof(*ent_ids)) != 0;
+                ent_snap_valid = true;
+            }
             bool map_changed = st.cur_map_idx != last_map_idx || st.lvl_asset_id != last_lvl_idx;
             int64_t hdx = (int64_t)st.player_x - prev_st.player_x, hdy = (int64_t)st.player_y - prev_st.player_y;
             bool jump = hdx > 320 || hdx < -320 || hdy > 320 || hdy < -320;
@@ -1518,9 +1577,12 @@ int main(int argc, char **argv)
                 prev_ecnt = ecnt;
                 memcpy(prev_ent_buf, ent_buf, (size_t)ecnt * sizeof(*ent_buf));
                 memcpy(prev_ent_ids, ent_ids, (size_t)ecnt * sizeof(*ent_ids));
+                ent_diff_cached = false;
                 accum_ns = 0;
             }
             if (map_changed || loaded_or_new) {
+                hold_move_armed = false;
+                hold_move_next_ms = 0u;
                 fade_start_ms = now_ms;
                 fading = true;
                 shake_start_ms = 0u;
@@ -1533,9 +1595,7 @@ int main(int argc, char **argv)
             float interp_alpha = (float)accum_ns / 40000000.0f;
             if (interp_alpha < 0.0f) interp_alpha = 0.0f;
             if (interp_alpha > 1.0f) interp_alpha = 1.0f;
-            interpolating = st.player_x != prev_st.player_x || st.player_y != prev_st.player_y ||
-                ecnt != prev_ecnt || memcmp(ent_buf, prev_ent_buf, (size_t)ecnt * sizeof(*ent_buf)) != 0 ||
-                memcmp(ent_ids, prev_ent_ids, (size_t)ecnt * sizeof(*ent_ids)) != 0;
+            interpolating = st.player_x != prev_st.player_x || st.player_y != prev_st.player_y || ent_diff_cached;
             float render_alpha = (interpolating && !st.paused && !reset_snap && !jump) ? interp_alpha : 1.0f;
             bool hero_interp = (render_alpha < 1.0f) && hdx > -64 && hdx < 64 && hdy > -64 && hdy < 64;
             float hero_x = hero_interp ? ((float)prev_st.player_x + (float)hdx * render_alpha) : (float)st.player_x;
@@ -1569,30 +1629,37 @@ int main(int argc, char **argv)
                 if (flashes[i].until_ms != 0u) fx_active = true;
             }
             uint32_t fade_age = now_ms - fade_start_ms;
-            if (fading && fade_age >= 160u) fading = false;
+            if (fading && fade_age >= 220u) fading = false;
             float shake_fx = 0.0f, shake_fy = 0.0f;
             bool shaking = shake_until_ms != 0u && (int32_t)(shake_until_ms - now_ms) > 0;
             bool subpix_mode = gpu_world_fx_ok && (disp.visual_mode == SOA_VISUAL_LINEAR ||
                 disp.visual_mode == SOA_VISUAL_CRT) && st.screen_mode == SOA_SCREEN_IN_GAME &&
                 ui.active_panel == SOA_PANEL_NONE && !st.cnv_active && !st.paused;
             if (shaking) {
+                float t = (float)(now_ms - shake_start_ms) / 1000.0f;
+                float env = expf(-22.0f * t);
+                float sx = 2.2f * env * sinf(t * 95.0f);
+                float sy = 1.4f * env * cosf(t * 78.0f);
                 if (subpix_mode) {
-                    float t = (float)(now_ms - shake_start_ms) / 1000.0f;
-                    float env = expf(-22.0f * t);
-                    shake_fx = 2.2f * env * sinf(t * 95.0f);
-                    shake_fy = 1.4f * env * cosf(t * 78.0f);
+                    shake_fx = sx;
+                    shake_fy = sy;
                 } else {
-                    int32_t sx = ((now_ms / 16u) % 2u == 0u ? 1 : -1);
-                    int32_t sy = ((now_ms / 24u) % 2u == 0u ? 1 : -1);
-                    shake_fx = (float)sx;
-                    shake_fy = (float)sy;
+                    shake_fx = roundf(sx);
+                    shake_fy = roundf(sy);
                 }
             }
             float cam_clamped_fx = clamp_camera(cam_fx + shake_fx, (int32_t)st.map_width * 64 - cam_w);
             float cam_clamped_fy = clamp_camera(cam_fy + shake_fy, (int32_t)st.map_height * 32 - cam_h);
             ui.cam_x = (int32_t)lroundf(cam_clamped_fx);
             ui.cam_y = (int32_t)lroundf(cam_clamped_fy);
-            uint8_t fade_alpha = fading ? (uint8_t)(255u - fade_age * 255u / 160u) : 0u;
+            uint8_t fade_alpha = 0u;
+            if (fading) {
+                float u = 1.0f - (float)fade_age / 220.0f;
+                if (u < 0.0f) u = 0.0f;
+                float s = u * u * (3.0f - 2.0f * u);
+                int32_t a = (int32_t)lroundf(s * 255.0f);
+                fade_alpha = (uint8_t)(a < 0 ? 0 : (a > 255 ? 255 : a));
+            }
             view = (SoaRenderView){
                 .cam_x = ui.cam_x, .cam_y = ui.cam_y, .has_cam_override = true,
                 .interp_alpha = render_alpha,
@@ -1612,12 +1679,11 @@ int main(int argc, char **argv)
                 .fade_alpha = gpu_world_fx_ok ? 0u : fade_alpha };
             ui.render_view = &view;
             touch_ring = soa_touch_ring(&sdl.touch, &ring_x, &ring_y, &ring_progress);
-            bool presented = false;
             if (prev_perf_overlay != perf_overlay || max_frames >= 0 || ui.ui_notice_ticks > 0 || effects_were_active ||
                 ui_consumed || active || ticks != 0u || fx_active || fading || shaking ||
                 camera_settling || interpolating || touch_ring || click_ring ||
                 sdl.toast_text[0] != '\0' || ctx.hud_dirty_gen != last_hud_gen ||
-                frames_done == 0 || input.pressed_edge_mask != 0u || ui.touch_stick_latched || sdl.ui_nav_edges != 0u || sdl.needs_redraw) {
+                frames_done == 0 || input.pressed_edge_mask != 0u || ui.touch_stick_latched || sdl.ui_nav_edges != 0u || sdl.wheel_delta != 0 || sdl.needs_redraw) {
                 bool has_hud = game_w >= 800 && fb_h >= 600;
                 int32_t world_w = has_hud ? game_w - 97 : game_w;
                 int32_t world_h = has_hud ? 511 : fb_h;
@@ -1743,12 +1809,10 @@ int main(int argc, char **argv)
                 prev_perf_overlay = perf_overlay;
                 prev_cursor_outside_world = cursor_outside_world;
                 prev_cursor_over_hud = cursor_over_hud;
-                presented = true;
                 sdl.needs_redraw = false;
                 last_hud_gen = ctx.hud_dirty_gen;
                 frames_done++;
             }
-            prev_presented = presented;
         }
         ui.render_view = NULL;
         if (dump_ppm != NULL) {

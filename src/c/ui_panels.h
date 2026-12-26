@@ -36,6 +36,7 @@ enum { SOA_HISTORY_LINES = 20, SOA_HISTORY_VISIBLE = 13 };
 typedef struct SoaUiState {
     uint8_t  active_panel;
     uint32_t nav_edges;
+    int8_t wheel_delta;
     char typed_chars[32];
     uint8_t typed_count;
     bool has_active_game;

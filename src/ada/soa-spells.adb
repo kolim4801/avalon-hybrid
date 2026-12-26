@@ -1,7 +1,13 @@
-with Ada.Characters.Handling; use Ada.Characters.Handling;
 with Interfaces; use Interfaces;
 
 package body SoA.Spells is
+   function To_Lower_Latin1 (C : Character) return Character is
+      P : constant Natural := Character'Pos (C);
+   begin
+      return (if C in 'A' .. 'Z' or else P in 16#C0# .. 16#D6# | 16#D8# .. 16#DE#
+              then Character'Val (P + 32) else C);
+   end To_Lower_Latin1;
+
    subtype Valid_Id is U8 range 1 .. Max_Spells;
 
    Piercing : constant U8 := 0;
@@ -202,7 +208,7 @@ package body SoA.Spells is
             end if;
          end;
       end if;
-      return To_Lower (Letter);
+      return To_Lower_Latin1 (Letter);
    end Next_Lower;
 
    function Spell_Id_From_Title (Title_Text : String) return U8 is
