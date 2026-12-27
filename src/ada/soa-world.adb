@@ -83,6 +83,7 @@ package body SoA.World is
    Summon_Gens : array (0 .. 3) of U16 := (others => 0);
    Pending_Autosave : Boolean := False;
    Pending_Closing_Movie : Boolean := False;
+   type Adventure_Log_Arr is array (0 .. 63) of U32;
    Trainer_Open : Boolean := False;
    Active_Merchant_Slot : U16 := Invalid_Idx_U16;
    Active_Cnv_Npc_Slot : U16 := Invalid_Idx_U16;
@@ -216,7 +217,12 @@ package body SoA.World is
       Fade_Ticks          : U8 := 0;
       Spell_Cd_30         : Spell_Cd_30_Arr := (others => 0);
       Merchant_Caches     : Merchant_Cache_Arr := (others => <>);
+      Adventure_Log       : Adventure_Log_Arr := (others => 0);
+      Adventure_Count     : U8 := 0;
    end record;
+   Import_Rollback_Save : Save_World_Record;
+   pragma Suppress_Initialization (Import_Rollback_Save);
+
    pragma Compile_Time_Error
      (Save_World_Record'Size > 524_288 * 8, "Save_World_Record exceeds 512 KB Save_Slab");
 
@@ -1395,7 +1401,9 @@ end if;
    is
    begin
       Read_Asset_Entry (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Asset_Id, Asset_Ent, Ok);
-      if not Ok or else Asset_Ent.Size < 64 then
+      if not Ok or else Asset_Ent.Size < 64
+        or else not Span_In_Bounds (Asset_Ent.Offset, 64, Ctx.Pak_Size)
+      then
          Ok := False;
          return;
       end if;
@@ -1502,7 +1510,11 @@ end if;
             S.Cur_Map_Idx := Cur_Cluster.Map_Id;
             S.Cur_Map_Name_Str := Cur_Cluster.Name_Str_Id;
             if Cur_Cluster.Chapter_Id > 0 then
-               S.Campaign.Chapter_Id := Cur_Cluster.Chapter_Id;
+               if Cur_Cluster.Chapter_Id > 7 or else S.Campaign.Chapter_Id > 7
+                 or else Cur_Cluster.Chapter_Id > S.Campaign.Chapter_Id
+               then
+                  S.Campaign.Chapter_Id := Cur_Cluster.Chapter_Id;
+               end if;
             end if;
             Read_Level_Header (Ctx, Cur_Cluster.Asset_Id, Asset_Ent, Lvl_Hdr, Has_Lvl_Hdr);
             if Has_Lvl_Hdr then
@@ -2117,7 +2129,7 @@ S.Fade_Ticks := 0;
             S.Has_Oathword := False;
             S.Active_Charm_Mask := 0;
             S.Player_Pox_Id := Resolve_Hero_Pox (Ctx);
-            Set_Status (S, "Siege of Avalon v1.3.0 Ready", "Belagerung von Avalon v1.3.0 Bereit");
+            Set_Status (S, "Siege of Avalon v1.3.1 Ready", "Belagerung von Avalon v1.3.1 Bereit");
 
             if Has_Cfg and then Cfg.Start_Map_Hash /= 0 and then Ctx.Pak_Base /= System.Null_Address and then Has_Pak_Cache then
                Find_Map_By_Hash32 (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Cfg.Start_Map_Hash, Start_M, Found_M);
@@ -5102,6 +5114,44 @@ end;
    function Calc_Sell_Price (Base_Val : I32; Rarity : Rarity_Kind; Ruleset : Ruleset_Mode; Charm : I32) return U32 is
      (Merchant_Price (Base_Val, Rarity, Charm, Ruleset, False));
 
+   type Pak_Quest_Entry is record
+      Quest_Id, Name_Str_Id, Desc_Str_Id, Flags : U32;
+   end record with Convention => C, Size => 128;
+
+   procedure Find_Journal_Quest
+     (Ctx : SoA_Shared_Context; Id, Preferred_Flag : U32;
+      By_Quest_Id : Boolean; Quest : out Pak_Quest_Entry; Found : out Boolean)
+   is
+   begin
+      Quest := (others => 0);
+      Found := False;
+      if not Has_Pak_Cache or else Ctx.Pak_Base = Null_Address
+        or else Pak_Header_Cache.Quests_Count = 0
+      then
+         return;
+      end if;
+      for Pass in 0 .. 1 loop
+         for Q in 0 .. Pak_Header_Cache.Quests_Count - 1 loop
+            declare
+               Off : constant U64 := Pak_Header_Cache.Quests_Off + U64 (Q) * 16;
+            begin
+               exit when not Span_In_Bounds (Off, 16, Ctx.Pak_Size);
+               declare
+                  Entry_Data : Pak_Quest_Entry with Address => Ctx.Pak_Base + Storage_Offset (Off), Import => True;
+               begin
+                  if Entry_Data.Flags = (Preferred_Flag xor U32 (Pass))
+                    and then Id = (if By_Quest_Id then Entry_Data.Quest_Id else Entry_Data.Name_Str_Id)
+                  then
+                     Quest := Entry_Data;
+                     Found := True;
+                     return;
+                  end if;
+               end;
+            end;
+         end loop;
+      end loop;
+   end Find_Journal_Quest;
+
    procedure Apply_Cnv_Effects (Ctx : in out SoA_Shared_Context; S : in out Save_World_Record) is
       --  Script opcodes from the CNV bytecode format.
       Op_Add_Title       : constant U8 := 12;
@@ -5169,6 +5219,55 @@ end;
          end if;
          Ok := True;
       end Parse_Signed_I32;
+
+      function Find_Named_Npc (Target : String) return Entity_Handle is
+         Target_First : Natural := Target'First;
+         Target_Last : Natural := Target'Last;
+      begin
+         while Target_First <= Target_Last and then
+           (Target (Target_First) = ' ' or else Target (Target_First) = ASCII.HT)
+         loop Target_First := Target_First + 1; end loop;
+         while Target_First <= Target_Last and then
+           (Target (Target_Last) = ' ' or else Target (Target_Last) = ASCII.HT)
+         loop Target_Last := Target_Last - 1; end loop;
+         if Target_First <= Target_Last then
+            for Slot in 0 .. Max_Entities - 1 loop
+               if Slot_Is_Valid (U16 (Slot)) then
+                  declare
+                     Candidate_H : constant Entity_Handle := Slot_Handle (U16 (Slot));
+                     Candidate : Entity_Record;
+                     Candidate_Ok : Boolean;
+                     Name_Buf : String (1 .. 128);
+                     Name_First : Natural := 1;
+                     Name_Last : Natural;
+                  begin
+                     Get_Entity (Candidate_H, Candidate, Candidate_Ok);
+                     if Candidate_Ok and then Candidate.Kind in Kind_Npc | Kind_Enemy
+                       and then Candidate.Name_Str_Id > 0
+                     then
+                        Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache,
+                          Candidate.Name_Str_Id, Lang_EN, Name_Buf, Name_Last);
+                        while Name_First <= Name_Last and then
+                          (Name_Buf (Name_First) = ' ' or else Name_Buf (Name_First) = ASCII.HT)
+                        loop Name_First := Name_First + 1; end loop;
+                        while Name_First <= Name_Last and then
+                          (Name_Buf (Name_Last) = ' ' or else Name_Buf (Name_Last) = ASCII.HT)
+                        loop Name_Last := Name_Last - 1; end loop;
+                        if Name_First <= Name_Last
+                          and then Name_Last - Name_First = Target_Last - Target_First
+                          and then (for all J in 0 .. Target_Last - Target_First =>
+                            To_Lower_Latin1 (Name_Buf (Name_First + J)) =
+                              To_Lower_Latin1 (Target (Target_First + J)))
+                        then
+                           return Candidate_H;
+                        end if;
+                     end if;
+                  end;
+               end if;
+            end loop;
+         end if;
+         return (Idx => Invalid_Idx_U16, Gen => 0);
+      end Find_Named_Npc;
    begin
       --  Copy the VM's complete title set; effects may add and remove titles at once.
       S.Title_Bits := Cnv_State.Owned_Titles;
@@ -5210,6 +5309,19 @@ end;
                         Orig : constant String := Name (1 .. Len);
                      begin
                         for I in 1 .. Len loop Name (I) := To_Lower_Latin1 (Name (I)); end loop;
+                        if Name (1 .. Len) = "02chapter2" and then S.Campaign.Chapter_Id < 2 then
+                           S.Campaign.Chapter_Id := 2; Touch_Hud (S);
+                        elsif Name (1 .. Len) = "03chapter3" and then S.Campaign.Chapter_Id < 3 then
+                           S.Campaign.Chapter_Id := 3; Touch_Hud (S);
+                        elsif Name (1 .. Len) = "04chapter4" and then S.Campaign.Chapter_Id < 4 then
+                           S.Campaign.Chapter_Id := 4; Touch_Hud (S);
+                        elsif Name (1 .. Len) = "05chapter5" and then S.Campaign.Chapter_Id < 5 then
+                           S.Campaign.Chapter_Id := 5; Touch_Hud (S);
+                        elsif Name (1 .. Len) = "06chapter6" and then S.Campaign.Chapter_Id < 6 then
+                           S.Campaign.Chapter_Id := 6; Touch_Hud (S);
+                        elsif Name (1 .. Len) = "07chapter7" and then S.Campaign.Chapter_Id < 7 then
+                           S.Campaign.Chapter_Id := 7; Touch_Hud (S);
+                        end if;
                         if Find_Substr (Name (1 .. Len), "endgame") /= 0
                           or else Find_Substr (Name (1 .. Len), "epiloge") /= 0
                           or else Find_Substr (Name (1 .. Len), "victory") /= 0
@@ -5260,16 +5372,32 @@ end;
                   declare
                      Buf : String (1 .. 128);
                      N, Sep : Natural;
+                     K_First : Natural := 1;
+                     Is_Npc_Target : Boolean := False;
+                     Is_Player_Target : Boolean := False;
+                     Target_H : Entity_Handle := (Idx => Invalid_Idx_U16, Gen => 0);
                   begin
                      Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Id, Lang_EN, Buf, N);
                      if N > 0 then
                         for I in 1 .. N loop
                            Buf (I) := To_Lower_Latin1 (Buf (I));
                         end loop;
-                        Sep := Find_Substr (Buf (1 .. N), "=");
+                        Is_Npc_Target := N > 4 and then Buf (1 .. 4) = "npc:";
+                        Is_Player_Target := N > 7 and then Buf (1 .. 7) = "player:";
+                        K_First := (if Is_Npc_Target then 5 elsif Is_Player_Target then 8 else 1);
+                        Sep := Find_Substr (Buf (K_First .. N), "=");
+                        if Is_Npc_Target and then Sep > 0 then
+                           declare
+                              Colon : constant Natural := Find_Substr (Buf (5 .. N), ":");
+                           begin
+                              if Colon > 5 and then Colon < Sep then
+                                 K_First := Colon + 1;
+                                 Target_H := Find_Named_Npc (Buf (5 .. Colon - 1));
+                              end if;
+                           end;
+                        end if;
                         if Sep > 1 and then Sep < N then
                            declare
-                              K_First : Natural := 1;
                               K_Last  : Natural := Sep - 1;
                               V_First : Natural := Sep + 1;
                               V_Last  : Natural := N;
@@ -5299,7 +5427,9 @@ end;
                                     Key : constant String := Buf (K_First .. K_Last);
                                     Val : constant String := Buf (V_First .. V_Last);
                                  begin
-                                    if Key = "trainingpoints" or else Key = "wounds" then
+                                    if (Key = "trainingpoints" or else Key = "wounds" or else Key = "drain")
+                                      and then not Is_Npc_Target
+                                    then
                                        declare
                                           Parsed : I32;
                                           Parsed_Ok : Boolean;
@@ -5311,16 +5441,14 @@ end;
                                              begin
                                                 if Key = "trainingpoints" then
                                                    declare
-                                                      Total : Long_Long_Integer := V;
+                                                      Total : constant Long_Long_Integer :=
+                                                        Long_Long_Integer (S.Campaign.Training_Pts) + V;
                                                    begin
-                                                      if Val (Val'First) = '+' or else Val (Val'First) = '-' then
-                                                         Total := Total + Long_Long_Integer (S.Campaign.Training_Pts);
-                                                      end if;
                                                       S.Campaign.Training_Pts :=
                                                         U32 (Long_Long_Integer'Max (0, Long_Long_Integer'Min (500, Total)));
                                                       Touch_Hud (S);
                                                    end;
-                                                else
+                                                elsif Key = "wounds" then
                                                    Get_Entity (Player_Ent, E, Ok);
                                                    if Ok then
                                                       declare
@@ -5331,17 +5459,55 @@ end;
                                                       Set_Entity (Player_Ent, E, Ok);
                                                       if Ok then Touch_Hud (S); end if;
                                                    end if;
+                                                else
+                                                   Get_Entity (Player_Ent, E, Ok);
+                                                   if Ok then
+                                                      E.Mana := I32 (Long_Long_Integer'Max (0, Long_Long_Integer'Min
+                                                        (Long_Long_Integer (E.Max_Mana),
+                                                         Long_Long_Integer (E.Max_Mana) - V)));
+                                                      Set_Entity (Player_Ent, E, Ok);
+                                                      if Ok then Touch_Hud (S); end if;
+                                                   end if;
                                                 end if;
                                              end;
                                           end if;
                                        end;
-                                    elsif Key = "combatmode" or else Key = "frozen" then
+                                    elsif (Key = "combatmode" or else Key = "frozen") and then not Is_Npc_Target then
                                        if Val = "true" or else Val = "1" or else Val = "false" or else Val = "0" then
                                           if Key = "combatmode" then S.Combat_On := Val = "true" or else Val = "1";
                                           else S.Hero_Frozen := Val = "true" or else Val = "1"; end if;
                                           Touch_Hud (S);
                                        end if;
-                                    elsif Key = "currentspell" then
+                                    elsif (Key = "aimode" or else Key = "ai" or else Key = "myenemies")
+                                      and then not Is_Player_Target
+                                    then
+                                       if ((Key = "aimode" or else Key = "ai") and then Val = "combatai")
+                                         or else (Key = "myenemies" and then Val = "party")
+                                       then
+                                          if Is_Npc_Target then
+                                             if Is_Valid (Target_H) then Get_Entity (Target_H, E, Ok);
+                                             else Ok := False; end if;
+                                          else Get_Entity (Npc, E, Ok); end if;
+                                          if Ok and then (E.Hp > 0 or else E.Max_Hp <= 0) then
+                                             E.Kind := Kind_Enemy; E.Alert_Cone_Ticks := 200;
+                                             if E.Max_Hp <= 0 then
+                                                E.Max_Hp := 10; E.Hp := 10;
+                                             end if;
+                                             Set_Entity ((if Is_Npc_Target then Target_H else Npc), E, Ok); Touch_Hud (S);
+                                          end if;
+                                       elsif (Key = "aimode" or else Key = "ai")
+                                         and then (Val = "idleai" or else Val = "none")
+                                       then
+                                          if Is_Npc_Target then
+                                             if Is_Valid (Target_H) then Get_Entity (Target_H, E, Ok);
+                                             else Ok := False; end if;
+                                          else Get_Entity (Npc, E, Ok); end if;
+                                          if Ok then
+                                             E.Kind := Kind_Npc; E.Alert_Cone_Ticks := 0;
+                                             Set_Entity ((if Is_Npc_Target then Target_H else Npc), E, Ok); Touch_Hud (S);
+                                          end if;
+                                       end if;
+                                    elsif Key = "currentspell" and then not Is_Npc_Target then
                                        declare
                                           Spell : constant U8 := SoA.Spells.Spell_Id_From_Title (Val);
                                        begin
@@ -5405,7 +5571,37 @@ end;
                      for I in 1 .. N loop
                         Buf (I) := To_Lower_Latin1 (Buf (I));
                      end loop;
-                     if N > 0 and then Find_Substr (Buf (1 .. N), "death") /= 0 then
+                     if N > 7 and then Buf (1 .. 7) = "player:" then
+                        if Find_Substr (Buf (8 .. N), "death") /= 0 then
+                           Get_Entity (Player_Ent, E, Ok);
+                           if Ok then
+                              E.Hp := 0;
+                              Set_Entity (Player_Ent, E, Ok);
+                              Touch_Hud (S);
+                           end if;
+                        end if;
+                     elsif N > 4 and then Buf (1 .. 4) = "npc:" then
+                        declare
+                           Colon : constant Natural := Find_Substr (Buf (5 .. N), ":");
+                        begin
+                           if Colon > 5 and then Colon < N
+                             and then Find_Substr (Buf (Colon + 1 .. N), "death") /= 0
+                           then
+                              declare
+                                 Target_H : constant Entity_Handle := Find_Named_Npc (Buf (5 .. Colon - 1));
+                              begin
+                                 if Is_Valid (Target_H) then
+                                    Get_Entity (Target_H, E, Ok);
+                                    if Ok then
+                                       E.Hp := 0;
+                                       Set_Entity (Target_H, E, Ok);
+                                       if Ok then Touch_Hud (S); end if;
+                                    end if;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     elsif N > 0 and then Find_Substr (Buf (1 .. N), "death") /= 0 then
                         Get_Entity (Npc, E, Ok);
                         if Ok then
                            E.Hp := 0;
@@ -5423,23 +5619,35 @@ end;
                   declare
                      Buf, Candidate : String (1 .. 128);
                      N, Candidate_Len : Natural;
+                     Spawn_Count : Natural := 1;
+                     Name_First : Natural := 1;
+                     Marker_First, Marker_Last : Natural := 0;
+                     Sep, Sep2 : Natural;
+                     Cnt : I32;
+                     Cnt_Ok : Boolean := False;
+                     Spawned : Natural := 0;
                      Hero, Enemy : Entity_Record;
+                     Anchor_X, Anchor_Y : I32 := 0;
+                     Distinct_Anchor : Boolean := False;
                      H : Entity_Handle;
                      Ent : Pak_Asset_Entry;
                      Asset : U32 := Invalid_Asset_Id;
                      type Off_Pair is record
                         DX, DY : I32;
                      end record;
-                     Cands : constant array (1 .. 10) of Off_Pair :=
-                       ((96, 0), (-96, 0), (64, 32), (-64, 32), (64, -32),
-                        (-64, -32), (0, 64), (0, -64), (32, 0), (-32, 0));
+                     Cands : constant array (1 .. 17) of Off_Pair :=
+                       ((0, 0), (96, 0), (-96, 0), (64, 32), (-64, 32), (64, -32),
+                        (-64, -32), (0, 64), (0, -64), (32, 0), (-32, 0),
+                        (32, 16), (-32, 16), (32, -16), (-32, -16), (0, 32), (0, -32));
                      SX, SY : I32 := 0;
-                     Spawn_Ok : Boolean := False;
                      function Same_Name (A, B : String) return Boolean is
                         A_First : Integer := A'First;
                         B_First : Integer := B'First;
                         A_Last : Integer := A'Last;
                         B_Last : Integer := B'Last;
+                        Alias : Boolean := False;
+                        Skel_Name : constant String := "skeleton1";
+                        Base_Skel_Name : constant String := "baseskeleton";
                      begin
                         for I in A'Range loop
                            if A (I) = '/' or else A (I) = '\' then A_First := I + 1; end if;
@@ -5453,6 +5661,26 @@ end;
                         for I in reverse B_First .. B'Last loop
                            if B (I) = '.' then B_Last := I - 1; exit; end if;
                         end loop;
+                        if A_Last - A_First = 4 then
+                           if To_Lower_Latin1 (A (A_First)) = 's' and then To_Lower_Latin1 (A (A_First + 1)) = 'k'
+                             and then To_Lower_Latin1 (A (A_First + 2)) = 'e' and then To_Lower_Latin1 (A (A_First + 3)) = 'l'
+                             and then To_Lower_Latin1 (A (A_First + 4)) = '1'
+                           then
+                              if B_Last - B_First = 8 then
+                                 Alias := True;
+                                 for J in 0 .. 8 loop
+                                    if To_Lower_Latin1 (B (B_First + J)) /= Skel_Name (J + 1) then Alias := False; end if;
+                                 end loop;
+                                 if Alias then return True; end if;
+                              elsif B_Last - B_First = 11 then
+                                 Alias := True;
+                                 for J in 0 .. 11 loop
+                                    if To_Lower_Latin1 (B (B_First + J)) /= Base_Skel_Name (J + 1) then Alias := False; end if;
+                                 end loop;
+                                 if Alias then return True; end if;
+                              end if;
+                           end if;
+                        end if;
                         if A_Last < A_First or else A_Last - A_First /= B_Last - B_First then return False; end if;
                         for I in 0 .. A_Last - A_First loop
                            if To_Lower_Latin1 (A (A_First + I)) /=
@@ -5465,7 +5693,43 @@ end;
                      if Id /= 0 then
                         Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Id, Lang_EN, Buf, N);
                      end if;
+                     if N > 0 then
+                        Sep := Find_Substr (Buf (1 .. N), ",");
+                        if Sep > 1 and then Sep < N then
+                           Parse_Signed_I32 (Buf (1 .. Sep - 1), Cnt, Cnt_Ok);
+                           if Cnt_Ok and then Cnt >= 1 then
+                              Spawn_Count := Natural (I32'Min (16, Cnt));
+                              Sep2 := Find_Substr (Buf (Sep + 1 .. N), ",");
+                              if Sep2 >= Sep + 1 and then Sep2 < N then
+                                 if Sep2 > Sep + 1 then
+                                    Marker_First := Sep + 1; Marker_Last := Sep2 - 1;
+                                 end if;
+                                 Name_First := Sep2 + 1;
+                              else
+                                 Name_First := Sep + 1;
+                              end if;
+                           end if;
+                        end if;
+                     end if;
                      S.Hero_Frozen := False;
+                     Get_Entity (Player_Ent, Hero, Ok);
+                     if Ok then Anchor_X := Hero.X_Px; Anchor_Y := Hero.Y_Px; end if;
+                     if Marker_First > 0 then
+                        for Slot in 0 .. Max_Entities - 1 loop
+                           if Slot_Is_Valid (U16 (Slot)) then
+                              Get_Entity (Slot_Handle (U16 (Slot)), Enemy, Ok);
+                              if Ok then
+                                 Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache,
+                                   Enemy.Name_Str_Id, Lang_EN, Candidate, Candidate_Len);
+                                 if Candidate_Len > 0 and then Same_Name
+                                   (Buf (Marker_First .. Marker_Last), Candidate (1 .. Candidate_Len))
+                                 then
+                                    Anchor_X := Enemy.X_Px; Anchor_Y := Enemy.Y_Px; Distinct_Anchor := True; exit;
+                                 end if;
+                              end if;
+                           end if;
+                        end loop;
+                     end if;
                      if N > 0 then
                         for Slot in 0 .. Max_Entities - 1 loop
                            if Slot_Is_Valid (U16 (Slot)) then
@@ -5475,7 +5739,7 @@ end;
                               then
                                  Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache,
                                    Enemy.Name_Str_Id, Lang_EN, Candidate, Candidate_Len);
-                                 if Candidate_Len > 0 and then Same_Name (Buf (1 .. N), Candidate (1 .. Candidate_Len)) then
+                                 if Candidate_Len > 0 and then Same_Name (Buf (Name_First .. N), Candidate (1 .. Candidate_Len)) then
                                     Read_Asset_Entry (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Enemy.Pox_Asset_Id, Ent, Ok);
                                     if Ok and then Ent.Kind = 1 then Asset := Enemy.Pox_Asset_Id; exit; end if;
                                  end if;
@@ -5489,7 +5753,7 @@ end;
                               if Ent.Kind = 1 then
                                  Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache,
                                    Ent.Name_Str_Id, Lang_EN, Candidate, Candidate_Len);
-                                 if Candidate_Len > 0 and then Same_Name (Buf (1 .. N), Candidate (1 .. Candidate_Len)) then
+                                 if Candidate_Len > 0 and then Same_Name (Buf (Name_First .. N), Candidate (1 .. Candidate_Len)) then
                                     Asset := I; exit;
                                  end if;
                               end if;
@@ -5498,10 +5762,13 @@ end;
                      end if;
                      Get_Entity (Player_Ent, Hero, Ok);
                      if Ok and then Asset /= Invalid_Asset_Id then
-                        for C of Cands loop
+                        for CI in Cands'Range loop
+                           if CI = Cands'First and then not Distinct_Anchor then null; else
+                           exit when Spawned >= Spawn_Count;
                            declare
-                              X : constant Long_Long_Integer := Long_Long_Integer (Hero.X_Px) + Long_Long_Integer (C.DX);
-                              Y : constant Long_Long_Integer := Long_Long_Integer (Hero.Y_Px) + Long_Long_Integer (C.DY);
+                              C : constant Off_Pair := Cands (CI);
+                              X : constant Long_Long_Integer := Long_Long_Integer (Anchor_X) + Long_Long_Integer (C.DX);
+                              Y : constant Long_Long_Integer := Long_Long_Integer (Anchor_Y) + Long_Long_Integer (C.DY);
                            begin
                               if X in 0 .. Long_Long_Integer (I32'Last)
                                 and then Y in 0 .. Long_Long_Integer (I32'Last)
@@ -5509,28 +5776,27 @@ end;
                                 and then Y < Long_Long_Integer (S.Cur_Map_H) * 32
                                 and then Is_Walkable_Px (Ctx, S, I32 (X), I32 (Y))
                               then
-                                 SX := I32 (X); SY := I32 (Y); Spawn_Ok := True;
-                                 exit;
+                                 SX := I32 (X); SY := I32 (Y);
+                                 Alloc_Entity (Kind_Enemy, H, Ok);
+                                 if Ok then
+                                    Get_Entity (H, Enemy, Ok);
+                                    if Ok then
+                                       Enemy.X_Px := SX; Enemy.Y_Px := SY;
+                                       Enemy.Target_X := Enemy.X_Px; Enemy.Target_Y := Enemy.Y_Px;
+                                       Enemy.Pox_Asset_Id := Asset; Enemy.Facing := 5;
+                                       Enemy.Frame_Idx := Idle_Frame_For (Ctx, Asset, Enemy.Facing);
+                                       Enemy.Hp := 20; Enemy.Max_Hp := 20;
+                                       Set_Entity (H, Enemy, Ok);
+                                    end if;
+                                    if not Ok then Free_Entity (H); end if;
+                                 end if;
+                                 if Ok then Spawned := Spawned + 1; end if;
                               end if;
                            end;
-                        end loop;
-                        if Spawn_Ok then
-                           Alloc_Entity (Kind_Enemy, H, Ok);
-                           if Ok then
-                              Get_Entity (H, Enemy, Ok);
-                              if Ok then
-                                 Enemy.X_Px := SX;
-                                 Enemy.Y_Px := SY; Enemy.Target_X := Enemy.X_Px; Enemy.Target_Y := Enemy.Y_Px;
-                                 Enemy.Pox_Asset_Id := Asset; Enemy.Facing := 5;
-                                 Enemy.Frame_Idx := Idle_Frame_For (Ctx, Asset, Enemy.Facing);
-                                 Enemy.Hp := 20; Enemy.Max_Hp := 20;
-                                 Set_Entity (H, Enemy, Ok);
-                              end if;
-                              if not Ok then Free_Entity (H); end if;
                            end if;
-                        end if;
-                        if not Spawn_Ok or else not Ok then
-                           Set_Status (S, "Could not spawn enemy", "Gegner konnte nicht erscheinen");
+                        end loop;
+                        if Spawned < Spawn_Count then
+                           Set_Status (S, "Could not spawn all enemies", "Nicht alle Gegner konnten erscheinen");
                         end if;
                      elsif Id /= 0 and then Asset = Invalid_Asset_Id then
                         Set_Status (S, "Spawn asset not found", "Spawn-Asset nicht gefunden");
@@ -5623,11 +5889,50 @@ end;
                   Get_Entity (Player_Ent, E, Ok);
                   if Ok then E.Base_Stats := Stats; Set_Entity (Player_Ent, E, Ok); end if;
                   Refresh_Hero_Stats (Ctx, S);
-               when Op_Show_Msg | Op_Adventure =>
+               when Op_Show_Msg =>
                   if Id /= 0 then
                      Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Id, Lang_EN, Name, Len);
                      Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Id, Lang_DE, DE, DE_Len);
                      Set_Status (S, Name (1 .. Len), DE (1 .. DE_Len));
+                  end if;
+               when Op_Adventure =>
+                  if Id /= 0 then
+                     declare
+                        Already_Present : Boolean := False;
+                        Log_Full : Boolean := False;
+                        Quest : Pak_Quest_Entry;
+                        Found_Quest : Boolean;
+                     begin
+                        Already_Present :=
+                          (for some I in 0 .. Natural'Min (Natural (S.Adventure_Count), S.Adventure_Log'Length) - 1 =>
+                             S.Adventure_Log (I) = Id);
+                        if not Already_Present then
+                           if S.Adventure_Count >= S.Adventure_Log'Length then
+                              Log_Full := True;
+                              Set_Status (S, "Journal full - entry not recorded", "Tagebuch voll - Eintrag nicht gespeichert");
+                           else
+                              S.Adventure_Log (Natural (S.Adventure_Count)) := Id;
+                              S.Adventure_Count := S.Adventure_Count + 1;
+                              Touch_Hud (S);
+                           end if;
+                        end if;
+                        if not Log_Full then
+                           Find_Journal_Quest (Ctx, Id, 1, False, Quest, Found_Quest);
+                           if Found_Quest then
+                              Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Quest.Desc_Str_Id, Lang_EN, Name, Len);
+                              Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Quest.Desc_Str_Id, Lang_DE, DE, DE_Len);
+                              Set_Status (S, Name (1 .. Len), DE (1 .. DE_Len));
+                           else
+                              Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Id, Lang_EN, Name, Len);
+                              Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Id, Lang_DE, DE, DE_Len);
+                              if Len > 0 and then Find_Substr (Name (1 .. Len), " ") /= 0 then
+                                 Set_Status (S, Name (1 .. Len), DE (1 .. DE_Len));
+                              else
+                                 Set_Status (S, "Your journal has been updated.", "Euer Tagebuch wurde aktualisiert.");
+                              end if;
+                           end if;
+                        end if;
+                     end;
                   end if;
                when Op_Load_Map =>
                   if Id /= 0 then
@@ -5660,9 +5965,6 @@ end;
    end Apply_Cnv_Effects;
 
    function C_Get_Journal (Lang : U8; Out_Buf : System.Address; Cap : U32) return U32 is
-      type Pak_Quest_Entry is record
-         Quest_Id, Name_Str_Id, Desc_Str_Id, Flags : U32;
-      end record with Convention => C, Size => 128;
       Buf : String (1 .. 8192) := (others => ' ');
       Limit : constant Natural :=
         Natural (U32'Min (U32 (Buf'Length), U32'Max (Cap, 1) - 1));
@@ -5670,7 +5972,6 @@ end;
       Truncated : Boolean := False;
       Txt : String (1 .. 512);
       Len : Natural;
-      Off : U64;
       L : constant Lang_Kind := (if Lang = 1 then Lang_DE else Lang_EN);
       procedure Append (Value : String) is
       begin
@@ -5704,36 +6005,42 @@ end;
             for I in 0 .. Natural'Min (32, Natural (S.Active_Quest_Count)) - 1 loop
                exit when Truncated;
                declare
-                  Matched : Boolean := False;
+                  Quest : Pak_Quest_Entry;
+                  Matched : Boolean;
                begin
-                  for Pass in 1 .. 2 loop
-                  if Pak_Header_Cache.Quests_Count > 0 then
-                     for Q in 0 .. Pak_Header_Cache.Quests_Count - 1 loop
-                        Off := Pak_Header_Cache.Quests_Off + U64 (Q) * 16;
-                        exit when not Span_In_Bounds (Off, 16, Ctx.Pak_Size);
-                        declare
-                           Quest : Pak_Quest_Entry with Address => Ctx.Pak_Base + Storage_Offset (Off), Import => True;
-                        begin
-                           if (Pass = 1 and then Quest.Quest_Id = S.Active_Quests (I))
-                             or else (Pass = 2 and then Quest.Name_Str_Id = S.Active_Quests (I))
-                           then
-                              Matched := True;
-                              Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Quest.Name_Str_Id, L, Txt, Len);
-                              Append (Txt (1 .. Len) & ASCII.LF);
-                              Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Quest.Desc_Str_Id, L, Txt, Len);
-                              Append (Txt (1 .. Len) & ASCII.LF);
-                              exit;
-                           end if;
-                        end;
-                     end loop;
-                  end if;
-                  exit when Matched;
-                  end loop;
+                  Find_Journal_Quest (Ctx, S.Active_Quests (I), 0, True, Quest, Matched);
                   if not Matched then
+                     Find_Journal_Quest (Ctx, S.Active_Quests (I), 0, False, Quest, Matched);
+                  end if;
+                  if Matched then
+                     Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Quest.Name_Str_Id, L, Txt, Len);
+                     Append (Txt (1 .. Len) & ASCII.LF);
+                     Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Quest.Desc_Str_Id, L, Txt, Len);
+                     Append (Txt (1 .. Len) & ASCII.LF);
+                  else
                      Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, S.Active_Quests (I), L, Txt, Len);
                      if Len > 0 then
                         Append (Txt (1 .. Len) & ASCII.LF);
                      end if;
+                  end if;
+               end;
+            end loop;
+         end if;
+         if S.Adventure_Count > 0 then
+            Append ((if Lang = 1 then "Tagebucheinträge" else "Journal Notes") & ASCII.LF);
+            for I in 0 .. Natural'Min (S.Adventure_Log'Length, Natural (S.Adventure_Count)) - 1 loop
+               exit when Truncated;
+               declare
+                  Quest : Pak_Quest_Entry;
+                  Matched : Boolean;
+               begin
+                  Find_Journal_Quest (Ctx, S.Adventure_Log (I), 1, False, Quest, Matched);
+                  if Matched then
+                     Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Quest.Desc_Str_Id, L, Txt, Len);
+                     Append (Txt (1 .. Len) & ASCII.LF);
+                  else
+                     Read_String (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, S.Adventure_Log (I), L, Txt, Len);
+                     if Len > 0 then Append (Txt (1 .. Len) & ASCII.LF); end if;
                   end if;
                end;
             end loop;
@@ -6361,6 +6668,8 @@ end;
          S.Screen_Mode := 2;
          S.Active_Quest_Count := 0;
          S.Active_Quests := (others => 0);
+         S.Adventure_Count := 0;
+         S.Adventure_Log := (others => 0);
          S.Title_Bits := (others => 0);
          S.Spell_Cd := (others => 0);
          S.Spell_Cd_30 := (others => 0);
@@ -8126,6 +8435,7 @@ end;
             and then S.Gear.Using_Alt_Set'Valid
             and then S.Merchant_Open'Valid and then S.Auto_Pickup'Valid and then S.Arpg_Starter_Granted'Valid
             and then S.Active_Quest_Count <= S.Active_Quests'Length
+            and then S.Adventure_Count <= S.Adventure_Log'Length
             and then S.Saved_Container_Count <= Max_Saved_Containers
             and then (S.Active_Container < Max_Containers or else S.Active_Container = 255)
             and then S.Campaign.Imprisonment_Trauma'Valid and then S.Campaign.In_Chronicle'Valid
@@ -8358,6 +8668,16 @@ end;
             end if;
             for J in 0 .. I - 1 loop
                if S.Active_Quests (J) = S.Active_Quests (I) then
+                  return C_Bool'(False);
+               end if;
+            end loop;
+         end loop;
+         for I in 0 .. Natural (S.Adventure_Count) - 1 loop
+            if S.Adventure_Log (I) = 0 then
+               return C_Bool'(False);
+            end if;
+            for J in 0 .. I - 1 loop
+               if S.Adventure_Log (J) = S.Adventure_Log (I) then
                   return C_Bool'(False);
                end if;
             end loop;
@@ -8790,6 +9110,7 @@ end;
 
    Legacy_Save_Bytes : constant U32 := 44_936;
    Legacy_Save_Bytes_V109 : constant U32 := 44_967;
+   Legacy_Save_Bytes_V130 : constant U32 := 65_920;
    pragma Compile_Time_Error
      (Save_World_Record'Size > 524_288 * 8,
       "Save_World_Record exceeds 512 KB Save_Slab");
@@ -8830,11 +9151,23 @@ end;
    end C_Take_Script_Events;
 
    function C_Get_Legacy_Save_Bytes_V109 return U32 is (Legacy_Save_Bytes_V109);
+   function C_Get_Legacy_Save_Bytes_V130 return U32 is (Legacy_Save_Bytes_V130);
 
    type Imported_Stats is array (0 .. 7) of I32 with Convention => C;
    type Imported_Titles is array (0 .. 127) of U16 with Convention => C;
    type Imported_Items is array (0 .. 63) of U16 with Convention => C;
    type Imported_Equip is array (0 .. 16) of U16 with Convention => C;
+   type Imported_Container_Items is array (0 .. 23) of U16 with Convention => C;
+   type Imported_Container is record
+      Map_Idx : U32;
+      X, Y : I32;
+      Spawn_Ordinal, Container_Idx : U16;
+      Opened, Has_Items, Has_Pos, Item_Count : U8;
+      Item_Ids : Imported_Container_Items;
+   end record with Convention => C, Size => 68 * 8;
+   type Imported_Containers is array (0 .. 15) of Imported_Container with Convention => C;
+   type Imported_Quests is array (0 .. 31) of U32 with Convention => C;
+   type Imported_Adventures is array (0 .. 63) of U32 with Convention => C;
    type Imported_Sav is record
       Magic, Map_Idx : U32;
       Player_X, Player_Y : I32;
@@ -8850,12 +9183,25 @@ end;
       Equip_Ids : Imported_Equip;
       Hero_Name : String (1 .. 25);
       Map_Name : String (1 .. 64);
-      Hero_Class, Has_Pos, Pad1 : U8;
-   end record with Convention => C, Size => 600 * 8;
+      Hero_Class, Has_Pos : U8;
+      Party_Joined, Has_Party_Joined, Max_Party_Size, Doctrine, Has_Doctrine : U8;
+      Stealth_Sync, Has_Stealth_Sync, Has_Companion_Pos, Has_Door_Mask : U8;
+      Combat_Mode, Has_Combat_Mode : U8;
+      Door_Open_Mask : U64;
+      Companion_Hp, Companion_Max_Hp, Companion_X, Companion_Y : I32;
+      Death_Screen_Id, Has_Death_Screen, Active_Spell, Has_Active_Spell : U8;
+      Fog_Reveal_All, Pad_A, Pad_B, Pad_C : U8;
+      Quest_Count : U32;
+      Quest_Ids : Imported_Quests;
+      Container_Count : U32;
+      Containers_In : Imported_Containers;
+      Adventure_Count, Adventure_Pad : U32;
+      Adventure_Ids : Imported_Adventures;
+   end record with Convention => C, Size => 2128 * 8;
 
    function C_Apply_Imported_Sav (Sav_Ptr : System.Address; Sav_Bytes : U32) return C_Bool is
    begin
-      if Sav_Ptr = Null_Address or else Sav_Bytes /= 600 or else Save_Ptr = Null_Address
+      if Sav_Ptr = Null_Address or else Sav_Bytes /= 2128 or else Save_Ptr = Null_Address
         or else Last_Ctx_Addr = Null_Address then return False; end if;
       declare
          Sav : Imported_Sav with Address => Sav_Ptr, Import => True;
@@ -8871,8 +9217,109 @@ end;
          Title : Title_Record;
          Name : String (1 .. 256);
          N : Natural;
+         Fog_Addr : constant System.Address :=
+           SoA.Arenas.Arena_Subptr (SoA.Arenas.Level_Addr, SoA.Arenas.Level_Fog_Off);
+         Container_Count : constant Natural := Natural (U32'Min (Sav.Container_Count, 16));
+         Import_Map : U32 := 0;
+         type Container_Match is record
+            Map_Id : U32 := 0;
+            Ordinal : U16 := Invalid_Idx_U16;
+            Cont_Rank : Natural := Max_Containers;
+            Loot_Item_Ids : U16_Array_8 := (others => Invalid_Idx_U16);
+         end record;
+         Matches : array (0 .. 15) of Container_Match;
+         Distinct_Count : Natural := 0;
+         Curr_Explicit_Opened : array (Containers'Range) of Boolean := (others => False);
+         Saved_Explicit_Opened : array (0 .. Max_Saved_Containers - 1) of Boolean := (others => False);
+
+         function Match_Container (IC : Imported_Container; Target_Map : U32) return Container_Match is
+            T_Cluster : Pak_Map_Cluster;
+            T_Asset : Pak_Asset_Entry;
+            T_Hdr : Lvl_Header;
+            Read_Ok : Boolean;
+            Spawn_Index : Natural := 0;
+            Nearest_Dist : Integer_64 := 97;
+            Nearest, Indexed : Container_Match;
+         begin
+            if not Has_Pak_Cache or else Target_Map >= Pak_Header_Cache.Maps_Count then
+               return (others => <>);
+            end if;
+            Read_Map_Cluster (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Target_Map, T_Cluster, Read_Ok);
+            if not Read_Ok then return (others => <>); end if;
+            Read_Level_Header (Ctx, T_Cluster.Asset_Id, T_Asset, T_Hdr, Read_Ok);
+            if not Read_Ok or else T_Hdr.Spawns_Off < 64 then return (others => <>); end if;
+
+            for K in 0 .. Natural'Min (Natural (T_Hdr.Spawn_Count), 200) - 1 loop
+               declare
+                  Off : constant U64 := U64 (T_Hdr.Spawns_Off) + U64 (K) * 80;
+               begin
+                  exit when not Span_In_Bounds (Off, 80, U64 (T_Asset.Size))
+                    or else not Span_In_Bounds (T_Asset.Offset, Off + 80, Ctx.Pak_Size);
+                  declare
+                     LS : Lvl_Spawn
+                       with Address => Ctx.Pak_Base + Storage_Offset (T_Asset.Offset + Off), Import => True;
+                  begin
+                     if LS.Kind = 4 then
+                        exit when Target_Map = Import_Map and then Spawn_Index = Max_Containers;
+                        declare
+                           Candidate : constant Container_Match := (T_Cluster.Map_Id, U16 (K), Spawn_Index, LS.Loot_Item_Ids);
+                        begin
+                           if U16 (K) = IC.Spawn_Ordinal then return Candidate; end if;
+                           if IC.Has_Pos /= 0 then
+                              declare
+                                 Dist : constant Integer_64 := abs (Integer_64 (LS.X) - Integer_64 (IC.X))
+                                   + abs (Integer_64 (LS.Y) - Integer_64 (IC.Y));
+                              begin
+                                 if Dist < Nearest_Dist then
+                                    Nearest_Dist := Dist;
+                                    Nearest := Candidate;
+                                 end if;
+                              end;
+                           end if;
+                           if Spawn_Index = Natural (IC.Container_Idx) then Indexed := Candidate; end if;
+                        end;
+                        Spawn_Index := Spawn_Index + 1;
+                     end if;
+                  end;
+               end;
+            end loop;
+            return (if Nearest.Ordinal /= Invalid_Idx_U16 then Nearest else Indexed);
+         end Match_Container;
+
+         procedure Rollback_Import is
+         begin
+            S := Import_Rollback_Save;
+            C_Post_Load_Refresh;
+         end Rollback_Import;
       begin
          if Sav.Magic /= 16#5341_5631# then return False; end if;
+         if Has_Pak_Cache then
+            if Sav.Map_Idx < Pak_Header_Cache.Maps_Count then
+               Import_Map := Sav.Map_Idx;
+            elsif Ctx.Pak_Base /= Null_Address then
+               Find_Map_By_Hash (Ctx.Pak_Base, Ctx.Pak_Size, Pak_Header_Cache, Fnv1a64_CI ("okeepl2"), Import_Map, Ok);
+               if not Ok then Import_Map := 0; end if;
+            end if;
+         end if;
+         for I in 0 .. Container_Count - 1 loop
+            declare
+               IC : Imported_Container renames Sav.Containers_In (I);
+               Target_Map : constant U32 := (if IC.Map_Idx = 16#FFFF_FFFF# then Import_Map else IC.Map_Idx);
+            begin
+               Matches (I) := Match_Container (IC, Target_Map);
+               if Matches (I).Ordinal = Invalid_Idx_U16
+                 or else (Target_Map = Import_Map and then Matches (I).Cont_Rank >= Max_Containers)
+               then return C_Bool'(False); end if;
+               if (for all J in 0 .. I =>
+                     J = I or else Matches (J).Map_Id /= Matches (I).Map_Id
+                     or else Matches (J).Ordinal /= Matches (I).Ordinal)
+               then
+                  Distinct_Count := Distinct_Count + 1;
+                  if Distinct_Count > Max_Saved_Containers then return C_Bool'(False); end if;
+               end if;
+            end;
+         end loop;
+         Import_Rollback_Save := S;
          C_Start_New_Game (Sav.Hero_Class mod 3, 0, 0, Lang);
          if Has_Pak_Cache and then Sav.Map_Idx < Pak_Header_Cache.Maps_Count then
             Load_Map_Internal (Ctx, S, Sav.Map_Idx);
@@ -8891,7 +9338,7 @@ end;
          S.Gear.Crowns := Sav.Crowns; S.Campaign.Training_Pts := Sav.Training_Pts;
          S.Campaign.Chapter_Id := U16'Max (1, U16'Min (Max_Chapters, Sav.Chapter_Id));
          Get_Entity (Player_Ent, Hero, Ok);
-         if not Ok then return False; end if;
+         if not Ok then Rollback_Import; return False; end if;
          for I in Mapping'Range loop
             if Sav.Base_Stats (I) >= 0 then
                Hero.Base_Stats (Mapping (I)) := I16 (I32'Min (250, Sav.Base_Stats (I)));
@@ -8907,7 +9354,82 @@ end;
             Hero.Target_X := Hero.X_Px; Hero.Target_Y := Hero.Y_Px;
          end if;
          Set_Entity (Player_Ent, Hero, Ok);
+         if not Ok then Rollback_Import; return False; end if;
+         if Sav.Has_Door_Mask /= 0 then
+            declare
+               Valid_Mask : U64 := 0;
+            begin
+               for I in Door_Triggers'Range loop
+                  if Door_Triggers (I) /= Invalid_Idx_U16 then
+                     Valid_Mask := Valid_Mask or Shift_Left (U64'(1), I);
+                  end if;
+               end loop;
+               S.Door_Open_Mask := Sav.Door_Open_Mask and Valid_Mask;
+               Blockers_Dirty := True;
+            end;
+         end if;
          Refresh_Fog (Ctx, S);
+         if Sav.Fog_Reveal_All /= 0 and then Last_Fog_Bytes > 0
+           and then Fog_Addr /= Null_Address
+         then
+            declare
+               Fog : Storage_Array (0 .. Storage_Offset (Last_Fog_Bytes - 1))
+                 with Address => Fog_Addr, Import => True;
+            begin
+               for I in Fog'Range loop
+                  if Fog (I) = 0 then Fog (I) := 1; end if;
+               end loop;
+            end;
+         end if;
+         if Sav.Has_Combat_Mode /= 0 then S.Combat_On := Sav.Combat_Mode /= 0; end if;
+         if Sav.Has_Death_Screen /= 0 then S.Death_Screen_Id := U8'Min (4, Sav.Death_Screen_Id); end if;
+         if Sav.Max_Party_Size in 1 .. 4 then S.Max_Party_Size := Sav.Max_Party_Size; end if;
+         if Sav.Has_Party_Joined /= 0 then S.Party_Joined := Sav.Party_Joined /= 0; end if;
+         if Sav.Has_Doctrine /= 0 then S.Doctrine := Companion_Doctrine'Val (Sav.Doctrine mod 4); end if;
+         if Sav.Has_Stealth_Sync /= 0 then S.Stealth_Sync := Sav.Stealth_Sync /= 0; end if;
+         declare
+            Comp : Entity_Record;
+         begin
+            Get_Entity (Companion_Ent, Comp, Ok);
+            if Ok then
+               Comp.Doctrine := S.Doctrine; Comp.Stealth_Sync_Hold := S.Stealth_Sync;
+               if Sav.Has_Companion_Pos /= 0
+                 and then Sav.Companion_X in 32 .. I32 (S.Cur_Map_W) * 64 - 32
+                 and then Sav.Companion_Y in 32 .. I32 (S.Cur_Map_H) * 32 - 32
+                 and then Is_Walkable_Px (Ctx, S, Sav.Companion_X, Sav.Companion_Y)
+               then
+                  Comp.X_Px := Sav.Companion_X; Comp.Y_Px := Sav.Companion_Y;
+               elsif Sav.Has_Pos /= 0 and then S.Party_Joined then
+                  Comp.X_Px := Hero.X_Px - 36; Comp.Y_Px := Hero.Y_Px + 24;
+                  Snap_To_Walkable (Ctx, S, Comp.X_Px, Comp.Y_Px);
+               end if;
+               Comp.Target_X := Comp.X_Px; Comp.Target_Y := Comp.Y_Px;
+               if Sav.Companion_Max_Hp > 0 then
+                  Comp.Max_Hp := Sav.Companion_Max_Hp;
+                  if Comp.Hp > Comp.Max_Hp then Comp.Hp := Comp.Max_Hp; end if;
+               end if;
+               if Sav.Companion_Hp >= 0 then Comp.Hp := I32'Min (Comp.Max_Hp, Sav.Companion_Hp); end if;
+               Set_Entity (Companion_Ent, Comp, Ok);
+            end if;
+         end;
+         S.Active_Quests := (others => 0); S.Active_Quest_Count := 0;
+         for I in 0 .. Natural (U32'Min (Sav.Quest_Count, 32)) - 1 loop
+            if Sav.Quest_Ids (I) /= 0
+              and then (for all J in S.Active_Quests'Range => S.Active_Quests (J) /= Sav.Quest_Ids (I))
+            then
+               S.Active_Quests (Natural (S.Active_Quest_Count)) := Sav.Quest_Ids (I);
+               S.Active_Quest_Count := S.Active_Quest_Count + 1;
+            end if;
+         end loop;
+         S.Adventure_Log := (others => 0); S.Adventure_Count := 0;
+         for I in 0 .. Natural (U32'Min (Sav.Adventure_Count, 64)) - 1 loop
+            if Sav.Adventure_Ids (I) /= 0
+              and then (for all J in S.Adventure_Log'Range => S.Adventure_Log (J) /= Sav.Adventure_Ids (I))
+            then
+               S.Adventure_Log (Natural (S.Adventure_Count)) := Sav.Adventure_Ids (I);
+               S.Adventure_Count := S.Adventure_Count + 1;
+            end if;
+         end loop;
          for I in 0 .. Natural (U32'Min (Sav.Title_Count, 128)) - 1 loop
             Grant_Title_Bit (S, U32 (Sav.Title_Ids (I)));
             if Has_Pak_Cache and then Ctx.Pak_Base /= Null_Address and then Pak_Header_Cache.Titles_Count > 0 then
@@ -8927,6 +9449,103 @@ end;
                end loop;
             end if;
          end loop;
+         if Sav.Has_Active_Spell /= 0 and then Sav.Active_Spell in 1 .. 30 then
+            S.Learned_Spells_Mask := SoA.Spells.Learn_Spell (S.Learned_Spells_Mask, Sav.Active_Spell);
+            S.Active_Spell := Sav.Active_Spell;
+         end if;
+         for I in 0 .. Container_Count - 1 loop
+            declare
+               IC : Imported_Container renames Sav.Containers_In (I);
+               Matched : Container_Match renames Matches (I);
+               On_Current_Map : constant Boolean := IC.Map_Idx = 16#FFFF_FFFF# or else IC.Map_Idx = Import_Map;
+               Saved_Idx : Natural := Find_Saved_Container (S, Matched.Map_Id, Matched.Ordinal);
+               Is_New : constant Boolean := Saved_Idx = Max_Saved_Containers;
+               Idx : Natural := Max_Containers;
+            begin
+               if Matched.Ordinal = Invalid_Idx_U16 then Rollback_Import; return False; end if;
+               if On_Current_Map then
+                  if S.Cur_Map_Idx /= Matched.Map_Id then Rollback_Import; return False; end if;
+                  for CI in Containers'Range loop
+                     if Containers (CI).Used and then Containers (CI).Spawn_Ordinal = Matched.Ordinal then
+                        Idx := CI;
+                        exit;
+                     end if;
+                  end loop;
+                  if Idx = Max_Containers then Rollback_Import; return False; end if;
+               end if;
+               if Is_New then
+                  if S.Saved_Container_Count >= Max_Saved_Containers then Rollback_Import; return False; end if;
+                  Saved_Idx := Natural (S.Saved_Container_Count);
+                  S.Saved_Containers (Saved_Idx) :=
+                    (Map_Idx => Matched.Map_Id, Spawn_Ordinal => Matched.Ordinal, others => <>);
+                  S.Saved_Container_Count := S.Saved_Container_Count + 1;
+               end if;
+
+               if On_Current_Map then
+                  declare
+                     C : Container_Slot_Rec renames Containers (Idx);
+                     Ent : Entity_Record;
+                     Ent_Ok : Boolean;
+                  begin
+                     if IC.Opened <= 1 then
+                        C.Opened := IC.Opened /= 0;
+                        Curr_Explicit_Opened (Idx) := True;
+                     elsif IC.Opened = 3 and then not Curr_Explicit_Opened (Idx) then
+                        C.Opened := True;
+                     end if;
+                     C.Modified := True;
+                     if IC.Has_Items /= 0 then
+                        C.Item_Count := 0; C.Items := (others => <>);
+                        for J in 0 .. Natural (U8'Min (IC.Item_Count, Max_Container_Items)) - 1 loop
+                           if IC.Item_Ids (J) /= 16#FFFF# and then U32 (IC.Item_Ids (J)) < Pak_Header_Cache.Items_Count then
+                              C.Items (Natural (C.Item_Count)) := Roll_Item (IC.Item_Ids (J), S.Rng_Seed, S.Campaign.Ruleset);
+                              C.Item_Count := C.Item_Count + 1;
+                           end if;
+                        end loop;
+                        Rebuild_Container_Grid (Ctx, Idx);
+                     end if;
+                     Get_Entity (Slot_Handle (C.Ent_Slot), Ent, Ent_Ok);
+                     if Ent_Ok then
+                        Ent.Frame_Idx := (if C.Opened then C.Open_Frame else C.Closed_Frame);
+                        Set_Entity (Slot_Handle (C.Ent_Slot), Ent, Ent_Ok);
+                     end if;
+                  end;
+               else
+                  declare
+                     C : Saved_Container renames S.Saved_Containers (Saved_Idx);
+                  begin
+                     if IC.Opened <= 1 then
+                        C.Opened := IC.Opened /= 0;
+                        Saved_Explicit_Opened (Saved_Idx) := True;
+                     elsif IC.Opened = 3 and then (Is_New or else not Saved_Explicit_Opened (Saved_Idx)) then
+                        C.Opened := True;
+                     elsif Is_New then
+                        C.Opened := False;
+                     end if;
+                     if IC.Has_Items /= 0 then
+                        C.Item_Count := 0; C.Items := (others => <>);
+                        C.Item_X := (others => 0); C.Item_Y := (others => 0);
+                        C.Item_W := (others => 0); C.Item_H := (others => 0);
+                        for J in 0 .. Natural (U8'Min (IC.Item_Count, Max_Container_Items)) - 1 loop
+                           if IC.Item_Ids (J) /= 16#FFFF# and then U32 (IC.Item_Ids (J)) < Pak_Header_Cache.Items_Count then
+                              C.Items (Natural (C.Item_Count)) := Roll_Item (IC.Item_Ids (J), S.Rng_Seed, S.Campaign.Ruleset);
+                              C.Item_Count := C.Item_Count + 1;
+                           end if;
+                        end loop;
+                     elsif Is_New then
+                        --  Omitting Items= preserves default chest contents.
+                        for Item_Id of Matched.Loot_Item_Ids loop
+                           if Item_Id /= 16#FFFF# and then U32 (Item_Id) < Pak_Header_Cache.Items_Count then
+                              C.Items (Natural (C.Item_Count)) := Roll_Item (Item_Id, S.Rng_Seed, S.Campaign.Ruleset);
+                              C.Item_Count := C.Item_Count + 1;
+                           end if;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+         Snapshot_Containers (S);
          for I in 0 .. Natural (U32'Min (Sav.Item_Count, 64)) - 1 loop
             if Sav.Item_Ids (I) /= 16#FFFF# and then U32 (Sav.Item_Ids (I)) < Pak_Header_Cache.Items_Count then
                Item := Roll_Item (Sav.Item_Ids (I), S.Rng_Seed, S.Campaign.Ruleset);
@@ -8947,14 +9566,21 @@ end;
          end loop;
          Refresh_Hero_Stats (Ctx, S);
          Get_Entity (Player_Ent, Hero, Ok);
-         if not Ok then return False; end if;
-         if Sav.Max_Hp > 0 then Hero.Max_Hp := Sav.Max_Hp; end if;
+         if not Ok then Rollback_Import; return False; end if;
+         if Sav.Max_Hp > 0 then
+            Hero.Max_Hp := Sav.Max_Hp;
+            if Hero.Hp > Hero.Max_Hp then Hero.Hp := Hero.Max_Hp; end if;
+         end if;
          if Sav.Hp >= 0 then Hero.Hp := I32'Min (Hero.Max_Hp, Sav.Hp); end if;
-         if Sav.Max_Mana > 0 then Hero.Max_Mana := Sav.Max_Mana; end if;
+         if Sav.Max_Mana > 0 then
+            Hero.Max_Mana := Sav.Max_Mana;
+            if Hero.Mana > Hero.Max_Mana then Hero.Mana := Hero.Max_Mana; end if;
+         end if;
          if Sav.Mana >= 0 then Hero.Mana := I32'Min (Hero.Max_Mana, Sav.Mana); end if;
          Set_Entity (Player_Ent, Hero, Ok);
+         if not Ok then Rollback_Import; return False; end if;
          S.Screen_Mode := 2; Touch_Hud (S);
-         return C_Bool (Ok);
+         return True;
       end;
    end C_Apply_Imported_Sav;
 
@@ -9001,6 +9627,10 @@ end;
             if S.Active_Quest_Count > S.Active_Quests'Length then
                S.Active_Quest_Count := 0;
                S.Active_Quests := (others => 0);
+            end if;
+            if S.Adventure_Count > S.Adventure_Log'Length then
+               S.Adventure_Count := 0;
+               S.Adventure_Log := (others => 0);
             end if;
             if S.Saved_Container_Count > Max_Saved_Containers then
                S.Saved_Container_Count := Max_Saved_Containers;

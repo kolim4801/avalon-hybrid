@@ -42,9 +42,11 @@ CORE_C_PHASE1 := src/c/pak_mmap.c src/c/pox_blit.c src/c/platform_soc2d.c \
 
 RUNTIME_C_SRCS := $(CORE_C_PHASE1) src/c/platform_kms.c src/c/platform_sdl.c src/c/platform_gles.c \
                   src/c/input_touch.c \
-                  src/c/audio_alsa_dma.c src/c/audio_stream.c \
+                  src/c/audio_alsa_dma.c src/c/audio_stream.c src/c/movie_wmv.c \
                   src/c/lvl_render.c src/c/ui_panels.c src/c/sav_import.c src/c/ui_overlays.c src/c/ui_borders.c src/c/bmp_font.c
 RUNTIME_C_SRCS_NO_POX := $(filter-out src/c/pox_blit.c src/c/lvl_render.c,$(RUNTIME_C_SRCS))
+RUNTIME_DBG_OBJS := $(patsubst src/c/%.c,build/debug/obj/%.o,$(RUNTIME_C_SRCS))
+RUNTIME_REL_OBJS := $(patsubst src/c/%.c,build/release/obj/%.o,$(RUNTIME_C_SRCS_NO_POX)) build/release/obj/pox_blit.o build/release/obj/lvl_render.o
 
 .PHONY: all debug release ada-aarch64 release-aarch64 shaders soa-pack release-tools release-tools-aarch64 test-phase1 test-phase2 test-phase3 test-phase4 test-phase5 test-phase6 test-phase7 test-all clean pack-real-mods test-real-mods
 
@@ -89,18 +91,26 @@ build/aarch64/soa-pack: $(PACK_SRCS) $(HEADERS) Makefile
 
 build/release/avalon-setup-gui: packaging/linux/avalon_setup_gui.c $(HEADERS) Makefile
 	@mkdir -p build/release
-	$(CC) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.3.0\" $(SDL2_CFLAGS) $< $(SDL2_LIBS) -lpthread $(LDFLAGS_REL) -o $@
+	$(CC) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.3.1\" $(SDL2_CFLAGS) $< $(SDL2_LIBS) -lpthread $(LDFLAGS_REL) -o $@
 
 build/aarch64/avalon-setup-gui: packaging/linux/avalon_setup_gui.c $(HEADERS) Makefile
 	@mkdir -p build/aarch64
-	$(CC_AARCH64) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.3.0\" $(SDL2_AARCH64_CFLAGS) $< -L/usr/lib/aarch64-linux-gnu $(SDL2_AARCH64_LIBS) -lpthread $(LDFLAGS_REL) -o $@
+	$(CC_AARCH64) -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -O2 -DAVALON_SETUP_VERSION=\"1.3.1\" $(SDL2_AARCH64_CFLAGS) $< -L/usr/lib/aarch64-linux-gnu $(SDL2_AARCH64_LIBS) -lpthread $(LDFLAGS_REL) -o $@
 
 release-tools: soa-pack build/release/avalon-setup-gui
 
 release-tools-aarch64: build/aarch64/soa-pack build/aarch64/avalon-setup-gui
 
-build/debug/avalon: $(SPVS) ada-debug src/c/main.c $(RUNTIME_C_SRCS) $(HEADERS) Makefile
-	$(CC) $(C_DBG) $(C_INCS) src/c/main.c $(RUNTIME_C_SRCS) \
+build/debug/obj/%.o: src/c/%.c $(HEADERS) Makefile
+	@mkdir -p $(@D)
+	$(CC) $(C_DBG) $(C_INCS) -c $< -o $@
+
+build/release/obj/%.o: src/c/%.c $(HEADERS) Makefile
+	@mkdir -p $(@D)
+	$(CC) $(C_REL) $(C_INCS) -c $< -o $@
+
+build/debug/avalon: $(SPVS) ada-debug src/c/main.c $(RUNTIME_DBG_OBJS) $(HEADERS) Makefile
+	$(CC) $(C_DBG) $(C_INCS) src/c/main.c $(RUNTIME_DBG_OBJS) \
 		build/debug/lib/libsoa_core.a $(ADALIB) $(PKGS_LIBS) -lm -ldl -lpthread -o $@
 
 build/release/obj/pox_blit.o: src/c/pox_blit.c $(HEADERS) Makefile
@@ -119,12 +129,12 @@ build/aarch64/obj/lvl_render.o: src/c/lvl_render.c $(HEADERS) Makefile
 	@mkdir -p $(@D)
 	$(CC_AARCH64) $(C_REL_BAL_AARCH64) -DSOA_HAVE_LIBURING=0 -Isrc/abi -Isrc/c -Ithird_party $(PKGS_AARCH64_CFLAGS) -c $< -o $@
 
-build/release/avalon: $(SPVS) ada-release src/c/main.c $(RUNTIME_C_SRCS_NO_POX) build/release/obj/pox_blit.o build/release/obj/lvl_render.o $(HEADERS) Makefile
+build/release/avalon: $(SPVS) ada-release src/c/main.c $(RUNTIME_REL_OBJS) $(HEADERS) Makefile
 	@rm -f $@
 	@set -e; syms=$$(nm -u build/release/obj/soa*.o); \
 		syms=$$(printf '%s\n' "$$syms" | grep -E '(^|[[:space:]])(malloc|free|__gnat_malloc|__gnat_free)([[:space:]]|$$)|secondary_stack|_Unwind_|__gnat_rcheck' || true); \
 		test -z "$$syms" || { echo 'FORBIDDEN ADA SYMBOLS:'; printf '%s\n' "$$syms"; exit 1; }
-	$(CC) $(C_REL) $(C_INCS) src/c/main.c $(RUNTIME_C_SRCS_NO_POX) build/release/obj/pox_blit.o build/release/obj/lvl_render.o \
+	$(CC) $(C_REL) $(C_INCS) src/c/main.c $(RUNTIME_REL_OBJS) \
 		build/release/lib/libsoa_core.a $(ADALIB) $(LDFLAGS_REL) $(PKGS_LIBS) -lm -ldl -lpthread -o $@
 	@sz=$$(stat -c '%s' $@); test "$$sz" -lt 614400 || { echo "BINARY TOO LARGE: $$sz >= 614400"; exit 1; }
 
@@ -158,8 +168,8 @@ test-phase2: ada-debug ada-release
 		$(LDFLAGS_REL) -luring -lm -lpthread -o build/release/test_phase2_core
 	./build/release/test_phase2_core /srv/storage/tmp/avalon_base_1.pak
 
-test-phase3: release debug
-	$(CC) $(C_DBG) $(C_INCS) tests/test_phase3_ch1_gate.c $(RUNTIME_C_SRCS) \
+test-phase3: release debug $(RUNTIME_DBG_OBJS)
+	$(CC) $(C_DBG) $(C_INCS) tests/test_phase3_ch1_gate.c $(RUNTIME_DBG_OBJS) \
 		build/debug/lib/libsoa_core.a $(ADALIB) $(PKGS_LIBS) -lm -ldl -lpthread -o build/debug/test_phase3_ch1_gate
 	VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ASAN_OPTIONS=detect_leaks=1 ./build/debug/test_phase3_ch1_gate /srv/storage/tmp/avalon_base_1.pak build/release/avalon
 
@@ -177,14 +187,14 @@ test-phase5: ada-release test-phase4
 		$(LDFLAGS_REL) -luring -lm -lpthread -o build/release/test_phase5_mega_campaign
 	./build/release/test_phase5_mega_campaign /srv/storage/tmp/avalon_mega_1.pak
 
-test-phase6: release build/release/obj/pox_blit.o build/release/obj/lvl_render.o
-	$(CC) $(C_REL) -DSOA_TEST_WRAP_MALLOC $(C_INCS) tests/test_phase6_smoothness.c $(RUNTIME_C_SRCS_NO_POX) build/release/obj/pox_blit.o build/release/obj/lvl_render.o \
+test-phase6: release $(RUNTIME_REL_OBJS)
+	$(CC) $(C_REL) -DSOA_TEST_WRAP_MALLOC $(C_INCS) tests/test_phase6_smoothness.c $(RUNTIME_REL_OBJS) \
 		build/release/lib/libsoa_core.a $(ADALIB) -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc \
 		$(LDFLAGS_REL) $(PKGS_LIBS) -lm -ldl -lpthread -o build/release/test_phase6_smoothness
 	./build/release/test_phase6_smoothness /srv/storage/tmp/avalon_base_1.pak build/release/avalon
 
-test-phase7: release build/release/obj/pox_blit.o build/release/obj/lvl_render.o
-	$(CC) $(C_REL) -DSOA_TEST_WRAP_MALLOC $(C_INCS) tests/test_phase7_parity.c $(RUNTIME_C_SRCS_NO_POX) build/release/obj/pox_blit.o build/release/obj/lvl_render.o \
+test-phase7: release $(RUNTIME_REL_OBJS)
+	$(CC) $(C_REL) -DSOA_TEST_WRAP_MALLOC $(C_INCS) tests/test_phase7_parity.c $(RUNTIME_REL_OBJS) \
 		build/release/lib/libsoa_core.a $(ADALIB) -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc \
 		$(LDFLAGS_REL) $(PKGS_LIBS) -lm -ldl -lpthread -o build/release/test_phase7_parity
 	./build/release/test_phase7_parity /srv/storage/tmp/avalon_base_1.pak

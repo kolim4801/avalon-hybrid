@@ -13,6 +13,7 @@
 #include "platform_sdl.h"
 #include "audio_alsa_dma.h"
 #include "audio_stream.h"
+#include "movie_wmv.h"
 #include "lvl_render.h"
 #include "ui_panels.h"
 #include "ui_borders.h"
@@ -28,13 +29,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
-#include <poll.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <time.h>
-
-extern char **environ;
 
 static SoaAudioStream g_audio;
 
@@ -326,96 +321,6 @@ static void build_cursor_rgba(const SoaPakMapping *pak)
         }
     }
     g_cursor_rgba_ready = true;
-}
-
-static bool stdin_skip_requested(void)
-{
-    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
-    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0) {
-        unsigned char ch;
-        return read(STDIN_FILENO, &ch, 1) == 1 && (ch == 'q' || ch == 'Q' || ch == 0x1B);
-    }
-    return false;
-}
-
-static bool play_intro_wmv(const char *path, SoaSdlPlatform *sdl, SoaKmsPlaneState *kms,
-                           uint16_t *fb, int32_t w, int32_t h)
-{
-    char scale[48];
-    (void)snprintf(scale, sizeof(scale), "scale=%d:%d", w, h);
-    int fds[2];
-    if (pipe(fds) != 0) return false;
-    posix_spawn_file_actions_t actions;
-    pid_t child;
-    int spawn_error = posix_spawn_file_actions_init(&actions);
-    if (spawn_error == 0) {
-        spawn_error = posix_spawn_file_actions_addclose(&actions, fds[0]);
-        if (spawn_error == 0 && fds[1] != STDOUT_FILENO)
-            spawn_error = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
-        if (spawn_error == 0 && fds[1] != STDOUT_FILENO)
-            spawn_error = posix_spawn_file_actions_addclose(&actions, fds[1]);
-        char *const args[] = { "ffmpeg", "-v", "error", "-i", (char *)path,
-            "-vf", scale, "-r", "25", "-f", "rawvideo",
-            "-pix_fmt", "rgb565le", "-", NULL };
-        if (spawn_error == 0)
-            spawn_error = posix_spawnp(&child, args[0], &actions, NULL, args, environ);
-        (void)posix_spawn_file_actions_destroy(&actions);
-    }
-    if (spawn_error != 0) {
-        close(fds[0]);
-        close(fds[1]);
-        return false;
-    }
-    close(fds[1]);
-    size_t frame_bytes = (size_t)w * (size_t)h * sizeof(*fb);
-    size_t used = 0;
-    bool quit = false, stop = false, eof = false;
-    struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
-    struct timespec deadline;
-    (void)clock_gettime(CLOCK_MONOTONIC, &deadline);
-    while (!stop) {
-        if (kms && kms->scanout_active) {
-            if (stdin_skip_requested()) break;
-        } else {
-            SoaInputState inp;
-            if (!soa_sdl_poll_wait(sdl, 0, &inp, &quit) || quit ||
-                (sdl->ui_nav_edges & (SOA_NAV_CONFIRM | SOA_NAV_BACK | SOA_NAV_START)) != 0u ||
-                (inp.pressed_edge_mask & (SOA_IN_ESCAPE | SOA_IN_CONFIRM | SOA_IN_PAUSE |
-                                          SOA_IN_MOUSE_L | SOA_IN_MOUSE_R)) != 0) {
-                break;
-            }
-        }
-        int ready = poll(&pfd, 1, 40);
-        if (ready < 0) {
-            if (errno == EINTR) continue;
-            stop = true;
-        } else if (ready > 0) {
-            if ((pfd.revents & POLLNVAL) != 0) break;
-            size_t remaining = frame_bytes - used;
-            if (remaining > 16384u) remaining = 16384u;
-            ssize_t n = read(fds[0], (uint8_t *)fb + used, remaining);
-            if (n > 0) {
-                used += (size_t)n;
-                if (used == frame_bytes) {
-                    if (kms && kms->scanout_active) soa_kms_present(kms, fb, w, h);
-                    else soa_sdl_present(sdl, fb);
-                    used = 0;
-                    deadline.tv_nsec += 40000000L;
-                    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_nsec -= 1000000000L; ++deadline.tv_sec; }
-                    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL) == EINTR) {}
-                }
-            } else if (n == 0) {
-                eof = true;
-                break;
-            } else if (errno != EINTR) {
-                stop = true;
-            }
-        }
-    }
-    if (!eof) (void)kill(child, SIGTERM);
-    close(fds[0]);
-    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
-    return quit;
 }
 
 enum { PERF_TEX_W = 420, PERF_TEX_H = 40, PERF_BOX_H = 38 };
@@ -907,17 +812,6 @@ int main(int argc, char **argv)
     }
     init_hardware_cursor(&sdl, &pak);
     build_cursor_rgba(&pak);
-    bool intro_quit = false;
-    if (intro_path != NULL && !headless && dump_ppm == NULL && (!sdl.headless || kms.scanout_active)) {
-        intro_quit = play_intro_wmv(intro_path, &sdl, &kms, fb_rgb565, fb_w, fb_h);
-    } else if (intro_path == NULL && !no_intro && !headless && dump_ppm == NULL &&
-               max_frames < 0 && (!sdl.headless || kms.scanout_active)) {
-        const char *env_ni = getenv("SOA_NO_INTRO");
-        char movie[PATH_MAX];
-        if ((!env_ni || env_ni[0] != '1') && movie_base[0] &&
-            find_movie_case_insensitive(movie_base, "SiegeOpening.wmv", movie, sizeof(movie)))
-            intro_quit = play_intro_wmv(movie, &sdl, &kms, fb_rgb565, fb_w, fb_h);
-    }
     SoaAudioDma dma;
     soa_alsa_dma_init(&dma, headless);
     bool audio_ok = soa_audio_stream_init(&g_audio, &dma, headless);
@@ -929,6 +823,17 @@ int main(int argc, char **argv)
     }
     soa_audio_set_volumes(&g_audio, sdl.disp.music_vol, sdl.disp.sfx_vol);
     soa_audio_set_reverb(&g_audio, reverb_mode, SOA_REVERB_COURTYARD);
+    bool intro_quit = false;
+    if (intro_path != NULL && !headless && dump_ppm == NULL && (!sdl.headless || kms.scanout_active)) {
+        intro_quit = soa_play_wmv(intro_path, &sdl, &kms, fb_rgb565, fb_w, fb_h, audio_ok ? &g_audio : NULL);
+    } else if (intro_path == NULL && !no_intro && !headless && dump_ppm == NULL &&
+               max_frames < 0 && (!sdl.headless || kms.scanout_active)) {
+        const char *env_ni = getenv("SOA_NO_INTRO");
+        char movie[PATH_MAX];
+        if ((!env_ni || env_ni[0] != '1') && movie_base[0] &&
+            find_movie_case_insensitive(movie_base, "SiegeOpening.wmv", movie, sizeof(movie)))
+            intro_quit = soa_play_wmv(movie, &sdl, &kms, fb_rgb565, fb_w, fb_h, audio_ok ? &g_audio : NULL);
+    }
     SoaGpuRle gpu;
     memset(&gpu, 0, sizeof(gpu));
     bool gpu_ok = false;
@@ -1048,7 +953,7 @@ int main(int argc, char **argv)
         double cpu_render_ema_us = 0.0, present_ema_us = 0.0;
         uint64_t last_present_ns = 0;
         while (!quit && (max_frames < 0 || frames_done < (uint64_t)max_frames)) {
-            if (kms.scanout_active && stdin_skip_requested()) break;
+            if (kms.scanout_active && soa_stdin_skip_requested()) break;
             int ring_x, ring_y;
             float ring_progress;
             bool touch_ring = soa_touch_ring(&sdl.touch, &ring_x, &ring_y, &ring_progress);
@@ -1367,7 +1272,7 @@ int main(int argc, char **argv)
                     char movie[PATH_MAX];
                     if ((!env_ni || env_ni[0] != '1') && movie_base[0] &&
                         find_movie_case_insensitive(movie_base, "SiegeClosing.wmv", movie, sizeof(movie))) {
-                        if (play_intro_wmv(movie, &sdl, &kms, fb_rgb565, fb_w, fb_h)) quit = true;
+                        if (soa_play_wmv(movie, &sdl, &kms, fb_rgb565, fb_w, fb_h, audio_ok ? &g_audio : NULL)) quit = true;
                         else { (void)clock_gettime(CLOCK_MONOTONIC, &last_ts); accum_ns = 0u; break; }
                     }
                 }

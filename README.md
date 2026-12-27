@@ -1,4 +1,4 @@
-# avalon-hybrid — Mega-Avalon v1.3.0 (Stable)
+# avalon-hybrid — Mega-Avalon v1.3.1 (Stable)
 
 A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bilingual SoAmigos Anthology campaign set.
 
@@ -6,9 +6,9 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 
 `avalon-hybrid` is `GPL-3.0-or-later` clean-room software. It ships **zero** original game data, artwork, maps, audio, dialogue, videos, or original executables. To play, you need your own legal copy of [Siege of Avalon: Anthology on GOG](https://www.gog.com/game/siege_of_avalon_anthology). This is an independent non-commercial preservation project by **Hedgehog Studios**, unaffiliated with Digital Tome, SNEG, or GOG.com. See [LEGAL.md](LEGAL.md).
 
-## Official Links (v1.3.0)
+## Official Links (v1.3.1)
 
-- Website, Guides & Downloads (`v1.0.0 .. v1.3.0`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
+- Website, Guides & Downloads (`v1.0.0 .. v1.3.1`): https://goodoldgames.dev/page/siege-of-avalon (EN) · https://goodoldgames.dev/de/page/siege-of-avalon (DE)
 - Good Old Games Dev Portal: https://goodoldgames.dev
 - Documentation Subpages: [Guides & Screenshots](https://goodoldgames.dev/en/page/siege-of-avalon-guides-and-screenshots) · [7 Bilingual Mods](https://goodoldgames.dev/en/page/siege-of-avalon-mods-and-campaigns) · [D2 ARPG & Combat](https://goodoldgames.dev/en/page/siege-of-avalon-arpg-and-mechanics) · [Engine & Controls](https://goodoldgames.dev/en/page/siege-of-avalon-architecture-and-controls) · [Changelog & Credits](https://goodoldgames.dev/en/page/siege-of-avalon-changelog-and-credits)
 - YouTube v1.1.0 Deep-Dive (1:46): https://youtu.be/E92DNJsQHM0
@@ -22,8 +22,9 @@ A clean-room Ada 2022 + C23 engine for *Siege of Avalon: Anthology* and the bili
 - Support / Donate: [Donate & Support](https://goodoldgames.dev/en/page/donate)
 - Public Source Repository: [kolim4801/avalon-hybrid](https://github.com/kolim4801/avalon-hybrid)
 
-## Key Features (v1.3.0)
+## Key Features (v1.3.1)
 
+- **v1.3.1 Parity Release:** WMV cutscene audio playback, broad Win32 `.sav` state restoration, and Anthology conversation/campaign progression parity. See the [release changelog](CHANGELOG.md#131--2026-12-26--parity--cutscene-audio-release).
 - **v1.3.0 Stable Release:** 80 engineering rounds across bugfix, original-parity, smoothness, and zero-compromise performance phases; up to 1.83× faster Khadas VIM1S rendering and 8.83× faster cold boot. See the [release changelog](CHANGELOG.md#130--2026-12-26--stable-release-80-round-engineering-overhaul).
 
 - **v1.2.1 HD-2D Luminous Pop & Zero-Artifact Lighting:** A smooth HDR lightmap brings out colored shadows, softens torch and spell halos, and removes lighting artifacts on the hero and NPCs. The upgraded shader adds CAS sharpening, directional relief, selective bloom, and richer biome haze.
@@ -178,11 +179,11 @@ Live 4s smoke: `gles2-direct (Mali-G31 (Panfrost); OpenGL ES 3.1 Mesa 25.0.7-2+d
 
 ## Quick Start (.run Setup Wizard)
 ```sh
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.3.0-linux-x86_64.run &&
-curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.3.0-SHA256SUMS-x86_64.txt &&
-grep '  avalon-native-port-1.3.0-linux-x86_64\.run$' avalon-native-port-1.3.0-SHA256SUMS-x86_64.txt | sha256sum -c - &&
-chmod +x avalon-native-port-1.3.0-linux-x86_64.run &&
-./avalon-native-port-1.3.0-linux-x86_64.run
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.3.1-linux-x86_64.run &&
+curl -fSLO https://goodoldgames.dev/media/avalon-native-port-1.3.1-SHA256SUMS-x86_64.txt &&
+grep '  avalon-native-port-1.3.1-linux-x86_64\.run$' avalon-native-port-1.3.1-SHA256SUMS-x86_64.txt | sha256sum -c - &&
+chmod +x avalon-native-port-1.3.1-linux-x86_64.run &&
+./avalon-native-port-1.3.1-linux-x86_64.run
 ```
 
 ## Build from source

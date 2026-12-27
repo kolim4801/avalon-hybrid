@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <time.h>
 
 /* --- Custom Static Pool Allocator --- */
 alignas(max_align_t) static uint8_t g_ma_pool[65536];
@@ -83,6 +84,98 @@ static SoaAudioStream *g_ma_stream = NULL;
 static pthread_mutex_t g_ma_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static_assert(SOA_AUDIO_RING_FRAMES >= SOA_AUDIO_PERIOD_FRAMES);
+static_assert((SOA_AUDIO_MOVIE_RING_FRAMES & (SOA_AUDIO_MOVIE_RING_FRAMES - 1u)) == 0u);
+static int16_t g_movie_pcm[SOA_AUDIO_MOVIE_RING_FRAMES * 2u];
+
+void soa_audio_movie_begin(SoaAudioStream *st) {
+    if (!st) return;
+    for (int i = 0; i < 100 &&
+         atomic_load_explicit(&st->thread_running, memory_order_acquire) &&
+         atomic_load_explicit(&st->movie_flush, memory_order_acquire); ++i) {
+        const struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000000 };
+        nanosleep(&delay, NULL);
+    }
+    if (!atomic_load_explicit(&st->thread_running, memory_order_acquire))
+        atomic_store_explicit(&st->movie_flush, false, memory_order_release);
+    /* Synchronize with any in-flight consumer from the preceding movie. */
+    while (atomic_exchange_explicit(&st->movie_mixing, true, memory_order_acquire)) {}
+    atomic_store_explicit(&st->movie_write_frames, 0, memory_order_relaxed);
+    atomic_store_explicit(&st->movie_read_frames, 0, memory_order_relaxed);
+    atomic_store_explicit(&st->movie_played_frames, 0, memory_order_relaxed);
+    atomic_store_explicit(&st->movie_pending_frames, 0u, memory_order_release);
+    atomic_store_explicit(&st->reverb_reset, true, memory_order_release);
+    atomic_store_explicit(&st->movie_mixing, false, memory_order_release);
+    atomic_store_explicit(&st->movie_active, true, memory_order_release);
+}
+
+uint32_t soa_audio_movie_buffered_frames(const SoaAudioStream *st) {
+    if (!st) return 0;
+    if (!atomic_load_explicit(&st->movie_active, memory_order_acquire)) return 0;
+    uint64_t write = atomic_load_explicit(&st->movie_write_frames, memory_order_relaxed);
+    return (uint32_t)(write - atomic_load_explicit(&st->movie_read_frames, memory_order_acquire));
+}
+
+uint32_t soa_audio_movie_push(SoaAudioStream *st, const int16_t *stereo_pcm, uint32_t frames) {
+    if (!st) return 0;
+    if (!atomic_load_explicit(&st->movie_active, memory_order_acquire)) return 0;
+    uint64_t write = atomic_load_explicit(&st->movie_write_frames, memory_order_relaxed);
+    uint32_t free_frames = SOA_AUDIO_MOVIE_RING_FRAMES - soa_audio_movie_buffered_frames(st);
+    if (frames > free_frames) frames = free_frames;
+    if (!frames) return 0;
+    uint32_t pos = (uint32_t)(write % SOA_AUDIO_MOVIE_RING_FRAMES);
+    uint32_t first = SOA_AUDIO_MOVIE_RING_FRAMES - pos;
+    if (first > frames) first = frames;
+    memcpy(g_movie_pcm + pos * 2u, stereo_pcm, (size_t)first * 4u);
+    if (first < frames)
+        memcpy(g_movie_pcm, stereo_pcm + first * 2u, (size_t)(frames - first) * 4u);
+    atomic_store_explicit(&st->movie_write_frames, write + frames, memory_order_release);
+    return frames;
+}
+
+uint64_t soa_audio_movie_played_frames(const SoaAudioStream *st) {
+    if (!st) return 0;
+    return atomic_load_explicit(&st->movie_played_frames, memory_order_acquire);
+}
+
+uint32_t soa_audio_movie_pending_frames(const SoaAudioStream *st) {
+    return st ? atomic_load_explicit(&st->movie_pending_frames, memory_order_acquire) : 0u;
+}
+
+uint32_t soa_audio_movie_queued_hw_frames(const SoaAudioStream *st) {
+    if (!st) return 0u;
+    if (st->dma && st->dma->hw_available &&
+        atomic_load_explicit(&st->thread_running, memory_order_acquire)) {
+        uint32_t fill = 0u;
+        soa_alsa_dma_get_stats(st->dma, &fill, NULL, NULL, NULL, NULL);
+        return fill + soa_audio_movie_pending_frames(st);
+    }
+    if (atomic_load_explicit(&st->miniaudio_active, memory_order_acquire)) return 1536u;
+    return 0u;
+}
+
+bool soa_audio_movie_hw_running(const SoaAudioStream *st) {
+    if (!st) return 0;
+    return atomic_load_explicit(&st->thread_running, memory_order_acquire) ||
+           atomic_load_explicit(&st->miniaudio_active, memory_order_acquire);
+}
+
+void soa_audio_movie_end(SoaAudioStream *st, bool flush_hw) {
+    if (!st) return;
+    /* Invalidate the queue immediately. Begin recycles it after the consumer exits. */
+    atomic_store_explicit(&st->movie_active, false, memory_order_release);
+    if (flush_hw) atomic_store_explicit(&st->movie_flush, true, memory_order_release);
+    if (flush_hw && atomic_load_explicit(&st->miniaudio_active, memory_order_acquire)) {
+        pthread_mutex_lock(&g_ma_mutex);
+        if (g_ma_stream == st) {
+            ma_result stop_rc = ma_device_stop(&g_ma_dev);
+            ma_result start_rc = (stop_rc == MA_SUCCESS) ? ma_device_start(&g_ma_dev) : stop_rc;
+            if ((stop_rc != MA_SUCCESS || start_rc != MA_SUCCESS) && !ma_device_is_started(&g_ma_dev)) {
+                atomic_store_explicit(&st->miniaudio_active, false, memory_order_release);
+            }
+        }
+        pthread_mutex_unlock(&g_ma_mutex);
+    }
+}
 
 static inline int64_t soa_trunc_shr16(int64_t v)
 {
@@ -107,6 +200,8 @@ static inline int16_t soa_soft_clip(int32_t s) {
 
 static SOA_HOT_O3 uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
                                     int16_t *out_stereo, uint32_t max_frames);
+static SOA_HOT_O3 uint32_t mix_frames_mode_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
+                                    int16_t *out_stereo, uint32_t max_frames, bool movie_mode);
 
 /* round(256 * sin(i * pi / 512)) */
 static const uint16_t k_const_power_q8[257] = {
@@ -317,28 +412,42 @@ static void soa_ma_callback(ma_device *dev, void *out, const void *in, ma_uint32
     (void)in;
     int16_t *dst = out;
     SoaAudioStream *st = dev->pUserData;
-    const SoaPakMapping *pak = st ? atomic_load_explicit(&st->pak, memory_order_acquire) : NULL;
-    if (pak) mix_frames_unlocked(st, pak, dst, frames);
+    if (st) mix_frames_unlocked(st, atomic_load_explicit(&st->pak, memory_order_acquire), dst, frames);
     else memset(dst, 0, (size_t)frames * 4u);
 }
 
 static uint32_t soa_alsa_mix_and_pump(SoaAudioStream *st, SoaAudioDma *dma, uint32_t frames,
-                                      uint32_t *pending_off, uint32_t *pending_len) {
+                                      uint32_t *pending_off, uint32_t *pending_len, bool *pending_movie) {
+    if (atomic_exchange_explicit(&st->movie_flush, false, memory_order_acq_rel)) {
+        soa_alsa_dma_drop(dma);
+        *pending_off = 0u;
+        *pending_len = 0u;
+        *pending_movie = false;
+        atomic_store_explicit(&st->movie_pending_frames, 0u, memory_order_release);
+        return 0u;
+    }
+    bool movie = atomic_load_explicit(&st->movie_active, memory_order_acquire);
+    if (movie != *pending_movie) {
+        *pending_len = 0u;
+        atomic_store_explicit(&st->movie_pending_frames, *pending_movie ? *pending_len : 0u, memory_order_release);
+    }
     if (*pending_len == 0u) {
         if (frames > SOA_AUDIO_PERIOD_FRAMES) frames = SOA_AUDIO_PERIOD_FRAMES;
         const SoaPakMapping *pak = atomic_load_explicit(&st->pak, memory_order_acquire);
-        if (pak) {
-            mix_frames_unlocked(st, pak, st->mix_ring, frames);
-        } else {
-            memset(st->mix_ring, 0, (size_t)frames * 2u * sizeof(st->mix_ring[0]));
-        }
+        *pending_movie = movie;
         *pending_off = 0u;
         *pending_len = frames;
+        /* Publish staging before the mixer advances the movie ring read position. */
+        atomic_store_explicit(&st->movie_pending_frames, *pending_movie ? *pending_len : 0u, memory_order_release);
+        mix_frames_mode_unlocked(st, pak, st->mix_ring, frames, movie);
     }
+    if (movie != atomic_load_explicit(&st->movie_active, memory_order_acquire))
+        memset(st->mix_ring + (size_t)*pending_off * 2u, 0, (size_t)*pending_len * 4u);
     uint32_t pumped = soa_alsa_dma_pump(dma, st->mix_ring + (size_t)*pending_off * 2u,
                                         *pending_len);
     *pending_off += pumped;
     *pending_len -= pumped;
+    atomic_store_explicit(&st->movie_pending_frames, *pending_movie ? *pending_len : 0u, memory_order_release);
     if (*pending_len == 0u) *pending_off = 0u;
     return pumped;
 }
@@ -348,8 +457,9 @@ static void *soa_alsa_thread_fn(void *arg) {
     SoaAudioDma *dma = st->dma;
     uint32_t remaining = dma->buffer_frames;
     uint32_t pending_off = 0u, pending_len = 0u;
+    bool pending_movie = false;
     while (remaining > 0 && !atomic_load_explicit(&st->thread_stop, memory_order_acquire)) {
-        uint32_t pumped = soa_alsa_mix_and_pump(st, dma, remaining, &pending_off, &pending_len);
+        uint32_t pumped = soa_alsa_mix_and_pump(st, dma, remaining, &pending_off, &pending_len, &pending_movie);
         if (pumped == 0u) break;
         remaining -= pumped;
     }
@@ -364,6 +474,10 @@ static void *soa_alsa_thread_fn(void *arg) {
             break;
         }
         if (atomic_load_explicit(&st->thread_stop, memory_order_acquire)) break;
+        if (atomic_load_explicit(&st->movie_flush, memory_order_acquire)) {
+            (void)soa_alsa_mix_and_pump(st, dma, 0u, &pending_off, &pending_len, &pending_movie);
+            continue;
+        }
         int32_t avail = soa_alsa_dma_avail(dma);
         if (avail < 0) {
             fprintf(stderr, "[avalon] audio alsa-mmap-hw avail failed (%d); stopping worker\n", (int)avail);
@@ -372,7 +486,7 @@ static void *soa_alsa_thread_fn(void *arg) {
         }
         while (avail > 0 && (pending_len > 0u || avail >= (int32_t)dma->period_frames) &&
                !atomic_load_explicit(&st->thread_stop, memory_order_acquire)) {
-            uint32_t pumped = soa_alsa_mix_and_pump(st, dma, (uint32_t)avail, &pending_off, &pending_len);
+            uint32_t pumped = soa_alsa_mix_and_pump(st, dma, (uint32_t)avail, &pending_off, &pending_len, &pending_movie);
             if (pumped == 0u) {
                 if (++zero_pumps >= 4u) {
                     fprintf(stderr, "[avalon] audio alsa-mmap-hw stalled (0 frames pumped); stopping worker\n");
@@ -386,6 +500,7 @@ static void *soa_alsa_thread_fn(void *arg) {
     }
     atomic_store_explicit(&st->ring_read_frames, 0, memory_order_relaxed);
     atomic_store_explicit(&st->ring_write_frames, 0, memory_order_relaxed);
+    atomic_store_explicit(&st->movie_pending_frames, 0u, memory_order_release);
     atomic_store_explicit(&st->thread_running, false, memory_order_release);
     return NULL;
 }
@@ -438,6 +553,13 @@ bool soa_audio_stream_init(SoaAudioStream *st, SoaAudioDma *dma, bool headless) 
     st->initialized = true;
     atomic_init(&st->ring_write_frames, 0);
     atomic_init(&st->ring_read_frames, 0);
+    atomic_init(&st->movie_active, false);
+    atomic_init(&st->movie_mixing, false);
+    atomic_init(&st->movie_flush, false);
+    atomic_init(&st->movie_write_frames, 0);
+    atomic_init(&st->movie_read_frames, 0);
+    atomic_init(&st->movie_played_frames, 0);
+    atomic_init(&st->movie_pending_frames, 0u);
     atomic_init(&st->thread_stop, false);
     atomic_init(&st->thread_running, false);
     atomic_init(&st->alsa_failed, false);
@@ -734,13 +856,53 @@ void soa_audio_stop_music(SoaAudioStream *st, const SoaPakMapping *pak) {
     atomic_store_explicit(&st->cmd_write, write + 1u, memory_order_release);
 }
 
+static uint32_t mix_movie_frames(SoaAudioStream *st, int16_t *out, uint32_t max_frames) {
+    uint32_t frames = 0;
+    if (!atomic_exchange_explicit(&st->movie_mixing, true, memory_order_acquire)) {
+        if (atomic_load_explicit(&st->movie_active, memory_order_acquire)) {
+            uint64_t read = atomic_load_explicit(&st->movie_read_frames, memory_order_relaxed);
+            uint64_t write = atomic_load_explicit(&st->movie_write_frames, memory_order_acquire);
+            frames = (uint32_t)(write - read);
+            if (frames > max_frames) frames = max_frames;
+            uint8_t music = atomic_load_explicit(&st->music_vol, memory_order_relaxed);
+            uint8_t sfx = atomic_load_explicit(&st->sfx_vol, memory_order_relaxed);
+            int32_t gain = (music > sfx ? music : sfx) * 32768 / 100;
+            for (uint32_t i = 0; i < frames; ++i) {
+                uint32_t pos = (uint32_t)((read + i) % SOA_AUDIO_MOVIE_RING_FRAMES) * 2u;
+                out[i * 2u] = soa_soft_clip(soa_trunc_shr15((int64_t)g_movie_pcm[pos] * gain));
+                out[i * 2u + 1u] = soa_soft_clip(soa_trunc_shr15((int64_t)g_movie_pcm[pos + 1u] * gain));
+            }
+            if (frames) {
+                atomic_store_explicit(&st->movie_played_frames, read + frames, memory_order_release);
+                atomic_store_explicit(&st->movie_read_frames, read + frames, memory_order_release);
+            }
+            if (!atomic_load_explicit(&st->movie_active, memory_order_acquire)) frames = 0;
+        }
+        atomic_store_explicit(&st->movie_mixing, false, memory_order_release);
+    }
+    memset(out + (size_t)frames * 2u, 0, (size_t)(max_frames - frames) * 4u);
+    st->frames_mixed += max_frames;
+    return max_frames;
+}
+
 static SOA_HOT_O3 uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
                                     int16_t *out_stereo, uint32_t max_frames) {
-    drain_play_cmds_unlocked(st, pak);
+    return mix_frames_mode_unlocked(st, pak, out_stereo, max_frames,
+                                    atomic_load_explicit(&st->movie_active, memory_order_acquire));
+}
+
+static SOA_HOT_O3 uint32_t mix_frames_mode_unlocked(SoaAudioStream *st, const SoaPakMapping *pak,
+                                    int16_t *out_stereo, uint32_t max_frames, bool movie_mode) {
     if (atomic_exchange_explicit(&st->reverb_reset, false, memory_order_acq_rel)) {
         reverb_clear();
         atomic_store_explicit(&st->reverb_tail_frames, 0u, memory_order_relaxed);
     }
+    if (movie_mode) return mix_movie_frames(st, out_stereo, max_frames);
+    if (!pak) {
+        memset(out_stereo, 0, (size_t)max_frames * 4u);
+        return max_frames;
+    }
+    drain_play_cmds_unlocked(st, pak);
     uint32_t voice = 0;
     while (voice < SOA_AUDIO_MAX_VOICES && !st->voices[voice].active) ++voice;
     if (voice == SOA_AUDIO_MAX_VOICES && !atomic_load(&st->reverb_tail_frames)) {
@@ -908,7 +1070,8 @@ static SOA_HOT_O3 uint32_t mix_frames_unlocked(SoaAudioStream *st, const SoaPakM
 }
 
 uint32_t soa_audio_mix_frames(SoaAudioStream *st, const SoaPakMapping *pak, int16_t *out_stereo, uint32_t max_frames) {
-    if (!st || !st->initialized || !pak || !out_stereo || max_frames == 0) return 0;
+    if (!st || !st->initialized || !out_stereo || max_frames == 0) return 0;
+    if (!pak && !atomic_load_explicit(&st->movie_active, memory_order_acquire)) return 0;
     if (atomic_load(&st->thread_running) || atomic_load(&st->miniaudio_active)) return 0;
     return mix_frames_unlocked(st, pak, out_stereo, max_frames);
 }

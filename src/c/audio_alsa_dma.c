@@ -276,6 +276,14 @@ uint32_t soa_alsa_dma_pump(SoaAudioDma *dma, const int16_t *stereo_ring, uint32_
     return written;
 }
 
+void soa_alsa_dma_drop(SoaAudioDma *dma) {
+    if (!dma || !dma->initialized || !dma->hw_available || !dma->pcm_handle) return;
+    snd_pcm_t *pcm = (snd_pcm_t *)dma->pcm_handle;
+    (void)snd_pcm_drop(pcm);
+    (void)snd_pcm_prepare(pcm);
+    atomic_store_explicit(&dma->live_fill_frames, 0u, memory_order_relaxed);
+}
+
 int soa_alsa_dma_wait(SoaAudioDma *dma, int timeout_ms) {
     if (!dma || !dma->hw_available || !dma->pcm_handle) return -ENODEV;
     snd_pcm_t *pcm = dma->pcm_handle;

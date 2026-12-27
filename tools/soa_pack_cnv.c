@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "soa_pack_common.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -175,6 +176,69 @@ static bool emit_i24(SoaPackCtx *ctx, uint8_t op, uint32_t id) {
     return emit_i(ctx, op, arg_type, arg_val);
 }
 
+static uint32_t resolve_quest_str_id(SoaPackCtx *ctx, const char *key) {
+    while (isspace((unsigned char)*key)) key++;
+    size_t len = strlen(key);
+    while (len && isspace((unsigned char)key[len - 1])) len--;
+    if (!len) return 0;
+    for (size_t i = 0; i < ctx->quests_count; i++) {
+        uint32_t qlen = 0;
+        const char *qs = soa_strpool_get_en(&ctx->strs, ctx->quests[i].name_str_id, &qlen);
+        if (qs && qlen == len && strncasecmp(qs, key, len) == 0) return ctx->quests[i].name_str_id;
+    }
+    char *copy = strndup(key, len);
+    if (!copy) return UINT32_MAX;
+    uint32_t id = soa_strpool_intern(&ctx->strs, copy, copy);
+    free(copy);
+    return id;
+}
+
+static bool emit_quest_list(SoaPackCtx *ctx, uint8_t op, const char *en, const char *de) {
+    char *es = strdup(en ? en : ""), *ds = strdup(de ? de : "");
+    if (!es || !ds) { free(es); free(ds); return false; }
+    size_t ec = 1u, dc = 1u;
+    if (op == CNV_OP_ADVENTURE && de) {
+        for (const char *p = es; *p; p++) if (*p == ';') ec++;
+        for (const char *p = ds; *p; p++) if (*p == ';') dc++;
+        bool has_quest = false, has_nonquest = false;
+        char *probe = strdup(es);
+        if (!probe) { free(es); free(ds); return false; }
+        for (char *save = NULL, *part = strtok_r(probe, ";", &save); part; part = strtok_r(NULL, ";", &save)) {
+            uint32_t id = resolve_quest_str_id(ctx, cnv_trim(part));
+            bool matched = false;
+            for (size_t i = 0; i < ctx->quests_count; i++) if (ctx->quests[i].name_str_id == id) { matched = true; break; }
+            if (matched) has_quest = true;
+            else has_nonquest = true;
+        }
+        free(probe);
+        if ((ec > 1u || dc > 1u) && ec != dc && has_nonquest && !has_quest) {
+            uint32_t id = intern_cnv_auto(&ctx->strs, cnv_trim(es), cnv_trim(ds));
+            bool ok = emit_i24(ctx, op, id);
+            free(es); free(ds);
+            return ok;
+        }
+    }
+    char *e = es, *d = ds;
+    bool ok = true;
+    while (e) {
+        char *next = strchr(e, ';'), *dn = d ? strchr(d, ';') : NULL;
+        if (next) *next++ = '\0';
+        if (dn) *dn++ = '\0';
+        char *token = cnv_trim(e), *dt = d ? cnv_trim(d) : NULL;
+        if (*token) {
+            uint32_t id = resolve_quest_str_id(ctx, token);
+            bool matched = false;
+            for (size_t i = 0; i < ctx->quests_count; i++) if (ctx->quests[i].name_str_id == id) { matched = true; break; }
+            if (op == CNV_OP_ADVENTURE && !matched && id != UINT32_MAX)
+                id = intern_cnv_auto(&ctx->strs, token, ec == dc && dt && *dt ? dt : token);
+            if (!emit_i24(ctx, op, id)) { ok = false; break; }
+        }
+        e = next; d = dn;
+    }
+    free(es); free(ds);
+    return ok;
+}
+
 static uint32_t resolve_or_add_title(SoaPackCtx *ctx, const char *name) {
     if (!name || !*name) return 0xFFFFu;
     uint64_t h = soa_fnv1a64_ci(name);
@@ -304,7 +368,7 @@ static bool compile_cond_fn(SoaPackCtx *ctx, int is_one, char *fn_name, char *ar
         if (arg_neg) tok = cnv_trim(tok + 1);
         bool neg = fn_neg != arg_neg;
 
-        if (strcasecmp(fn_name, "ttl") == 0 || strcasecmp(fn_name, "title") == 0) {
+        if (strcasecmp(fn_name, "ttl") == 0 || strcasecmp(fn_name, "tt1") == 0 || strcasecmp(fn_name, "title") == 0) {
             uint8_t op = is_one ? CNV_OP_RSP_COND_ONE_TITLE : CNV_OP_RSP_COND_ALL_TITLE;
             if ((neg && !emit_i(ctx, CNV_OP_RSP_COND_NEG, 0, 0)) ||
                 !emit_i24(ctx, op, resolve_or_add_title(ctx, tok))) return false;
@@ -353,7 +417,7 @@ static bool compile_cond_expr(SoaPackCtx *ctx, const char *expr) {
             char *end = lp;
             while (end > p && isspace((unsigned char)end[-1])) end--;
             size_t len = (size_t)(end - p);
-            is_one = len == 3 && strncasecmp(p, "one", 3) == 0;
+            is_one = (len == 3 && strncasecmp(p, "one", 3) == 0) || (len == 4 && strncasecmp(p, "onel", 4) == 0);
             if (is_one || (len == 3 && strncasecmp(p, "all", 3) == 0)) {
                 char *rp = strrchr(lp + 1, ')');
                 if (rp) *rp = '\0';
@@ -381,9 +445,12 @@ static bool compile_cond_expr(SoaPackCtx *ctx, const char *expr) {
 static char *script_separator(char *s) {
     bool quoted = false;
     size_t slashes = 0;
+    unsigned depth = 0;
     for (char *p = s; *p; p++) {
         if (*p == '"' && slashes % 2 == 0) quoted = !quoted;
-        else if (*p == ';' && !quoted) return p;
+        else if (!quoted && *p == '(') depth++;
+        else if (!quoted && *p == ')' && depth) depth--;
+        else if (*p == ';' && !quoted && !depth) return p;
         slashes = *p == '\\' ? slashes + 1 : 0;
     }
     return NULL;
@@ -418,12 +485,48 @@ static char *script_text_arg(char *stmt) {
     return open + 1;
 }
 
-static bool compile_script(SoaPackCtx *ctx, const char *en_script, const char *de_script, const char *story_prefix, int story_slot) {
+static void cnv_strip_duration(char *s) {
+    if (!s) return;
+    char *end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1])) end--;
+    char *p = end;
+    while (p > s && p[-1] >= '0' && p[-1] <= '9') p--;
+    if (p == end) return;
+    while (p > s && isspace((unsigned char)p[-1])) p--;
+    if (p > s && p[-1] == ',') { p--; while (p > s && isspace((unsigned char)p[-1])) p--; *p = '\0'; }
+}
+
+static char *cnv_spawn_arg(char *arg) {
+    char *a = strchr(arg, ',');
+    if (!a) return arg;
+    char *b = strchr(a + 1, ',');
+    if (!b) return arg;
+    *a = '\0';
+    *b = '\0';
+    char *count = cnv_trim(arg), *end;
+    long n = strtol(count, &end, 10);
+    if (end == count || *end || n <= 0) { *a = ','; *b = ','; return arg; }
+    char *marker = cnv_trim(a + 1);
+    char *creature = b + 1, *c = strchr(creature, ',');
+    if (c) *c = '\0';
+    creature = cnv_trim(creature);
+    size_t len = strlen(count);
+    arg[len++] = ',';
+    size_t marker_len = strlen(marker);
+    memmove(arg + len, marker, marker_len);
+    len += marker_len;
+    arg[len++] = ',';
+    memmove(arg + len, creature, strlen(creature) + 1);
+    return arg;
+}
+
+static bool compile_script_depth(SoaPackCtx *ctx, const char *en_script, const char *de_script, const char *story_prefix, int story_slot, int depth) {
     if (!en_script || !*en_script) return true;
     char *dup = strdup(en_script);
     char *de_dup = de_script ? strdup(de_script) : NULL;
     if (!dup || (de_script && !de_dup)) { free(dup); free(de_dup); return false; }
     char *de_stmt = de_dup;
+    int if_depth = 0;
 
     char *stmt = dup;
     while (stmt && *stmt) {
@@ -439,12 +542,18 @@ static bool compile_script(SoaPackCtx *ctx, const char *en_script, const char *d
             while (slen > 0 && isspace((unsigned char)stmt[slen - 1])) stmt[--slen] = '\0';
 
             if (strncasecmp(stmt, "#showmessage.", 13) == 0) {
-                uint32_t sid = intern_cnv_auto(&ctx->strs, stmt, de_arg);
+                uint32_t sid = strcasecmp(stmt, "#showmessage.trainingpoints#") == 0 ? intern_cnv_auto(&ctx->strs, "You have received some training points.", "Ihr habt Trainingspunkte erhalten.") : intern_cnv_auto(&ctx->strs, stmt, de_arg);
                 if (!emit_i24(ctx, CNV_OP_SHOW_MSG, sid)) goto script_fail;
             } else {
                 char *dot = strchr(stmt, '.');
                 char *lp = strchr(stmt, '(');
-                if (dot && lp && dot < lp) stmt = dot + 1;
+                char target[256] = {0};
+                if (dot && (!lp || dot < lp)) {
+                    *dot = '\0';
+                    snprintf(target, sizeof(target), "%s", cnv_trim(stmt));
+                    for (size_t i = 0; target[i]; i++) target[i] = (char)tolower((unsigned char)target[i]);
+                    stmt = cnv_trim(dot + 1);
+                }
 
                 lp = strchr(stmt, '(');
                 char cmd[64] = {0};
@@ -467,22 +576,40 @@ static bool compile_script(SoaPackCtx *ctx, const char *en_script, const char *d
                 while (cmd_len && isspace((unsigned char)cmd[cmd_len - 1])) cmd[--cmd_len] = '\0';
                 for (int i = 0; cmd[i]; i++) cmd[i] = (char)tolower((unsigned char)cmd[i]);
 
+                arg = cnv_trim(arg);
+                bool player_recipient = true;
+                if (strcmp(cmd, "giveitem") == 0 || strcmp(cmd, "additem") == 0 || strcmp(cmd, "takeitem") == 0 || strcmp(cmd, "removeitem") == 0) {
+                    char *comma = strchr(arg, ',');
+                    if (comma) {
+                        *comma = '\0';
+                        if (strcmp(cmd, "additem") != 0) {
+                            char *recip = cnv_trim(comma + 1);
+                            player_recipient = *recip == '\0' || strcasecmp(recip, "player") == 0;
+                        }
+                    }
+                    arg = cnv_trim(arg);
+                }
                 if (strcmp(cmd, "addtitle") == 0) {
                     if (!emit_i24(ctx, CNV_OP_ADD_TITLE, resolve_or_add_title(ctx, arg))) goto script_fail;
                 } else if (strcmp(cmd, "removetitle") == 0) {
                     if (!emit_i24(ctx, CNV_OP_REMOVE_TITLE, resolve_or_add_title(ctx, arg))) goto script_fail;
                 } else if (strcmp(cmd, "giveitem") == 0 || strcmp(cmd, "additem") == 0) {
-                    if (!emit_i(ctx, CNV_OP_GIVE_ITEM, 0, resolve_item_id(ctx, arg))) goto script_fail;
+                    if (player_recipient && !emit_i(ctx, CNV_OP_GIVE_ITEM, 0, resolve_item_id(ctx, arg))) goto script_fail;
                 } else if (strcmp(cmd, "takeitem") == 0 || strcmp(cmd, "removeitem") == 0) {
-                    if (!emit_i(ctx, CNV_OP_TAKE_ITEM, 0, resolve_item_id(ctx, arg))) goto script_fail;
+                    if (player_recipient && !emit_i(ctx, CNV_OP_TAKE_ITEM, 0, resolve_item_id(ctx, arg))) goto script_fail;
                 } else if (strcmp(cmd, "iftitle") == 0) {
                     if (!emit_i24(ctx, CNV_OP_IF_TITLE, resolve_or_add_title(ctx, arg))) goto script_fail;
+                    if_depth++;
                 } else if (strcmp(cmd, "ifnottitle") == 0) {
                     if (!emit_i24(ctx, CNV_OP_IF_NOT_TITLE, resolve_or_add_title(ctx, arg))) goto script_fail;
+                    if_depth++;
+                } else if (strcmp(cmd, "ifitem") == 0 || strcmp(cmd, "ifnotitem") == 0) {
+                    if (!emit_i(ctx, strcmp(cmd, "ifitem") == 0 ? CNV_OP_IF_ITEM : CNV_OP_IF_NOT_ITEM, 0, resolve_item_id(ctx, arg))) goto script_fail;
+                    if_depth++;
                 } else if (strcmp(cmd, "endif") == 0) {
-                    if (!emit_i(ctx, CNV_OP_ENDIF, 0, 0)) goto script_fail;
+                    if (if_depth > 0) { if (!emit_i(ctx, CNV_OP_ENDIF, 0, 0)) goto script_fail; if_depth--; }
                 } else if (strcmp(cmd, "else") == 0) {
-                    if (!emit_i(ctx, CNV_OP_ELSE, 0, 0)) goto script_fail;
+                    if (if_depth > 0 && !emit_i(ctx, CNV_OP_ELSE, 0, 0)) goto script_fail;
                 } else if (strcmp(cmd, "loadmap") == 0) {
                     char *comma = strchr(arg, ',');
                     if (comma) *comma = '\0';
@@ -514,11 +641,11 @@ static bool compile_script(SoaPackCtx *ctx, const char *en_script, const char *d
                     }
                     if (!emit_i24(ctx, CNV_OP_LOAD_MAP, intern_cnv_auto(&ctx->strs, target, target))) goto script_fail;
                 } else if (strcmp(cmd, "addquest") == 0) {
-                    if (!emit_i24(ctx, CNV_OP_ADD_QUEST, intern_cnv_auto(&ctx->strs, arg, arg))) goto script_fail;
+                    if (!emit_quest_list(ctx, CNV_OP_ADD_QUEST, arg, NULL)) goto script_fail;
                 } else if (strcmp(cmd, "removequest") == 0) {
-                    if (!emit_i24(ctx, CNV_OP_REMOVE_QUEST, intern_cnv_auto(&ctx->strs, arg, arg))) goto script_fail;
+                    if (!emit_quest_list(ctx, CNV_OP_REMOVE_QUEST, arg, NULL)) goto script_fail;
                 } else if (strcmp(cmd, "adventure") == 0 || strcmp(cmd, "journalentry") == 0) {
-                    if (!emit_i24(ctx, CNV_OP_ADVENTURE, intern_cnv_auto(&ctx->strs, arg, de_arg))) goto script_fail;
+                    if (!emit_quest_list(ctx, CNV_OP_ADVENTURE, arg, de_arg)) goto script_fail;
                 } else if (strcmp(cmd, "merchant") == 0) {
                     if (!emit_i(ctx, CNV_OP_MERCHANT, 0, 0)) goto script_fail;
                 } else if (strcmp(cmd, "train") == 0) {
@@ -528,9 +655,17 @@ static bool compile_script(SoaPackCtx *ctx, const char *en_script, const char *d
                 } else if (strcmp(cmd, "removefromparty") == 0) {
                     if (!emit_i(ctx, CNV_OP_REMOVE_PARTY, 0, 0)) goto script_fail;
                 } else if (strcmp(cmd, "showmessage") == 0) {
-                    if (!emit_i24(ctx, CNV_OP_SHOW_MSG, intern_cnv_auto(&ctx->strs, arg, de_arg))) goto script_fail;
+                    cnv_strip_duration(arg); cnv_strip_duration(de_arg); if (!emit_i24(ctx, CNV_OP_SHOW_MSG, intern_cnv_auto(&ctx->strs, arg, de_arg))) goto script_fail;
                 } else if (strcmp(cmd, "setprop") == 0) {
-                    uint32_t sid = intern_cnv_auto(&ctx->strs, arg, de_arg);
+                    char *prefixed = NULL;
+                    if (strcmp(target, "player") == 0) {
+                        if (asprintf(&prefixed, "player:%s", arg) < 0) goto script_fail;
+                    } else if (*target) {
+                        if (asprintf(&prefixed, "npc:%s:%s", target, arg) < 0) goto script_fail;
+                    }
+                    const char *value = prefixed ? prefixed : arg;
+                    uint32_t sid = intern_cnv_auto(&ctx->strs, value, value);
+                    free(prefixed);
                     if (!emit_i24(ctx, CNV_OP_SET_PROP, sid)) goto script_fail;
                 } else if (strcmp(cmd, "setpos") == 0) {
                     if (!emit_i24(ctx, CNV_OP_SET_POS, intern_cnv_auto(&ctx->strs, cnv_trim(arg), de_arg))) goto script_fail;
@@ -543,16 +678,25 @@ static bool compile_script(SoaPackCtx *ctx, const char *en_script, const char *d
                     uint32_t sid = *arg ? intern_cnv_auto(&ctx->strs, arg, de_arg) : 0;
                     if (!emit_i24(ctx, CNV_OP_SAVE_GAME, sid)) goto script_fail;
                 } else if (strcmp(cmd, "doaction") == 0) {
-                    if (!emit_i24(ctx, CNV_OP_DO_ACTION, intern_cnv_auto(&ctx->strs, cnv_trim(arg), de_arg))) goto script_fail;
+                    char *value = NULL;
+                    if (strcmp(target, "player") == 0) {
+                        if (asprintf(&value, "player:%s", arg) < 0) goto script_fail;
+                    } else if (*target) {
+                        if (asprintf(&value, "npc:%s:%s", target, arg) < 0) goto script_fail;
+                    }
+                    uint32_t sid = intern_cnv_auto(&ctx->strs, value ? value : arg, value ? value : de_arg);
+                    free(value);
+                    if (!emit_i24(ctx, CNV_OP_DO_ACTION, sid)) goto script_fail;
                 } else if (strcmp(cmd, "setmaxparty") == 0) {
                     if (!emit_i(ctx, CNV_OP_SET_MAX_PARTY, 0, cnv_max_party(cnv_trim(arg)))) goto script_fail;
                 } else if (strcmp(cmd, "setdeathscreen") == 0) {
                     if (!emit_i(ctx, CNV_OP_SET_DEATH_SCREEN, 0, cnv_death_screen(cnv_trim(arg)))) goto script_fail;
                 } else if (strcmp(cmd, "fadetoblack") == 0) {
                     if (!emit_i(ctx, CNV_OP_FADE_BLACK, 0, 0)) goto script_fail;
+                    if (*arg && (depth >= 16 || !compile_script_depth(ctx, arg, de_arg, story_prefix, story_slot, depth + 1))) goto script_fail;
                 } else if (strcmp(cmd, "spawn") == 0) {
-                    arg = cnv_trim(arg);
-                    uint32_t sid = *arg ? intern_cnv_auto(&ctx->strs, arg, de_arg) : 0;
+                    arg = cnv_spawn_arg(cnv_trim(arg));
+                    uint32_t sid = *arg ? intern_cnv_auto(&ctx->strs, arg, arg) : 0;
                     if (!emit_i24(ctx, CNV_OP_SPAWN, sid)) goto script_fail;
                 } else if (strcmp(cmd, "bridge_imprison") == 0) {
                     if (!emit_i(ctx, CNV_OP_BRIDGE_IMPRISON, 0, 0)) goto script_fail;
@@ -568,6 +712,7 @@ static bool compile_script(SoaPackCtx *ctx, const char *en_script, const char *d
         stmt = semi ? semi + 1 : NULL;
         de_stmt = de_next;
     }
+    while (if_depth-- > 0) if (!emit_i(ctx, CNV_OP_ENDIF, 0, 0)) goto script_fail;
     free(de_dup);
     free(dup);
     return true;
@@ -575,6 +720,10 @@ script_fail:
     free(de_dup);
     free(dup);
     return false;
+}
+
+static bool compile_script(SoaPackCtx *ctx, const char *en, const char *de, const char *prefix, int slot) {
+    return compile_script_depth(ctx, en, de, prefix, slot, 0);
 }
 
 typedef struct {
@@ -786,12 +935,12 @@ bool soa_pack_cnv_all(SoaPackCtx *ctx) {
                 if (!compile_script(ctx, en_script ? en_script : de_script, de_script, pairs[fi].story_prefix, pairs[fi].story_slot)) goto doc_fail;
             }
 
-            const char *en_adv = kv_find(en_s, "adventure");
-            const char *de_adv = de_s ? kv_find(de_s, "adventure") : NULL;
-            if (en_adv || de_adv) {
-                uint32_t adv_id = intern_cnv_auto(&ctx->strs, en_adv ? en_adv : de_adv, de_adv);
-                if (adv_id == UINT32_MAX) goto doc_fail;
-                if (!emit_i24(ctx, CNV_OP_ADVENTURE, adv_id)) goto doc_fail;
+            const char *keys[] = {"addquest", "quest", "removequest", "adventure"};
+            const uint8_t ops[] = {CNV_OP_ADD_QUEST, CNV_OP_ADD_QUEST, CNV_OP_REMOVE_QUEST, CNV_OP_ADVENTURE};
+            for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+                const char *en = kv_find(en_s, keys[k]);
+                const char *de = de_s ? kv_find(de_s, keys[k]) : NULL;
+                if ((en || de) && !emit_quest_list(ctx, ops[k], en && *en ? en : de, de)) goto doc_fail;
             }
 
             if (cnv_strcasecmp(en_s->name, "root") == 0) {

@@ -12,6 +12,7 @@
 #define SOA_AUDIO_MAX_VOICES 8u
 #define SOA_AUDIO_RING_FRAMES 8192u
 #define SOA_AUDIO_PERIOD_FRAMES 4096u
+#define SOA_AUDIO_MOVIE_RING_FRAMES 65536u
 
 enum { SOA_AUDIO_CMD_RING_CAP = 64 };
 
@@ -75,6 +76,9 @@ typedef struct SoaAudioStream {
     int16_t mix_ring[SOA_AUDIO_RING_FRAMES * 2u];
     int32_t scratch_mix[SOA_AUDIO_PERIOD_FRAMES * 2u];
     _Atomic uint64_t ring_write_frames, ring_read_frames;
+    _Atomic bool movie_active, movie_mixing, movie_flush;
+    _Atomic uint64_t movie_write_frames, movie_read_frames, movie_played_frames;
+    _Atomic uint32_t movie_pending_frames;
     _Atomic uint32_t sample_rate;
     _Atomic uint8_t music_vol;
     _Atomic uint8_t sfx_vol;
@@ -96,6 +100,15 @@ bool soa_audio_stream_attach_pak(SoaAudioStream *st, const SoaPakMapping *pak);
 void soa_audio_stream_shutdown(SoaAudioStream *st);
 void soa_audio_set_volumes(SoaAudioStream *st, uint8_t music_pct, uint8_t sfx_pct);
 void soa_audio_set_reverb(SoaAudioStream *st, uint8_t mode, uint8_t preset);
+/* One movie producer using the shared PCM ring and one audio consumer. */
+void soa_audio_movie_begin(SoaAudioStream *st);
+uint32_t soa_audio_movie_push(SoaAudioStream *st, const int16_t *stereo_pcm, uint32_t frames);
+uint32_t soa_audio_movie_buffered_frames(const SoaAudioStream *st);
+uint32_t soa_audio_movie_pending_frames(const SoaAudioStream *st);
+uint32_t soa_audio_movie_queued_hw_frames(const SoaAudioStream *st);
+uint64_t soa_audio_movie_played_frames(const SoaAudioStream *st);
+bool soa_audio_movie_hw_running(const SoaAudioStream *st);
+void soa_audio_movie_end(SoaAudioStream *st, bool flush_hw);
 uint8_t soa_audio_preset_for_map(const char *map_name);
 bool soa_audio_play_asset(SoaAudioStream *st, const SoaPakMapping *pak, uint32_t asset_id, uint8_t volume, int8_t pan, bool loop);
 void soa_audio_submit_cmds(SoaAudioStream *st, const SoaPakMapping *pak, const SoaAudioCmd *cmds, uint32_t cmd_count);

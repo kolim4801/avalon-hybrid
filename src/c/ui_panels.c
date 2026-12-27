@@ -436,8 +436,10 @@ static bool read_save_verified_at(int dir_fd, const char *name, void *save_dst, 
     bool bundled = ok && hdr[0] == SAVE_MAGIC_V2;
     uint32_t payload = bundled && hdr[1] >= vault_bytes ? hdr[1] - vault_bytes : hdr[1];
     uint32_t legacy_v109 = soa_core_get_legacy_save_bytes_v109();
+    uint32_t legacy_v130 = soa_core_get_legacy_save_bytes_v130();
     ok = ok && payload <= save_bytes && (payload == save_bytes ||
-         (legacy_bytes > 0u && payload == legacy_bytes) || (legacy_v109 > 0u && payload == legacy_v109));
+         (legacy_bytes > 0u && payload == legacy_bytes) || (legacy_v109 > 0u && payload == legacy_v109) ||
+         (legacy_v130 > 0u && payload == legacy_v130));
     if (ok && bundled) {
         ok = vault_bytes > 0u && vault_bytes <= sizeof(vault_staging) &&
              (uint64_t)hdr[1] == (uint64_t)payload + (uint64_t)vault_bytes &&
@@ -1246,7 +1248,7 @@ static void import_sav(SoaUiState *ui) {
         ui->save_slot_unassigned = true;
         soa_ui_set_panel(ui, SOA_PANEL_NONE);
         ui_set_notice(ui, "Save imported");
-    } else ui_set_notice(ui, err);
+    } else ui_set_notice(ui, err[0] ? err : "Import failed");
 }
 
 bool soa_ui_handle_input(SoaUiState *ui, uint32_t edge, bool mouse_clicked, int32_t mx, int32_t my, const SoaCoreState *st, bool *out_want_quit) {

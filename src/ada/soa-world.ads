@@ -345,6 +345,9 @@ package SoA.World is
    function C_Get_Legacy_Save_Bytes_V109 return U32
      with Export => True, Convention => C, External_Name => "soa_core_get_legacy_save_bytes_v109";
 
+   function C_Get_Legacy_Save_Bytes_V130 return U32
+     with Export => True, Convention => C, External_Name => "soa_core_get_legacy_save_bytes_v130";
+
    function C_Apply_Imported_Sav (Sav_Ptr : System.Address; Sav_Bytes : U32) return C_Bool
      with Export => True, Convention => C, External_Name => "soa_core_apply_imported_sav";
 
